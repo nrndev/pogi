@@ -54,7 +54,7 @@ group_pattern() {
     azure-a-c) echo 'internal/azure/[a-c]' ;;
     azure-d-z) echo 'internal/azure/[d-z]' ;;
     gcp)   echo 'internal/gcp(/|$)' ;;
-    core)  echo '(\.|cmd|scripts|test|internal/(aimodel|amqp|awstest|config|core|cost|docker|duckdb|mcp|seed|terraform|tui|web))(/|$)' ;;
+    core)  echo '(\.|cmd|scripts|test|internal/(aimodel|amqp|awstest|config|core|cost|docker|duckdb|iamapi|mcp|seed|terraform|tui|web))(/|$)' ;;
     *)     return 1 ;;
   esac
 }

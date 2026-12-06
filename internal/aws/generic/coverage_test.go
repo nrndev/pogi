@@ -229,7 +229,7 @@ func (d *driver) run() string {
 			return fmt.Sprintf("%s: %d %s", list.Name, status, snippet(body))
 		}
 		for _, id := range ids {
-			if strings.Contains(body, id) == want {
+			if mentions(body, id) == want {
 				return ""
 			}
 		}
@@ -254,7 +254,7 @@ func (d *driver) run() string {
 			}
 			if status/100 == 2 { // a not-found answer is fine too
 				for _, id := range ids {
-					if strings.Contains(body, id) {
+					if mentions(body, id) {
 						return fmt.Sprintf("%s as account B shows account A's resource (%s)", list.Name, id)
 					}
 				}
@@ -621,4 +621,26 @@ func mapValues(m map[string]string) (out []string) {
 		out = append(out, m[k])
 	}
 	return out
+}
+
+// mentions reports whether body holds id as a whole value: a JSON string ("id") or XML text (>id<). A bare
+// substring test is not enough: a generated one-letter name such as "e" is inside "Environments".
+func mentions(body, id string) bool {
+	return strings.Contains(body, `"`+id+`"`) || strings.Contains(body, ">"+id+"<")
+}
+
+func TestMentions(t *testing.T) {
+	for _, c := range []struct {
+		body, id string
+		want     bool
+	}{
+		{`{"Environments":[]}`, "e", false},
+		{`{"Environments":["e"]}`, "e", true},
+		{`<Name>e</Name>`, "e", true},
+		{`<Environments/>`, "e", false},
+	} {
+		if got := mentions(c.body, c.id); got != c.want {
+			t.Errorf("mentions(%q, %q) = %v", c.body, c.id, got)
+		}
+	}
 }

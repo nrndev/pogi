@@ -42,7 +42,7 @@ docker run --rm -p 127.0.0.1:7644:7644 -p 127.0.0.1:10000-10002:10000-10002 ghcr
 
 - The `.deb` and `.rpm` packages put pogi in `/usr/bin`. Use the `.rpm` on Fedora, RHEL and Amazon Linux. To remove pogi, run `sudo apt remove pogi` or `sudo dnf remove pogi`.
 - Scoop is a command-line installer for Windows. It puts pogi on your `PATH`, and `scoop update pogi` upgrades it.
-- `go install` needs Go 1.27.3 or newer, with Go's bin folder on your `PATH`.
+- `go install` needs Go 1.27.4 or newer, with Go's bin folder on your `PATH`.
 - For the Docker ports and options, see [Run it with Docker](#run-it-with-docker).
 
 ### Or download a binary

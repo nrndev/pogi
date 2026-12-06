@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -27,6 +28,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -210,34 +212,57 @@ func TestEngine(t *testing.T) {
 
 // TestCleanup checks the startup sweep (only containers of a pogi that is
 // gone, never with persisted state) and Close (only this Client's).
+// TestCleanup checks Sweep and Close against a real engine. Only a live owner's container is used: every pogi
+// that starts on this machine sweeps orphans, so a test's own orphan could vanish before the test looks.
+// TestSweepRules checks which containers Sweep removes.
 func TestCleanup(t *testing.T) {
 	c := engine(t)
 	ctx := context.Background()
-	host, _ := os.Hostname()
-	gone := New(Options{Network: "pogi-test"})
-	gone.owner = host + "/" + strconv.Itoa(deadPID(t)) + "/x"
-	sleep := func(c *Client) string {
-		id, err := c.Run(ctx, &Container{Image: "alpine", Service: "test", Cmd: []string{"sleep", "300"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { c.Remove(ctx, id) })
-		return id
+	id, err := c.Run(ctx, &Container{Image: "alpine", Service: "test", Cmd: []string{"sleep", "300"}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	left, mine := sleep(gone), sleep(c)
-	exists := func(id string) bool { _, err := c.Inspect(ctx, id); return err == nil }
+	t.Cleanup(func() { c.Remove(ctx, id) })
+	exists := func() bool { _, err := c.Inspect(ctx, id); return err == nil }
 
-	New(Options{Keep: true}).Sweep()
-	if !exists(left) {
-		t.Fatal("persisted state keeps leftovers for the services to resume")
-	}
 	New(Options{}).Sweep()
-	if exists(left) || !exists(mine) {
-		t.Fatalf("sweep: leftover exists %v, live owner's exists %v", exists(left), exists(mine))
+	if !exists() {
+		t.Fatal("sweep removed the container of a pogi that still runs")
 	}
 	c.Close()
-	if exists(mine) {
+	if exists() {
 		t.Fatal("Close removes the Client's containers")
+	}
+}
+
+// Sweep removes only what a pogi that no longer runs left behind, and nothing while the state is persisted.
+func TestSweepRules(t *testing.T) {
+	host, _ := os.Hostname()
+	dead, live := host+"/"+strconv.Itoa(deadPID(t))+"/x", host+"/"+strconv.Itoa(os.Getpid())+"/y"
+	var mu sync.Mutex
+	var removed []string
+	srv, _ := failEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			removed = append(removed, r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:])
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasSuffix(r.URL.Path, "/containers/json"):
+			fmt.Fprintf(w, `[{"Id":"left","Labels":{%q:"true",%q:%q}},{"Id":"mine","Labels":{%q:"true",%q:%q}}]`,
+				LabelManaged, LabelOwner, dead, LabelManaged, LabelOwner, live)
+		case strings.HasSuffix(r.URL.Path, "/volumes"):
+			io.WriteString(w, `{"Volumes":[]}`)
+		}
+	})
+	addr := "tcp://" + srv.Listener.Addr().String()
+	New(Options{Host: addr, Keep: true}).Sweep()
+	if len(removed) != 0 {
+		t.Fatalf("persisted state keeps leftovers for the services to resume; removed %v", removed)
+	}
+	New(Options{Host: addr}).Sweep()
+	if !slices.Equal(removed, []string{"left"}) {
+		t.Fatalf("sweep removed %v, want only the leftover of the pogi that no longer runs", removed)
 	}
 }
 

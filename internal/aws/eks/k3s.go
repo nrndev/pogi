@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -75,7 +76,12 @@ func (k *K3s) Run(ctx context.Context, d *docker.Client, restart bool) (endpoint
 	defer func() { tr.End(err) }()
 	err = k.wait(ctx, end, func() (bool, error) {
 		out, code, err := d.Exec(ctx, k.Name, "kubectl", "get", "nodes", "-o", `jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}`)
-		return err == nil && code == 0 && strings.TrimSpace(string(out)) == "True", err // err: the container stopped
+		if err != nil { // the container stopped: say why ("stopped: exit 1 — <its last log line>")
+			if why := d.Why(ctx, k.Name); why != "" {
+				err = errors.New(why)
+			}
+		}
+		return err == nil && code == 0 && strings.TrimSpace(string(out)) == "True", err
 	})
 	if err != nil {
 		return "", nil, err

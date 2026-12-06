@@ -405,7 +405,9 @@ func TestKubectl(t *testing.T) {
 			}
 			if d.Cluster.Status == types.ClusterStatusFailed || time.Now().After(end) {
 				b, _ := json.Marshal(svc.Inspect("Clusters", name))
-				t.Fatalf("cluster %s: %s", d.Cluster.Status, b)
+				var logs strings.Builder // the whole k3s log: its last line alone may not say why it stopped
+				_ = h.Docker().Logs(ctx, "pogi-eks-"+name, false, func(l string) { logs.WriteString(l + "\n") })
+				t.Fatalf("cluster %s: %s\nk3s log:\n%s", d.Cluster.Status, b, logs.String())
 			}
 		}
 	}

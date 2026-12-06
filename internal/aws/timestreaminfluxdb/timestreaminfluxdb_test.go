@@ -36,10 +36,17 @@ func code(err error) string {
 }
 
 func setup(t *testing.T) (*tsi.Client, *secretsmanager.Client) {
-	_, base := core.ServeTest(t, func(h *core.Hub) core.Service { return timestreaminfluxdb.New(h) },
+	db, secrets, _ := setupService(t)
+	return db, secrets
+}
+
+// setupService also returns the service, so a test can print pogi's side of an instance when it fails.
+func setupService(t *testing.T) (*tsi.Client, *secretsmanager.Client, *timestreaminfluxdb.Service) {
+	var svc *timestreaminfluxdb.Service
+	_, base := core.ServeTest(t, func(h *core.Hub) core.Service { svc = timestreaminfluxdb.New(h); return svc },
 		func(h *core.Hub) core.Service { return sm.New(h) })
 	cfg := awstest.Config(t, base)
-	return tsi.NewFromConfig(cfg), secretsmanager.NewFromConfig(cfg)
+	return tsi.NewFromConfig(cfg), secretsmanager.NewFromConfig(cfg), svc
 }
 
 func create(name string) *tsi.CreateDbInstanceInput {
@@ -135,9 +142,10 @@ func TestInfluxInDocker(t *testing.T) {
 	if testing.Short() || !d.Available() {
 		t.Skip("needs a running container engine")
 	}
-	db, secrets := setup(t)
+	db, secrets, svc := setupService(t)
 	ctx := context.Background()
-	out, err := db.CreateDbInstance(ctx, create(fmt.Sprintf("it-%d", os.Getpid())))
+	name := fmt.Sprintf("it-%d", os.Getpid())
+	out, err := db.CreateDbInstance(ctx, create(name))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +158,10 @@ func TestInfluxInDocker(t *testing.T) {
 			break
 		}
 		if got.Status == types.StatusFailed || time.Now().After(end) {
-			t.Fatalf("instance %s", got.Status)
+			side, _ := json.Marshal(svc.Inspect("", name)) // the container, its state and the note that says why
+			var logs strings.Builder                       // the note keeps one line; the whole log says why
+			_ = d.Logs(ctx, "pogi-timestream-influxdb-"+name, false, func(l string) { logs.WriteString(l + "\n") })
+			t.Fatalf("instance %s; pogi's side: %s\ncontainer log:\n%s", got.Status, side, logs.String())
 		}
 	}
 	sec, err := secrets.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{SecretId: got.InfluxAuthParametersSecretArn})

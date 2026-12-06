@@ -190,7 +190,7 @@ func TestCreateOnSilentEngineTimesOut(t *testing.T) {
 	}
 }
 
-// Watch says why a container stopped: out of memory, or its exit code and last log line.
+// Watch and Why say why a container stopped: out of memory, or its exit code and last log line.
 func TestWatchSaysWhyContainerStopped(t *testing.T) {
 	for _, tc := range []struct{ oom, want string }{
 		{"true", "killed: out of memory (raise Docker's memory limit)"},
@@ -215,6 +215,9 @@ func TestWatchSaysWhyContainerStopped(t *testing.T) {
 			}
 		case <-time.After(5 * time.Second):
 			t.Errorf("oom=%s: no note", tc.oom)
+		}
+		if n := c.Why(context.Background(), "x"); n != tc.want { // the same sentence for a caller that finds it stopped
+			t.Errorf("oom=%s: Why %q, want %q", tc.oom, n, tc.want)
 		}
 	}
 }

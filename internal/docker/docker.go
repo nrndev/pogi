@@ -963,21 +963,39 @@ func (c *Client) Watch(ctx context.Context, id string, exited func(note string))
 		}
 		ictx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		if in, err := c.Inspect(ictx, id); err == nil {
-			switch {
-			case in.State.Running: // restarted since: whoever restarted it watches it again
-				return
-			case in.State.OOMKilled:
-				exited("killed: out of memory (raise Docker's memory limit)")
-				return
-			}
+		if note := c.why(ictx, id, code); note != "" { // "": restarted since, and whoever restarted it watches it again
+			exited(note)
 		}
-		note := "stopped: exit " + strconv.Itoa(code)
-		if l := c.lastLine(ictx, id); l != "" {
-			note += " — " + l
-		}
-		exited(note)
 	}()
+}
+
+// Why says in a plain sentence why a container is not running, as Watch does; "" while it runs or when the
+// engine can't tell. For a caller that finds the container stopped while it waits on it.
+func (c *Client) Why(ctx context.Context, id string) string {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	in, err := c.Inspect(ctx, id)
+	if err != nil {
+		return ""
+	}
+	return c.why(ctx, id, in.State.ExitCode)
+}
+
+// why is Why with the exit code already known (Wait returns it).
+func (c *Client) why(ctx context.Context, id string, code int) string {
+	if in, err := c.Inspect(ctx, id); err == nil {
+		switch {
+		case in.State.Running:
+			return ""
+		case in.State.OOMKilled:
+			return "killed: out of memory (raise Docker's memory limit)"
+		}
+	}
+	note := "stopped: exit " + strconv.Itoa(code)
+	if l := c.lastLine(ctx, id); l != "" {
+		note += " — " + l
+	}
+	return note
 }
 
 // lastLine is the last line a container wrote, or "".

@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-06
+## [0.3.0] - 2026-12-07
 
 ### Added
 
@@ -62,6 +62,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- **Built with Go 1.27.4,** which fixes GO-2026-6859 in `net/http`. Two libraries are updated for known issues that pogi's code reaches: `klauspost/compress` 1.20.2 (GO-2026-6865, a panic on some zstd frames, used by BigQuery's Arrow answers) and `gorilla/websocket` at its fixed commit (GO-2026-6278, a weak random mask key, used by IoT's MQTT over WebSocket).
 - **The container image is scanned for known CVEs.** Every preflight builds the image and fails on a fixable HIGH or CRITICAL CVE. Each release runs the scans again before it publishes anything. The published image is scanned right after each release and once a week, with the results in GitHub's Security tab.
 - **CodeQL scans the Go code weekly and on each release,** not on every push and pull request.
 

@@ -162,7 +162,7 @@ scoop install nrndev/pogi
 docker run --rm -p 127.0.0.1:7644:7644 -p 127.0.0.1:10000-10002:10000-10002 ghcr.io/nrndev/pogi
 ```
 
-**🐹 Go**, version 1.27.3 or newer:
+**🐹 Go**, version 1.27.4 or newer:
 
 ```sh
 go install github.com/nrndev/pogi/cmd/pogi@latest
