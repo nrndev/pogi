@@ -231,7 +231,7 @@
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": false,
-   "covered": "the ARM control plane (metadata endpoint, subscriptions, resource groups, providers, asynchronous operations, generic resources); ARM template deployments that run (`az deployment group create` and `az deployment sub create`, Bicep files too, as `az` compiles them): at resource group or subscription scope, the resources are made in `dependsOn` order through pogi's own handlers, so policies and every service apply, with parameters (types, defaults, allowed values, lengths and ranges), variables, `copy` loops of resources, properties, variables and outputs, conditions, nested resources, extension resources with `scope`, nested deployments (Bicep modules, into other groups too), languageVersion 2.0 symbolic names and `existing` resources, outputs, and the common template functions (`resourceId` and its kin, `reference`, `list*` such as `listKeys`, `copyIndex`, `uniqueString`, `guid`, `format`, `concat`, `if`, `union` and the other string, array, object, comparison, logical and number functions); a deployment ends Succeeded, or Failed with the error of the resource that failed, with an operation per resource, and `validate` checks a template without making anything; Resource Graph queries (`az graph query`) over the `Resources` and `ResourceContainers` tables with Azure Monitor's KQL subset, paged with `$top`, `$skip` and `$skipToken`, as objects or a table; Entra tokens for client secrets and assertions, passwords, refresh and device code with JWKS; IMDS and App Service managed identity; Graph applications, service principals, users and groups",
+   "covered": "the ARM control plane (metadata endpoint, subscriptions, subscription aliases (`Microsoft.Subscription/aliases` put, get, delete and list, which make a subscription with a new GUID) with rename, cancel and enable (a cancelled subscription shows state `Disabled`, refuses writes with `ReadOnlyDisabledSubscription` and still reads), resource groups, providers, asynchronous operations, generic resources); ARM template deployments that run (`az deployment group create` and `az deployment sub create`, Bicep files too, as `az` compiles them): at resource group or subscription scope, the resources are made in `dependsOn` order through pogi's own handlers, so policies and every service apply, with parameters (types, defaults, allowed values, lengths and ranges), variables, `copy` loops of resources, properties, variables and outputs, conditions, nested resources, extension resources with `scope`, nested deployments (Bicep modules, into other groups too), languageVersion 2.0 symbolic names and `existing` resources, outputs, and the common template functions (`resourceId` and its kin, `reference`, `list*` such as `listKeys`, `copyIndex`, `uniqueString`, `guid`, `format`, `concat`, `if`, `union` and the other string, array, object, comparison, logical and number functions); a deployment ends Succeeded, or Failed with the error of the resource that failed, with an operation per resource, and `validate` checks a template without making anything; Resource Graph queries (`az graph query`) over the `Resources` and `ResourceContainers` tables with Azure Monitor's KQL subset, paged with `$top`, `$skip` and `$skipToken`, as objects or a table; Entra tokens for client secrets (checked for an app that has secrets, in every IAM mode) and assertions, passwords, refresh and device code with JWKS; role assignments to a group count for its members, nested groups too; IMDS and App Service managed identity; Graph applications, service principals, users and groups",
    "not_yet": "a deployment runs inside its PUT, one resource at a time, and nothing is rolled back when one fails (Azure doesn't either, unless asked); what-if always reports no changes; not supported in templates: linked templates and template specs, Complete mode, user-defined and lambda functions (`filter`, `map`, `reduce`, `sort`, `toObject`), `dateTimeAdd` and the `uri` functions, Key Vault references in parameters, management group and tenant scope; `uniqueString` and `guid` give stable values, but not the ones Azure computes. A PUT of a resource type pogi does not know is refused (`InvalidResourceType`, or `NoRegisteredProviderFound` for an unknown namespace), Graph covers what `azuread` and `az ad` use. Resource Graph needs the `azmonitor` service on, has no other tables (such as `PolicyResources`), no `join` or `mv-expand`, and child resources such as subnets are not rows of their own"
   },
   "artifactregistry": {
@@ -2004,7 +2004,7 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "the ARM control plane (metadata endpoint, subscriptions, resource groups, providers, asynchronous operations, generic resources); ARM template deployments that run (`az deployment group create` and `az deployment sub create`, Bicep files too, as `az` compiles them): at resource group or subscription scope, the resources are made in `dependsOn` order through pogi's own handlers, so policies and every service apply, with parameters (types, defaults, allowed values, lengths and ranges), variables, `copy` loops of resources, properties, variables and outputs, conditions, nested resources, extension resources with `scope`, nested deployments (Bicep modules, into other groups too), languageVersion 2.0 symbolic names and `existing` resources, outputs, and the common template functions (`resourceId` and its kin, `reference`, `list*` such as `listKeys`, `copyIndex`, `uniqueString`, `guid`, `format`, `concat`, `if`, `union` and the other string, array, object, comparison, logical and number functions); a deployment ends Succeeded, or Failed with the error of the resource that failed, with an operation per resource, and `validate` checks a template without making anything; Resource Graph queries (`az graph query`) over the `Resources` and `ResourceContainers` tables with Azure Monitor's KQL subset, paged with `$top`, `$skip` and `$skipToken`, as objects or a table; Entra tokens for client secrets and assertions, passwords, refresh and device code with JWKS; IMDS and App Service managed identity; Graph applications, service principals, users and groups",
+   "covered": "the ARM control plane (metadata endpoint, subscriptions, subscription aliases (`Microsoft.Subscription/aliases` put, get, delete and list, which make a subscription with a new GUID) with rename, cancel and enable (a cancelled subscription shows state `Disabled`, refuses writes with `ReadOnlyDisabledSubscription` and still reads), resource groups, providers, asynchronous operations, generic resources); ARM template deployments that run (`az deployment group create` and `az deployment sub create`, Bicep files too, as `az` compiles them): at resource group or subscription scope, the resources are made in `dependsOn` order through pogi's own handlers, so policies and every service apply, with parameters (types, defaults, allowed values, lengths and ranges), variables, `copy` loops of resources, properties, variables and outputs, conditions, nested resources, extension resources with `scope`, nested deployments (Bicep modules, into other groups too), languageVersion 2.0 symbolic names and `existing` resources, outputs, and the common template functions (`resourceId` and its kin, `reference`, `list*` such as `listKeys`, `copyIndex`, `uniqueString`, `guid`, `format`, `concat`, `if`, `union` and the other string, array, object, comparison, logical and number functions); a deployment ends Succeeded, or Failed with the error of the resource that failed, with an operation per resource, and `validate` checks a template without making anything; Resource Graph queries (`az graph query`) over the `Resources` and `ResourceContainers` tables with Azure Monitor's KQL subset, paged with `$top`, `$skip` and `$skipToken`, as objects or a table; Entra tokens for client secrets (checked for an app that has secrets, in every IAM mode) and assertions, passwords, refresh and device code with JWKS; role assignments to a group count for its members, nested groups too; IMDS and App Service managed identity; Graph applications, service principals, users and groups",
    "not_yet": "a deployment runs inside its PUT, one resource at a time, and nothing is rolled back when one fails (Azure doesn't either, unless asked); what-if always reports no changes; not supported in templates: linked templates and template specs, Complete mode, user-defined and lambda functions (`filter`, `map`, `reduce`, `sort`, `toObject`), `dateTimeAdd` and the `uri` functions, Key Vault references in parameters, management group and tenant scope; `uniqueString` and `guid` give stable values, but not the ones Azure computes. A PUT of a resource type pogi does not know is refused (`InvalidResourceType`, or `NoRegisteredProviderFound` for an unknown namespace), Graph covers what `azuread` and `az ad` use. Resource Graph needs the `azmonitor` service on, has no other tables (such as `PolicyResources`), no `join` or `mv-expand`, and child resources such as subnets are not rows of their own"
   },
   "essentialcontacts": {
@@ -2166,8 +2166,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "service accounts with real key files (`token_uri` pointing at pogi), custom and predefined roles, policies; access and ID tokens, `signBlob`/`signJwt`, public keys at the metadata endpoints and `/oauth2/v3/certs`; the token endpoint for key files, user ADC and workload identity federation",
-   "not_yet": "IAM is not enforced, a sample of predefined roles"
+   "covered": "service accounts with real key files (`token_uri` pointing at pogi), custom and predefined roles, policies; access and ID tokens, `signBlob`/`signJwt`, public keys at the metadata endpoints and `/oauth2/v3/certs`; the token endpoint for key files, user ADC and workload identity federation; a user directory (`identities.gcp.users`) whose users sign in with `pogi env --account P --as alice@example.com`; IAM conditions on version 3 bindings (`request.time`, `resource.name`, `resource.type`, `resource.service`)",
+   "not_yet": "enforcement covers the modelled services only; no deny policies, folder or organization policies, or other condition keys (an unsupported condition is refused when the policy is set); a sample of predefined roles"
   },
   "gcplb": {
    "title": "Cloud Load Balancing",
@@ -2184,8 +2184,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "service accounts with real key files (`token_uri` pointing at pogi), custom and predefined roles, policies; access and ID tokens, `signBlob`/`signJwt`, public keys at the metadata endpoints and `/oauth2/v3/certs`; the token endpoint for key files, user ADC and workload identity federation",
-   "not_yet": "IAM is not enforced, a sample of predefined roles"
+   "covered": "service accounts with real key files (`token_uri` pointing at pogi), custom and predefined roles, policies; access and ID tokens, `signBlob`/`signJwt`, public keys at the metadata endpoints and `/oauth2/v3/certs`; the token endpoint for key files, user ADC and workload identity federation; a user directory (`identities.gcp.users`) whose users sign in with `pogi env --account P --as alice@example.com`; IAM conditions on version 3 bindings (`request.time`, `resource.name`, `resource.type`, `resource.service`)",
+   "not_yet": "enforcement covers the modelled services only; no deny policies, folder or organization policies, or other condition keys (an unsupported condition is refused when the policy is set); a sample of predefined roles"
   },
   "gcs": {
    "title": "Cloud Storage",
@@ -2247,7 +2247,7 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "the ARM control plane (metadata endpoint, subscriptions, resource groups, providers, asynchronous operations, generic resources); ARM template deployments that run (`az deployment group create` and `az deployment sub create`, Bicep files too, as `az` compiles them): at resource group or subscription scope, the resources are made in `dependsOn` order through pogi's own handlers, so policies and every service apply, with parameters (types, defaults, allowed values, lengths and ranges), variables, `copy` loops of resources, properties, variables and outputs, conditions, nested resources, extension resources with `scope`, nested deployments (Bicep modules, into other groups too), languageVersion 2.0 symbolic names and `existing` resources, outputs, and the common template functions (`resourceId` and its kin, `reference`, `list*` such as `listKeys`, `copyIndex`, `uniqueString`, `guid`, `format`, `concat`, `if`, `union` and the other string, array, object, comparison, logical and number functions); a deployment ends Succeeded, or Failed with the error of the resource that failed, with an operation per resource, and `validate` checks a template without making anything; Resource Graph queries (`az graph query`) over the `Resources` and `ResourceContainers` tables with Azure Monitor's KQL subset, paged with `$top`, `$skip` and `$skipToken`, as objects or a table; Entra tokens for client secrets and assertions, passwords, refresh and device code with JWKS; IMDS and App Service managed identity; Graph applications, service principals, users and groups",
+   "covered": "the ARM control plane (metadata endpoint, subscriptions, subscription aliases (`Microsoft.Subscription/aliases` put, get, delete and list, which make a subscription with a new GUID) with rename, cancel and enable (a cancelled subscription shows state `Disabled`, refuses writes with `ReadOnlyDisabledSubscription` and still reads), resource groups, providers, asynchronous operations, generic resources); ARM template deployments that run (`az deployment group create` and `az deployment sub create`, Bicep files too, as `az` compiles them): at resource group or subscription scope, the resources are made in `dependsOn` order through pogi's own handlers, so policies and every service apply, with parameters (types, defaults, allowed values, lengths and ranges), variables, `copy` loops of resources, properties, variables and outputs, conditions, nested resources, extension resources with `scope`, nested deployments (Bicep modules, into other groups too), languageVersion 2.0 symbolic names and `existing` resources, outputs, and the common template functions (`resourceId` and its kin, `reference`, `list*` such as `listKeys`, `copyIndex`, `uniqueString`, `guid`, `format`, `concat`, `if`, `union` and the other string, array, object, comparison, logical and number functions); a deployment ends Succeeded, or Failed with the error of the resource that failed, with an operation per resource, and `validate` checks a template without making anything; Resource Graph queries (`az graph query`) over the `Resources` and `ResourceContainers` tables with Azure Monitor's KQL subset, paged with `$top`, `$skip` and `$skipToken`, as objects or a table; Entra tokens for client secrets (checked for an app that has secrets, in every IAM mode) and assertions, passwords, refresh and device code with JWKS; role assignments to a group count for its members, nested groups too; IMDS and App Service managed identity; Graph applications, service principals, users and groups",
    "not_yet": "a deployment runs inside its PUT, one resource at a time, and nothing is rolled back when one fails (Azure doesn't either, unless asked); what-if always reports no changes; not supported in templates: linked templates and template specs, Complete mode, user-defined and lambda functions (`filter`, `map`, `reduce`, `sort`, `toObject`), `dateTimeAdd` and the `uri` functions, Key Vault references in parameters, management group and tenant scope; `uniqueString` and `guid` give stable values, but not the ones Azure computes. A PUT of a resource type pogi does not know is refused (`InvalidResourceType`, or `NoRegisteredProviderFound` for an unknown namespace), Graph covers what `azuread` and `az ad` use. Resource Graph needs the `azmonitor` service on, has no other tables (such as `PolicyResources`), no `join` or `mv-expand`, and child resources such as subnets are not rows of their own"
   },
   "guardduty": {
@@ -2283,8 +2283,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "users, groups, roles, managed and inline policies, keys, instance profiles, OIDC/SAML providers, policy simulation, SSH public keys, service last-accessed reports, and **enforcement** (`--iam soft/strict`) of identity policies and permissions boundaries",
-   "not_yet": "resource-based policies other than S3 bucket policies and API Gateway resource policies, credential reports"
+   "covered": "users, groups, roles, managed and inline policies, keys, instance profiles, OIDC/SAML providers, policy simulation, SSH public keys, service last-accessed reports, and **enforcement** (`--iam soft/strict`) of identity policies, permissions boundaries, session policies, role trust policies, service control policies (a member account's root too), and the resource policies of S3, SQS, SNS, KMS, Lambda and Secrets Manager, with both sides needed across accounts",
+   "not_yet": "resource-based policies of other services (EventBridge buses, ECR and the like) are not checked and cross-account calls to them are not refused, credential reports"
   },
   "iamcredentials": {
    "title": "IAM, IAM Credentials, OAuth2, STS",
@@ -2292,8 +2292,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "service accounts with real key files (`token_uri` pointing at pogi), custom and predefined roles, policies; access and ID tokens, `signBlob`/`signJwt`, public keys at the metadata endpoints and `/oauth2/v3/certs`; the token endpoint for key files, user ADC and workload identity federation",
-   "not_yet": "IAM is not enforced, a sample of predefined roles"
+   "covered": "service accounts with real key files (`token_uri` pointing at pogi), custom and predefined roles, policies; access and ID tokens, `signBlob`/`signJwt`, public keys at the metadata endpoints and `/oauth2/v3/certs`; the token endpoint for key files, user ADC and workload identity federation; a user directory (`identities.gcp.users`) whose users sign in with `pogi env --account P --as alice@example.com`; IAM conditions on version 3 bindings (`request.time`, `resource.name`, `resource.type`, `resource.service`)",
+   "not_yet": "enforcement covers the modelled services only; no deny policies, folder or organization policies, or other condition keys (an unsupported condition is refused when the policy is set); a sample of predefined roles"
   },
   "iap": {
    "title": "Identity-Aware Proxy",
@@ -2814,7 +2814,7 @@
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": false,
-   "covered": "organizations, OUs, accounts, policies and their attachment; Cedar policy stores, schemas, templates and IsAuthorized (with Cognito tokens); indexes, views and search",
+   "covered": "organizations, OUs, accounts, policies and their attachment (a closed account is SUSPENDED and its calls get `AccountProblem`; a reset clears it, as AWS has no reopen); Cedar policy stores, schemas, templates and IsAuthorized (with Cognito tokens); indexes, views and search",
    "not_yet": "SCPs don't restrict root; list operations return one page"
   },
   "orgpolicy": {
@@ -3039,7 +3039,7 @@
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": false,
-   "covered": "organizations, OUs, accounts, policies and their attachment; Cedar policy stores, schemas, templates and IsAuthorized (with Cognito tokens); indexes, views and search",
+   "covered": "organizations, OUs, accounts, policies and their attachment (a closed account is SUSPENDED and its calls get `AccountProblem`; a reset clears it, as AWS has no reopen); Cedar policy stores, schemas, templates and IsAuthorized (with Cognito tokens); indexes, views and search",
    "not_yet": "SCPs don't restrict root; list operations return one page"
   },
   "resource-groups": {
@@ -3066,7 +3066,7 @@
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": false,
-   "covered": "projects (v1 and v3), folders and organizations (read-only), project IAM policies; enabling and listing services",
+   "covered": "projects (v1 and v3; a project in DELETE_REQUESTED refuses calls to its APIs with `PERMISSION_DENIED` until it is undeleted), folders and organizations (read-only), project IAM policies; enabling and listing services",
    "not_yet": "bookkeeping only"
   },
   "route53": {
@@ -3291,7 +3291,7 @@
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": false,
-   "covered": "projects (v1 and v3), folders and organizations (read-only), project IAM policies; enabling and listing services",
+   "covered": "projects (v1 and v3; a project in DELETE_REQUESTED refuses calls to its APIs with `PERMISSION_DENIED` until it is undeleted), folders and organizations (read-only), project IAM policies; enabling and listing services",
    "not_yet": "bookkeeping only"
   },
   "ses": {
@@ -3435,8 +3435,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "GetCallerIdentity, AssumeRole (multi-account; the role must exist in IAM), web identity (an expired token is refused), session and federation tokens (DurationSeconds 900 or more; with signature checking on, expired credentials are refused)",
-   "not_yet": "trust policies are not checked, web identity tokens are not verified"
+   "covered": "GetCallerIdentity, AssumeRole (multi-account; the role's trust policy, `ExternalId` and `MaxSessionDuration` are checked, and `Policy` and `PolicyArns` limit the session), web identity and SAML (the trust policy must name the provider; an expired token is refused), session and federation tokens (DurationSeconds 900 or more; `GetFederationToken` takes a session policy; with signature checking on, expired credentials are refused)",
+   "not_yet": "web identity tokens and SAML assertions are not verified (the signature is not checked), temporary credentials do not survive a restart"
   },
   "swf": {
    "title": "Amazon Simple Workflow Service",
@@ -3507,7 +3507,7 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "organizations, OUs, accounts, policies and their attachment; Cedar policy stores, schemas, templates and IsAuthorized (with Cognito tokens); indexes, views and search",
+   "covered": "organizations, OUs, accounts, policies and their attachment (a closed account is SUSPENDED and its calls get `AccountProblem`; a reset clears it, as AWS has no reopen); Cedar policy stores, schemas, templates and IsAuthorized (with Cognito tokens); indexes, views and search",
    "not_yet": "SCPs don't restrict root; list operations return one page"
   },
   "vmwareengine": {

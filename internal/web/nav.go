@@ -284,7 +284,7 @@ type hit struct {
 var pages = []hit{
 	{Label: "Home", Href: "/_pogi/", Icon: "home"}, {Label: "Activity", Href: "/_pogi/requests", Icon: "pulse"},
 	{Label: "Flows", Href: "/_pogi/flows", Icon: "map"}, {Label: "Services", Href: "/_pogi/services", Icon: "grid"},
-	{Label: "Map", Href: "/_pogi/map", Icon: "map"}, {Label: "IAM policy", Href: "/_pogi/iam", Icon: "lock"},
+	{Label: "Map", Href: "/_pogi/map", Icon: "map"}, {Label: "Accounts", Href: "/_pogi/accounts", Icon: "folder"}, {Label: "IAM", Href: "/_pogi/iam", Icon: "lock"},
 	{Label: "Cost estimate", Href: "/_pogi/cost", Icon: "dollar"}, {Label: "Terraform", Href: "/_pogi/terraform", Icon: "box"}, {Label: "SQL editor", Href: "/_pogi/sql", Icon: "db"},
 	{Label: "Logs", Href: "/_pogi/logs", Icon: "logs"}, {Label: "Secrets", Href: "/_pogi/secrets", Icon: "key"},
 	{Label: "Inbox", Href: "/_pogi/inbox", Icon: "mail"}, {Label: "Chaos", Href: "/_pogi/chaos", Icon: "bolt"},
@@ -368,9 +368,10 @@ func (ui *UI) search(w http.ResponseWriter, r *http.Request) {
 			if cloud != "" && info.Cloud != cloud {
 				continue
 			}
+			rowScope := ui.scope(r).forCloud(info.Cloud)
 			for _, t := range b.Resources() {
 				for _, row := range t.Rows {
-					if len(row) > 0 && strings.Contains(strings.ToLower(row[0]), q) && len(res) < 8 {
+					if len(row) > 0 && rowScope.keeps(t, row) && strings.Contains(strings.ToLower(row[0]), q) && len(res) < 8 {
 						res = append(res, hit{Label: row[0], Hint: info.Title + " · " + strings.TrimSuffix(t.Name, "s"), Href: link(info.Name, t.Name, row), Drawer: true, Icon: "box"})
 					}
 				}

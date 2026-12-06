@@ -10,9 +10,9 @@ import (
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res := core.Table{Name: "Resources", Columns: []string{"Name", "Access key"}}
+	res := core.Table{Name: "Resources", Columns: []string{"Name", "Access key", "Location"}}
 	for _, k := range core.SortedKeys(s.st.Keys) {
-		res.Rows = append(res.Rows, []string{k, s.st.Keys[k]})
+		res.Rows = append(res.Rows, []string{k, s.st.Keys[k], s.st.ARM.LocationOf("Microsoft.SignalRService/signalR", k)})
 	}
 	conns := core.Table{Name: "Connections", Columns: []string{"Id", "Resource", "Hub", "User"}}
 	groups := core.Table{Name: "Groups", Columns: []string{"Group", "Resource", "Hub", "Connections", "Users"}}

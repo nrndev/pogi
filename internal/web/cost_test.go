@@ -192,3 +192,24 @@ func TestCostNewRegion(t *testing.T) {
 		t.Fatalf("monthly %v, want about the listed key price %v", out.Monthly, key)
 	}
 }
+
+// Traffic is counted by account and name: a queue of the same name in another account does not take the cost.
+func TestCostTrafficIsPerAccount(t *testing.T) {
+	ctx := context.Background()
+	c := start(t, "sqs")
+	as := func(acct string) *sqs.Client { return sqs.NewFromConfig(awstest.ConfigAs(t, c.base, acct, "x", "")) }
+	for _, a := range []string{"111111111111", "222222222222"} {
+		if _, err := as(a).CreateQueue(ctx, &sqs.CreateQueueInput{QueueName: aws.String("jobs")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q, err := as("111111111111").GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String("jobs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		as("111111111111").SendMessage(ctx, &sqs.SendMessageInput{QueueUrl: q.QueueUrl, MessageBody: aws.String("x")})
+	}
+	c.cookie("pogi-account", "222222222222")
+	want(t, c.get("/_pogi/cost"), ">jobs<", "0 requests")
+}

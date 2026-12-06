@@ -15,7 +15,7 @@ pogi can check every call against IAM (the rules for who may call what), or only
 | `soft` | Every call is allowed. Calls that strict mode would deny are flagged in the IAM page and in Activity. |
 | `strict` | Calls without an allowing policy fail with `AccessDenied`, with AWS's own error message. |
 
-pogi always allows calls made as root or with the default `test` credentials, and never records them. It checks only calls signed with an IAM user's access key, or by an assumed role. A Lambda function acts as its execution role, so a missing permission shows up locally. `iam:SimulatePrincipalPolicy` uses the same checker.
+pogi always allows calls made with the default `test` credentials, and never records them. An account's root (its 12-digit key) can do everything its organization's service control policies allow. A call signed with an IAM user's access key, or by an assumed role, is checked in full. A Lambda function acts as its execution role, so a missing permission shows up locally. `iam:SimulatePrincipalPolicy` uses the same checker.
 
 ## Set the mode when pogi starts
 
@@ -38,7 +38,7 @@ Flags beat environment variables, which beat the file.
 
 ## Change the mode while pogi runs
 
-Use the **Enforcement** switch on the console's IAM page, or post to the console:
+Use the **Default for all accounts** switch on the console's IAM page (an account can have its own mode on the Accounts page), or post to the console:
 
 ```bash
 curl -X POST -d mode=strict http://localhost:7644/_pogi/iam/mode
@@ -53,7 +53,7 @@ pogi status | head -1
 ```
 
 ```text title="Output"
-pogi 0.2.0 at http://localhost:7644 · up 2m37s · region us-east-1 · persistence false · iam soft
+pogi 0.3.0 at http://localhost:7644 · up 2m37s · region us-east-1 · persistence false · iam soft
 ```
 
 The mode applies to all three clouds.
@@ -74,11 +74,11 @@ Add `&fmt=tf` for Terraform. If nothing is recorded for that principal, the resp
 curl "http://localhost:7644/_pogi/iam/gcp/snippet?principal=serviceAccount:<service-account-email>"
 ```
 
-**Azure:** open the Azure tab of the IAM page. It shows a least-privilege custom role as JSON, or as Azure CLI commands. The download is at `/_pogi/iam/azure/policy`.
+**Azure:** open the **Record and generate** tab of the IAM page, on Azure. It shows a least-privilege custom role as JSON, or as Azure CLI commands. The download is at `/_pogi/iam/azure/policy`.
 
 ## Attach the policy
 
-1. Choose **Attach** on the IAM page.
+1. Open the **Record and generate** tab of the IAM page and choose **Attach**.
 2. pogi shows what the new version adds. Confirm.
 
 ![The attach step: the policy name, the new version and the three actions it adds.](../images/i3-attach.jpg)
@@ -103,7 +103,7 @@ All of these respond with a redirect and no body.
 
 | Action | Console | Form post |
 |---|---|---|
-| Undo an attach | **Undo** on the IAM page, right after the attach | `/_pogi/iam/undo`, `/_pogi/iam/gcp/undo`, `/_pogi/iam/azure/undo` |
+| Undo an attach | **Undo** on the Record and generate tab, right after the attach | `/_pogi/iam/undo`, `/_pogi/iam/gcp/undo`, `/_pogi/iam/azure/undo` |
 | Clear what pogi recorded for one principal | **Restart recording** | `/_pogi/iam/restart` (and the same under `gcp/` and `azure/`), with `principal` |
 
 ## Check signatures too
@@ -130,12 +130,16 @@ identities:
 
 ## Limits
 
-- Enforcement covers identity policies, permissions boundaries, service control policies (in an organization), S3 bucket policies and API Gateway resource policies (their `Deny` statements only). Other resource-based policies, such as SQS, SNS and KMS key policies, are not checked yet.
+- On AWS, enforcement covers identity policies, permissions boundaries, session policies, service control policies (in an organization), role trust policies and the resource policies of S3, SQS, SNS, KMS, Lambda and Secrets Manager. API Gateway resource policies count for their `Deny` statements only. The resource policies of other services, such as EventBridge buses and ECR, are not checked.
 - The check after an attach uses no condition keys. A policy that allows a call only under a condition can still read as "would deny".
-- Google Cloud checks calls made with the access token of a service account you created in IAM. Azure checks calls made with the token of a service principal or managed identity you created. Other callers are never checked.
+- Google Cloud checks calls made with the access token of a service account you created in IAM, or of a user (listed in `pogi.yaml`, or any email in a token). Azure checks calls made with the token of a service principal or managed identity. A role assigned to a group counts for its members. Other callers are never checked.
+- Session policies and temporary credentials are kept in memory and stop working after a restart.
+- pogi reads the claims of a web identity token or a SAML assertion and does not check its signature.
+- A managed identity cannot be a member of a group.
 
 ## See also
 
+- [Test what your users can do](test-what-your-users-can-do.md)
 - [Least privilege tutorial](../tutorials/least-privilege.md)
 - [IAM: record, then enforce](../explanation/iam.md)
 - [Console](../reference/console.md)

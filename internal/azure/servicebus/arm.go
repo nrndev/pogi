@@ -21,6 +21,7 @@ const namespaces = "Microsoft.ServiceBus/namespaces"
 
 func (s *Service) registerARM() {
 	h := s.hub
+	arm.Register(h, arm.Provider{Type: "Microsoft.ServiceBus", Actions: map[string]func(*core.Ctx, arm.ID, map[string]any) (any, error){"checkNameAvailability": armres.CheckName(&s.mu, &s.st.ARM, namespaces, "NameInUse", "The specified namespace name %s is already in use.")}})
 	arm.Register(h, arm.Provider{Type: namespaces, Async: true, Put: s.putNamespace, Get: s.getNamespace, Delete: s.deleteNamespace, List: s.listNamespaces})
 	arm.Register(h, armres.ServiceProvider(namespaces+"/networkRuleSets", func(p map[string]any) map[string]any {
 		return armres.Defaults(p, map[string]any{"defaultAction": "Allow", "publicNetworkAccess": "Enabled", "trustedServiceAccessEnabled": false,
@@ -56,6 +57,12 @@ func (s *Service) namespaceView(c *core.Ctx, r map[string]any, created time.Time
 }
 
 func (s *Service) putNamespace(c *core.Ctx, id arm.ID, body map[string]any) (map[string]any, error) {
+	s.mu.Lock()
+	held := s.st.ARM.Held(namespaces, id)
+	s.mu.Unlock()
+	if held {
+		return nil, core.Errorf(http.StatusConflict, "Conflict", "The specified namespace name %s is already in use.", id.Name())
+	}
 	r := armres.Envelope(id, body)
 	s.CreateNamespace(id.Name())
 	s.mu.Lock()
@@ -76,6 +83,12 @@ func (s *Service) getNamespace(c *core.Ctx, id arm.ID) (map[string]any, error) {
 }
 
 func (s *Service) deleteNamespace(c *core.Ctx, id arm.ID) error {
+	s.mu.Lock()
+	_, ok := s.st.ARM.Get(id)
+	s.mu.Unlock()
+	if !ok { // another subscription's namespace of this name is not ours to delete
+		return nil
+	}
 	s.DeleteNamespace(id.Name())
 	s.mu.Lock()
 	s.st.ARM.Delete(id)

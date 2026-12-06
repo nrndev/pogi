@@ -13,7 +13,7 @@ archives:
     format_overrides:
       - goos: windows
         formats: [zip]
-    files: [LICENSE, README.md]
+    files: [LICENSE, NOTICE, README.md]
 # Linux packages for apt/dpkg and dnf/rpm users: sudo apt install ./pogi_<version>_linux_amd64.deb.
 # The binary is static, so the packages depend on nothing.
 nfpms:

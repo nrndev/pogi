@@ -117,11 +117,11 @@ func (a s3Store) MakeBucket(n string) error {
 func (a s3Store) DropBucket(n string) error { return a.s.DeleteBucket(n) }
 
 // write runs a write the console makes straight on a service and logs it in Activity, marked "console".
-// Writes that go through the hub are logged there; the rest come through here.
-func (ui *UI) write(svc, op, target string, f func() error) error {
+// Writes that go through the hub are logged there; the rest come through here. account is the one the write goes to.
+func (ui *UI) write(account, svc, op, target string, f func() error) error {
 	start := time.Now()
 	err := f()
-	ui.hub.LogConsole(svc, op, target, time.Since(start), err)
+	ui.hub.LogConsole(account, svc, op, target, time.Since(start), err)
 	return err
 }
 
@@ -133,16 +133,16 @@ type loggedStore struct {
 }
 
 func (l loggedStore) Upload(b, k, ct string, d []byte) error {
-	return l.ui.write(l.svc, "PutObject", b+"/"+k, func() error { return l.objectStore.Upload(b, k, ct, d) })
+	return l.ui.write(core.DefaultAccount, l.svc, "PutObject", b+"/"+k, func() error { return l.objectStore.Upload(b, k, ct, d) })
 }
 func (l loggedStore) Remove(b, k string) error {
-	return l.ui.write(l.svc, "DeleteObject", b+"/"+k, func() error { return l.objectStore.Remove(b, k) })
+	return l.ui.write(core.DefaultAccount, l.svc, "DeleteObject", b+"/"+k, func() error { return l.objectStore.Remove(b, k) })
 }
 func (l loggedStore) MakeBucket(n string) error {
-	return l.ui.write(l.svc, "CreateBucket", n, func() error { return l.objectStore.MakeBucket(n) })
+	return l.ui.write(core.DefaultAccount, l.svc, "CreateBucket", n, func() error { return l.objectStore.MakeBucket(n) })
 }
 func (l loggedStore) DropBucket(n string) error {
-	return l.ui.write(l.svc, "DeleteBucket", n, func() error { return l.objectStore.DropBucket(n) })
+	return l.ui.write(core.DefaultAccount, l.svc, "DeleteBucket", n, func() error { return l.objectStore.DropBucket(n) })
 }
 
 func (ui *UI) store(svc string) objectStore {
@@ -321,7 +321,7 @@ func (ui *UI) sqsQueue(w http.ResponseWriter, r *http.Request) {
 
 func (ui *UI) sqsCreate(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.FormValue("name"))
-	err := ui.write("sqs", "CreateQueue", name, func() error { return ui.sqs().Create(core.DefaultAccount, ui.hub.Cfg.Region, name) })
+	err := ui.write(core.DefaultAccount, "sqs", "CreateQueue", name, func() error { return ui.sqs().Create(core.DefaultAccount, ui.hub.Cfg.Region, name) })
 	done(w, r, "/_pogi/resources/sqs", "Queue "+name+" created", err)
 }
 
@@ -386,7 +386,7 @@ func (ui *UI) sqsCLI(w http.ResponseWriter, r *http.Request) {
 
 func (ui *UI) sqsPurge(w http.ResponseWriter, r *http.Request) {
 	acct, region, name := r.PathValue("account"), r.PathValue("region"), r.PathValue("name")
-	err := ui.write("sqs", "PurgeQueue", name, func() error { return ui.sqs().Purge(acct, region, name) })
+	err := ui.write(acct, "sqs", "PurgeQueue", name, func() error { return ui.sqs().Purge(acct, region, name) })
 	stay(w, r, "/_pogi/sqs/"+acct+"/"+region+"/"+url.PathEscape(name), "Queue purged", err)
 }
 
@@ -498,7 +498,7 @@ func (ui *UI) snsPublish(w http.ResponseWriter, r *http.Request) {
 	s, _ := ui.hub.Service("sns").(*sns.Service)
 	topic := r.FormValue("topic")
 	_, region, account, _, _ := core.ParseARN(topic)
-	err := ui.write("sns", "Publish", topic, func() error {
+	err := ui.write(account, "sns", "Publish", topic, func() error {
 		_, err := s.PublishConsole(account, region, topic, r.FormValue("subject"), r.FormValue("message"))
 		return err
 	})
@@ -511,7 +511,7 @@ func (ui *UI) eventsPut(w http.ResponseWriter, r *http.Request) {
 	if detail == "" {
 		detail = "{}"
 	}
-	err := ui.write("events", "PutEvents", r.FormValue("bus"), func() error {
+	err := ui.write(core.DefaultAccount, "events", "PutEvents", r.FormValue("bus"), func() error {
 		_, err := e.PutEvent(core.DefaultAccount, ui.hub.Cfg.Region, r.FormValue("bus"), r.FormValue("source"), r.FormValue("detailType"), detail)
 		return err
 	})

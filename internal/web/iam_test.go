@@ -20,7 +20,7 @@ import (
 func TestIAMPage(t *testing.T) {
 	ctx := context.Background()
 	c := start(t, "iam", "sqs")
-	want(t, c.get("/_pogi/iam"), "No calls recorded yet")
+	want(t, c.get("/_pogi/iam?tab=generate"), "No calls recorded yet")
 
 	admin := iam.NewFromConfig(awstest.Config(t, c.base))
 	admin.CreateUser(ctx, &iam.CreateUserInput{UserName: aws.String("ci")})
@@ -34,10 +34,10 @@ func TestIAMPage(t *testing.T) {
 	queue, _ := q.CreateQueue(ctx, &sqs.CreateQueueInput{QueueName: aws.String("audit")})
 	q.SendMessage(ctx, &sqs.SendMessageInput{QueueUrl: queue.QueueUrl, MessageBody: aws.String("x")})
 
-	page := c.get("/_pogi/iam")
+	page := c.get("/_pogi/iam?tab=generate")
 	want(t, page, `/_pogi/iam/attach?principal=arn%3aaws%3aiam%3a%3a`) // escaped once, not twice
 	want(t, page, "user/ci", "sqs:SendMessage", "would deny", "sqs:CreateQueue", "allowed", "arn:aws:sqs:us-east-1:000000000000:audit", "Attach to user/ci")
-	want(t, c.get("/_pogi/iam?fmt=tf"), `resource &#34;aws_iam_policy&#34; &#34;pogi_ci&#34;`)
+	want(t, c.get("/_pogi/iam?tab=generate&fmt=tf"), `resource &#34;aws_iam_policy&#34; &#34;pogi_ci&#34;`)
 	want(t, c.get("/_pogi/iam/policy?principal=arn:aws:iam::000000000000:user/ci"), `"sqs:SendMessage"`)
 	// an unknown principal is a 404, not another principal's policy
 	if res, err := http.Get(c.base + "/_pogi/iam/policy?principal=arn:aws:iam::000000000000:user/nobody"); err != nil {
@@ -68,7 +68,7 @@ func TestIAMPage(t *testing.T) {
 	}
 
 	// the mode switch, and the badge it brings
-	body, _ = c.post("/_pogi/iam/mode", url.Values{"mode": {"soft"}})
+	body, _ = c.post("/_pogi/iam/mode", url.Values{"mode": {"soft"}, "tab": {"generate"}})
 	want(t, body, "1 would deny", "Soft: every call is allowed")
 	_, final = c.post("/_pogi/iam/mode", url.Values{"mode": {"strict"}, "to": {"/_pogi/requests?show=iam"}})
 	if final != "/_pogi/requests" {
@@ -78,5 +78,5 @@ func TestIAMPage(t *testing.T) {
 		t.Fatal("strict mode let an unallowed call through")
 	}
 	c.post("/_pogi/iam/restart", url.Values{})
-	want(t, c.get("/_pogi/iam"), "Strict: calls without an allowing policy fail")
+	want(t, c.get("/_pogi/iam?tab=generate"), "Strict: calls without an allowing policy fail")
 }

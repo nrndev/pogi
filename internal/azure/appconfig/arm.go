@@ -12,8 +12,16 @@ import (
 // Resource-manager side: configuration stores and their access keys.
 
 func (s *Service) registerARM() {
+	arm.Register(s.hub, arm.Provider{Type: "Microsoft.AppConfiguration", Actions: map[string]func(*core.Ctx, arm.ID, map[string]any) (any, error){
+		"checkNameAvailability": armres.CheckName(&s.mu, &s.st.ARM, "Microsoft.AppConfiguration/configurationStores", "AlreadyExists", "The specified name %s is already in use.")}})
 	arm.Register(s.hub, armres.Stored{Type: "Microsoft.AppConfiguration/configurationStores", Async: true, Mu: &s.mu, St: &s.st.ARM,
 		Put: func(c *core.Ctx, id arm.ID, r map[string]any) error {
+			s.mu.Lock()
+			held := s.st.ARM.Held("Microsoft.AppConfiguration/configurationStores", id)
+			s.mu.Unlock()
+			if held {
+				return core.Errorf(http.StatusConflict, "Conflict", "The specified name %s is already in use.", id.Name())
+			}
 			if err := s.CreateStore(id.Name()); err != nil {
 				return core.Errorf(http.StatusBadRequest, "InvalidResourceName", "%v", err)
 			}
@@ -22,7 +30,14 @@ func (s *Service) registerARM() {
 			s.mu.Unlock()
 			return nil
 		},
-		Delete:    func(c *core.Ctx, id arm.ID) { s.DeleteStore(id.Name()) },
+		Delete: func(c *core.Ctx, id arm.ID) {
+			s.mu.Lock()
+			held := s.st.ARM.Held("Microsoft.AppConfiguration/configurationStores", id)
+			s.mu.Unlock()
+			if !held { // another subscription holds this name: the store is not ours to delete
+				s.DeleteStore(id.Name())
+			}
+		},
 		Tombstone: "deletedConfigurationStores",
 		View: func(c *core.Ctx, r map[string]any) map[string]any {
 			armres.Defaults(r, map[string]any{"sku": map[string]any{"name": "standard"}})

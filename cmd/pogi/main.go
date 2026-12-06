@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -48,7 +49,9 @@ Usage:
   pogi services            services of the running pogi, or those the config enables
   pogi wait [--timeout d]  wait until pogi is ready (for CI)
   pogi config <cmd>        init | validate | print the pogi.yaml settings
-  pogi env [--shell sh]    print SDK environment variables (eval "$(pogi env)"; --hostname aws.localhost)
+  pogi env [--shell sh]    print SDK environment variables (eval "$(pogi env)"; --hostname aws.localhost; --account ID --as user:NAME: sign in as an identity)
+  pogi accounts <cmd>      ls | create | set | rm | reopen AWS accounts, Google projects and Azure subscriptions
+  pogi iam <cmd>           mode | ls | access | simulate | decisions | policy: IAM on every cloud
   pogi aws <args>          run the aws CLI against pogi
   pogi tf                  print a Terraform provider override for pogi
   pogi tf diagram [path]   draw a Terraform folder or plan.json in the console (-o diagram.svg: write a file)
@@ -108,6 +111,10 @@ func main() {
 		err = configCmd(args)
 	case "env":
 		err = env(args)
+	case "accounts", "account":
+		err = accountsCmd(args)
+	case "iam":
+		err = iamCmd(args)
 	case "aws":
 		err = awsCLI(args)
 	case "tf", "terraform":
@@ -385,6 +392,8 @@ func applyEnvDefaults(fs *flag.FlagSet) error {
 	set("services", "POGI_SERVICES", "SERVICES")
 	set("data-dir", "POGI_DATA_DIR")
 	set("region", "POGI_REGION", "DEFAULT_REGION")
+	set("gcp-region", "POGI_GCP_REGION")
+	set("azure-location", "POGI_AZURE_LOCATION")
 	set("lambda", "POGI_LAMBDA")
 	set("iam", "POGI_IAM")
 	set("storage", "POGI_STORAGE")
@@ -543,8 +552,15 @@ func env(args []string) error {
 	shell := fs.String("shell", "sh", "sh | fish | pwsh | dotenv")
 	region := fs.String("region", getenv("AWS_DEFAULT_REGION", "AWS_REGION", "POGI_REGION"), "AWS region")
 	hostname := fs.String("hostname", "", "endpoint host name, e.g. aws.localhost (SDKs then use S3 virtual-host style)")
+	gcpRegion := fs.String("gcp-region", getenv("POGI_GCP_REGION"), "Google Cloud region (default: the running pogi's)")
+	azureLocation := fs.String("azure-location", getenv("POGI_AZURE_LOCATION"), "Azure location (default: the running pogi's)")
+	account := fs.String("account", "", "an AWS account id, Google project or Azure subscription: add the lines that sign in to it")
+	as := fs.String("as", "", "with --account, an identity in it: user:NAME or role:NAME (AWS), sa:EMAIL or a user's email (Google), sp:APPID (Azure)")
 	if _, err := parseMax(fs, args, 0); err != nil {
 		return err
+	}
+	if *as != "" && *account == "" {
+		return usagef("env: --as needs --account")
 	}
 	if !slices.Contains([]string{"sh", "bash", "zsh", "fish", "pwsh", "powershell", "dotenv"}, *shell) {
 		return usagef("env: --shell %q is not one of sh, bash, zsh, fish, pwsh, dotenv", *shell)
@@ -572,8 +588,25 @@ func env(args []string) error {
 			vars = append(vars, "AWS_ENDPOINT_URL_S3="+at("s3."+*hostname))
 		}
 	}
+	if *gcpRegion == "" || *azureLocation == "" { // ask the running pogi; without one, use the defaults
+		st := serverStatus(*ep)
+		*gcpRegion, *azureLocation = cmp.Or(*gcpRegion, st.GCPRegion, core.DefaultGCPRegion), cmp.Or(*azureLocation, st.AzureLocation, core.DefaultAzureLocation)
+	}
+	vars = append(vars, core.LocationEnv(*gcpRegion, *azureLocation)...)
 	if f := gcloudTokenFile(); f != "" { // gcloud reads its token from a file
 		vars = append(vars, "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE="+f)
+	}
+	if *account != "" {
+		lines, err := accountEnv(*ep, *account, *as)
+		if err != nil {
+			return err
+		}
+		// gcloud prefers an access token to a key file, so a key file replaces pogi's own token
+		keyFile := slices.ContainsFunc(lines, func(l string) bool { return strings.HasPrefix(l, "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=") })
+		vars = slices.DeleteFunc(vars, func(kv string) bool {
+			return keyFile && (strings.HasPrefix(kv, "CLOUDSDK_AUTH_ACCESS_TOKEN=") || strings.HasPrefix(kv, "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE="))
+		})
+		vars = append(vars, lines...) // later lines win: the account's key replaces the default "test" key
 	}
 	for _, kv := range vars {
 		k, v, _ := strings.Cut(kv, "=")
@@ -589,6 +622,14 @@ func env(args []string) error {
 		}
 	}
 	return nil
+}
+
+// serverStatus is the running pogi's status, or an empty one when none answers.
+func serverStatus(endpoint string) (st core.Status) {
+	if err := api(endpoint, "GET", "/_pogi/api/info", nil, &st); err != nil {
+		return core.Status{}
+	}
+	return st
 }
 
 // gcloudTokenFile writes the dummy access token gcloud is pointed at
@@ -785,7 +826,7 @@ func terraform(args []string) error {
 	setUsage(fs, "Print a Terraform provider override that points the provider at pogi.",
 		"pogi tf [flags]\npogi tf diagram [folder | plan.json] [flags]", "pogi tf > pogi_override.tf")
 	ep := endpointFlag(fs)
-	region := fs.String("region", "", "region (default us-east-1 for aws, us-central1 for gcp)")
+	region := fs.String("region", "", "region (default: the running pogi's; us-east-1 for aws, us-central1 for gcp)")
 	cloud := fs.String("cloud", "aws", "aws, gcp or azure")
 	project := fs.String("project", core.DefaultProject, "Google Cloud project")
 	metadataHost := fs.String("metadata-host", "", "azurerm's metadata_host: host:port (default host.docker.internal and the endpoint's port)")
@@ -794,9 +835,7 @@ func terraform(args []string) error {
 	}
 	switch *cloud {
 	case "gcp":
-		if *region == "" {
-			*region = "us-central1"
-		}
+		*region = cmp.Or(*region, serverStatus(*ep).GCPRegion, core.DefaultGCPRegion)
 		googleProvider(*ep, *project, *region)
 		return nil
 	case "azure":

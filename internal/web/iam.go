@@ -17,7 +17,7 @@ import (
 
 func init() {
 	badgeFuncs = append(badgeFuncs, func(ui *UI, r *http.Request, b map[string]badge) {
-		mode := ui.iamMode()
+		mode := ui.iamModeIn(r, core.AWS)
 		if mode == "off" {
 			return
 		}
@@ -37,7 +37,7 @@ func init() {
 		for _, p := range iam.Recorded(ui.hub) {
 			for _, c := range p.WouldDeny() {
 				out = append(out, note{Time: c.Last, Kind: "warn", Icon: "lock", Title: "IAM would deny " + c.Action,
-					Text: iamLabel(p.ARN) + " → " + iam.Short(c.Resource) + " · soft mode", Href: "/_pogi/iam?principal=" + url.QueryEscape(p.ARN)})
+					Text: iamLabel(p.ARN) + " → " + iam.Short(c.Resource) + " · soft mode", Href: "/_pogi/iam?tab=generate&principal=" + url.QueryEscape(p.ARN)})
 			}
 		}
 		slices.SortFunc(out, func(a, b note) int { return b.Time.Compare(a.Time) })
@@ -62,12 +62,25 @@ func (ui *UI) iamRoutes(m *http.ServeMux) {
 	}
 }
 
-// iamMode is the enforcement mode, never "".
-func (ui *UI) iamMode() string {
-	if m := ui.hub.IAMMode(); m == "soft" || m == "strict" {
+// iamMode is the global enforcement mode, never "".
+func (ui *UI) iamMode() string { return modeName(ui.hub.IAMMode()) }
+
+func modeName(m string) string {
+	if m == "soft" || m == "strict" {
 		return m
 	}
 	return "off"
+}
+
+// iamModeIn is the mode of the account, project or subscription this request's scope looks at, in the
+// given cloud: its own override, else the global mode. Never "".
+func (ui *UI) iamModeIn(r *http.Request, cloud string) string {
+	s := ui.scope(r)
+	id := map[string]string{core.AWS: s.Account, core.GCP: s.Project, core.Azure: s.Subscription}[cloud]
+	if id == all {
+		return ui.iamMode()
+	}
+	return modeName(ui.hub.IAMModeFor(cloud, id))
 }
 
 // iamLabel is "role/orders-worker" for an ARN.
@@ -84,9 +97,11 @@ type iamRow struct {
 // iamHead is the part of every cloud's IAM view the shared "iam-head" template draws: the
 // enforcement switch (one mode for all clouds) and, when the cloud picker is on All, the cloud tabs.
 type iamHead struct {
-	Mode, Selected, Sub string
-	View                string // the cloud this view shows
-	Tabs                bool
+	Mode, Selected, Sub, Tab string
+	TabList                  []iamTab
+	Default                  string // the mode for all accounts, which the head's buttons set; Mode is the scoped account's
+	View                     string // the cloud this view shows
+	Tabs                     bool
 }
 
 // iamViews are the IAM page's Google Cloud and Azure views, keyed by cloud; each registers its
@@ -99,13 +114,14 @@ var (
 // iamHeadFor is the head of the IAM view this request shows: the picked cloud, or with All the
 // ?c= tab (AWS by default).
 func (ui *UI) iamHeadFor(r *http.Request) iamHead {
-	h := iamHead{Mode: ui.iamMode(), View: ui.cloud(r)}
+	h := iamHead{View: ui.cloud(r), Tab: iamTabOf(r), TabList: iamTabs}
 	if h.View == "" {
 		h.Tabs, h.View = true, core.AWS
 		if c := r.URL.Query().Get("c"); c == core.GCP || c == core.Azure {
 			h.View = c
 		}
 	}
+	h.Mode, h.Default = ui.iamModeIn(r, h.View), ui.iamMode()
 	return h
 }
 
@@ -162,6 +178,10 @@ func iamDefault(ps []iam.Principal) (iam.Principal, bool) {
 
 func (ui *UI) iamPage(w http.ResponseWriter, r *http.Request) {
 	q, head := r.URL.Query(), ui.iamHeadFor(r)
+	if head.Tab != "generate" {
+		ui.iamCenter(w, r, head, nil)
+		return
+	}
 	if head.View != core.AWS {
 		if f := iamViews[head.View]; f != nil {
 			f(ui, w, r, head)
@@ -229,7 +249,7 @@ func (ui *UI) iamAttachPage(w http.ResponseWriter, r *http.Request) {
 	want := r.URL.Query().Get("principal")
 	p, ok := iamPick(ui.iamPrincipals(r), want)
 	if !ok {
-		back(w, r, "/_pogi/iam", fmt.Errorf("%s has no recorded calls", want))
+		back(w, r, "/_pogi/iam?tab=generate", fmt.Errorf("%s has no recorded calls", want))
 		return
 	}
 	v, exists := iam.NextVersion(ui.hub, p.ARN)
@@ -266,10 +286,17 @@ func (ui *UI) iamModeSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !strings.HasPrefix(to, "/_pogi/") {
-		to = "/_pogi/iam?principal=" + url.QueryEscape(r.FormValue("principal"))
-		if c := r.FormValue("c"); c == core.GCP || c == core.Azure {
-			to += "&c=" + c
+		v := url.Values{}
+		if p := r.FormValue("principal"); p != "" {
+			v.Set("principal", p)
 		}
+		if c := r.FormValue("c"); c == core.GCP || c == core.Azure {
+			v.Set("c", c)
+		}
+		if t := r.FormValue("tab"); slices.ContainsFunc(iamTabs, func(x iamTab) bool { return x.ID == t }) {
+			v.Set("tab", t)
+		}
+		to = "/_pogi/iam?" + v.Encode()
 	}
 	ui.hub.SetIAMMode(mode)
 	done(w, r, to, "Enforcement: "+mode, nil)
@@ -277,5 +304,5 @@ func (ui *UI) iamModeSet(w http.ResponseWriter, r *http.Request) {
 
 func (ui *UI) iamRestart(w http.ResponseWriter, r *http.Request) {
 	iam.Restart(ui.hub, r.FormValue("principal"))
-	done(w, r, "/_pogi/iam", "Recording cleared", nil)
+	done(w, r, "/_pogi/iam?tab=generate", "Recording cleared", nil)
 }

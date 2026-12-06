@@ -104,8 +104,8 @@ func (s *Service) Recorded() []Principal {
 	for _, p := range out {
 		for i, c := range p.Actions {
 			if c.Modelled() {
-				ok, why := s.decide(p.Member, c.Service, c.Perm, c.Sample, c.Project)
-				p.Actions[i].Verdict, p.Actions[i].Reason = map[bool]string{true: "allowed", false: "denied"}[ok], why
+				d := s.decide(p.Member, c.Service, c.Perm, c.Sample, c.Project, time.Now())
+				p.Actions[i].Verdict, p.Actions[i].Reason = map[bool]string{true: "allowed", false: "denied"}[d.Allowed], d.Reason
 			}
 		}
 		slices.SortStableFunc(p.Actions, func(a, b Call) int { return b.Count - a.Count })
@@ -137,4 +137,31 @@ func (p Principal) WouldDeny() []Call {
 		}
 	}
 	return out
+}
+
+// dump copies the recorder, for saving.
+func (r *recorder) dump() []Principal {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []Principal
+	for _, p := range r.m {
+		c := *p
+		c.Actions = slices.Clone(p.Actions)
+		out = append(out, c)
+	}
+	slices.SortFunc(out, func(a, b Principal) int { return strings.Compare(a.Member, b.Member) })
+	return out
+}
+
+// restore replaces the recorder with saved principals.
+func (r *recorder) restore(ps []Principal) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.m = nil
+	for _, p := range ps {
+		if r.m == nil {
+			r.m = map[string]*Principal{}
+		}
+		r.m[p.Member] = &Principal{p.Member, p.Since, p.Calls, p.Actions}
+	}
 }

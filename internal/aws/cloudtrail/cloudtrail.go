@@ -1046,15 +1046,16 @@ func (s *Service) Resources() []core.Table {
 		t := s.st.Trails[k]
 		trails.Rows = append(trails.Rows, []string{t.Name, t.HomeRegion, t.Account, t.S3BucketName, strconv.FormatBool(t.Logging)})
 	}
-	stores := core.Table{Name: "Event data stores", Columns: []string{"Name", "Status", "ARN"}}
+	stores := core.Table{Name: "Event data stores", Columns: []string{"Name", "Status", "ARN", "Account"}}
 	for _, arn := range core.SortedKeys(s.st.Stores) {
-		stores.Rows = append(stores.Rows, []string{s.st.Stores[arn].Name, s.st.Stores[arn].Status, arn})
+		_, _, account, _, _ := core.ParseARN(arn)
+		stores.Rows = append(stores.Rows, []string{s.st.Stores[arn].Name, s.st.Stores[arn].Status, arn, account})
 	}
-	events := core.Table{Name: "Events", Log: true, Columns: []string{"Event ID", "Event", "Time", "Source", "Region", "User"}}
+	events := core.Table{Name: "Events", Log: true, Columns: []string{"Event ID", "Event", "Time", "Source", "Region", "User", "Account"}}
 	evs := s.recent()
 	for i := len(evs) - 1; i >= max(0, len(evs)-100); i-- {
 		e := evs[i].out
-		events.Rows = append(events.Rows, []string{e.EventId, e.EventName, time.Time(e.EventTime).Format(time.RFC3339), e.EventSource, evs[i].region, e.Username})
+		events.Rows = append(events.Rows, []string{e.EventId, e.EventName, time.Time(e.EventTime).Format(time.RFC3339), e.EventSource, evs[i].region, e.Username, evs[i].account})
 	}
 	return []core.Table{trails, stores, events}
 }

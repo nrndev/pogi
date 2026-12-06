@@ -910,3 +910,31 @@ func TestIntegrationDefaultsAndAuthorizerTTL(t *testing.T) {
 		}
 	}
 }
+
+// API keys and usage plans belong to the account that made them.
+func TestKeysAndPlansPerAccount(t *testing.T) {
+	e := setup(t)
+	a := apigateway.NewFromConfig(awstest.ConfigAs(t, e.url, "111111111111", "x", ""))
+	b := apigateway.NewFromConfig(awstest.ConfigAs(t, e.url, "222222222222", "x", ""))
+	key := must(a.CreateApiKey(ctx, &apigateway.CreateApiKeyInput{Name: aws.String("k"), Enabled: true}))
+	plan := must(a.CreateUsagePlan(ctx, &apigateway.CreateUsagePlanInput{Name: aws.String("p")}))
+	if l := must(b.GetApiKeys(ctx, &apigateway.GetApiKeysInput{})); len(l.Items) != 0 {
+		t.Errorf("account B lists %d keys of A", len(l.Items))
+	}
+	if l := must(b.GetUsagePlans(ctx, &apigateway.GetUsagePlansInput{})); len(l.Items) != 0 {
+		t.Errorf("account B lists %d plans of A", len(l.Items))
+	}
+	var nf *types.NotFoundException
+	if _, err := b.GetApiKey(ctx, &apigateway.GetApiKeyInput{ApiKey: key.Id}); !errors.As(err, &nf) {
+		t.Errorf("B gets A's key: %v", err)
+	}
+	if _, err := b.GetUsagePlan(ctx, &apigateway.GetUsagePlanInput{UsagePlanId: plan.Id}); !errors.As(err, &nf) {
+		t.Errorf("B gets A's plan: %v", err)
+	}
+	if _, err := b.DeleteApiKey(ctx, &apigateway.DeleteApiKeyInput{ApiKey: key.Id}); !errors.As(err, &nf) {
+		t.Errorf("B deletes A's key: %v", err)
+	}
+	if l := must(a.GetApiKeys(ctx, &apigateway.GetApiKeysInput{})); len(l.Items) != 1 {
+		t.Errorf("owner lists %d keys, want 1", len(l.Items))
+	}
+}

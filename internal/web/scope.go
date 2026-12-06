@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,14 +10,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nrndev/pogi/internal/config"
 	"github.com/nrndev/pogi/internal/core"
 )
 
 // The header's switcher: which AWS account and region, Google Cloud project and Azure subscription
 // the console looks at. It scopes the resource tables and is the identity forms submit as. It is kept in
-// cookies and defaults to pogi's own defaults; "*" shows everything.
+// cookies and defaults to pogi's own defaults (the configured regions); "*" shows everything.
 
-type scope struct{ Account, Region, Project, Subscription, Location, Group, AzLocation string }
+type scope struct {
+	Account, Region, Project, Subscription, Location, Group, AzLocation string
+	defLoc, defAz                                                       string // the configured Google region and Azure location: where a create goes when the filter says "*"
+}
 
 const all = "*"
 
@@ -34,20 +39,21 @@ func (ui *UI) scope(r *http.Request) scope {
 		return def
 	}
 	return scope{get("account", core.DefaultAccount), get("region", ui.hub.Cfg.Region), get("project", core.DefaultProject), get("subscription", core.AzureSubscription),
-		get("location", all), get("group", all), get("azlocation", all)}
+		get("location", ui.hub.Cfg.GCPRegion), get("group", all), get("azlocation", ui.hub.Cfg.AzureLoc), ui.hub.Cfg.GCPRegion, ui.hub.Cfg.AzureLoc}
 }
 
-// What a create uses when the scope says "*" (all). The Google and Azure filters start at "*", as their
-// own consoles list every location and resource group.
+// What a create uses when the scope says "*" (all), if no region is configured. The Google and Azure
+// location filters start at the configured region; the resource group filter starts at "*", as Azure's
+// own console lists every group.
 const (
-	defaultLocation   = "us-central1"
+	defaultLocation   = core.DefaultGCPRegion
 	defaultGroup      = "pogi"
-	defaultAzLocation = "eastus"
+	defaultAzLocation = core.DefaultAzureLocation
 )
 
 // defaults is the scope with nothing changed.
 func (ui *UI) defaults() scope {
-	return scope{core.DefaultAccount, ui.hub.Cfg.Region, core.DefaultProject, core.AzureSubscription, all, all, all}
+	return scope{core.DefaultAccount, ui.hub.Cfg.Region, core.DefaultProject, core.AzureSubscription, ui.hub.Cfg.GCPRegion, all, ui.hub.Cfg.AzureLoc, ui.hub.Cfg.GCPRegion, ui.hub.Cfg.AzureLoc}
 }
 
 // filters counts the values that are not the default, for the pill of "All clouds".
@@ -88,9 +94,9 @@ func (s scope) project() string {
 }
 
 // location is where a Google create goes, group and azLocation are where an Azure one goes.
-func (s scope) location() string   { return orAll(s.Location, defaultLocation) }
+func (s scope) location() string   { return orAll(s.Location, cmp.Or(s.defLoc, defaultLocation)) }
 func (s scope) group() string      { return orAll(s.Group, defaultGroup) }
-func (s scope) azLocation() string { return orAll(s.AzLocation, defaultAzLocation) }
+func (s scope) azLocation() string { return orAll(s.AzLocation, cmp.Or(s.defAz, defaultAzLocation)) }
 
 func orAll(v, def string) string {
 	if v == all || v == "" {
@@ -113,6 +119,28 @@ func (s scope) Regions() []string {
 		out = append([]string{s.Region}, out...)
 	}
 	return append([]string{all}, out...)
+}
+
+// Locations are the Google Cloud location selector's options: every region, "global" and the multi-regions.
+func (s scope) Locations() []string {
+	return withCurrent(s.Location, append([]string{"global", "US", "EU", "ASIA"}, config.GCPRegions...))
+}
+
+// AzLocations are the Azure location selector's options.
+func (s scope) AzLocations() []string {
+	var l []string
+	for _, x := range config.AzureLocations {
+		l = append(l, x[0])
+	}
+	return withCurrent(s.AzLocation, l)
+}
+
+// withCurrent is the options of a selector with "*" first; a cookie's value that is not one of them goes after it.
+func withCurrent(cur string, opts []string) []string {
+	if cur != all && !slices.Contains(opts, cur) {
+		opts = append([]string{cur}, opts...)
+	}
+	return append([]string{all}, opts...)
 }
 
 func contains(l []string, s string) bool {
@@ -201,9 +229,28 @@ func (s scope) keeps(t core.Table, row []string) bool {
 }
 
 func (s scope) allows(cols, row []string) bool {
-	d, loc := dimsOf(cols, row), strings.ToLower(s.Location)
-	return match(s.Account, d.account) && match(s.Region, d.region) && match(s.Project, d.project) && match(s.Subscription, d.sub) &&
-		match(s.Group, d.group) && (d.loc == "global" || match(loc, d.loc) || strings.HasPrefix(d.loc, loc+"-"))
+	d := dimsOf(cols, row)
+	return (s.Account == all || s.Account == d.account) && match(s.Region, d.region) && match(s.Project, d.project) && match(s.Subscription, d.sub) &&
+		match(s.Group, d.group) && inLocation(strings.ToLower(s.Location), orElse(d.loc, strings.ToLower(d.region)))
+}
+
+// multiRegions are Google's multi-region locations and the regions they hold.
+var multiRegions = map[string]string{"us": "us-", "eu": "europe-", "asia": "asia-"}
+
+// inLocation reports whether a row at place have shows when the filter picks want (lower case). A row
+// with no place or "global" shows everywhere. A zone is in its region (us-central1-a in us-central1),
+// and a multi-region holds its regions: a "us" bucket shows under us-east1, and "eu" under europe-west1.
+// Both ways round: picking "us" also shows the rows in its regions.
+func inLocation(want, have string) bool {
+	switch {
+	case want == all, have == "", have == "global", have == want, strings.HasPrefix(have, want+"-"):
+		return true
+	}
+	if p, ok := multiRegions[have]; ok && strings.HasPrefix(want, p) {
+		return true
+	}
+	p, ok := multiRegions[want]
+	return ok && strings.HasPrefix(have, p)
 }
 
 // dims are the places a row says it lives in; "" is not said.
@@ -238,7 +285,7 @@ func dimsOf(cols, row []string) (d dims) {
 			d.region, d.account = orElse(d.region, r), orElse(d.account, a)
 		case strings.HasPrefix(first, "projects/"):
 			d.project = orElse(d.project, p[1])
-			if len(p) > 3 && p[2] == "locations" {
+			if len(p) > 3 && (p[2] == "locations" || p[2] == "regions" || p[2] == "zones") { // a zone is in its region
 				d.loc = orElse(d.loc, p[3])
 			}
 		case strings.HasPrefix(first, "/subscriptions/"):
@@ -332,6 +379,25 @@ func (ui *UI) pill(s scope, cloud string) string {
 
 type scopeOpt struct{ Value, Label string }
 
+// eachRow calls f for every row of every resource table (log tables left out), with the places the row says it
+// lives in. The scope lists and the Accounts page both count from it.
+func (ui *UI) eachRow(f func(cloud, svc string, t core.Table, row []string, d dims)) {
+	for _, svc := range ui.hub.Services() {
+		b, ok := svc.(core.Browsable)
+		if !ok {
+			continue
+		}
+		for _, t := range b.Resources() {
+			if t.Log {
+				continue
+			}
+			for _, row := range t.Rows {
+				f(svc.Info().Cloud, svc.Info().Name, t, row, dimsOf(t.Columns, row))
+			}
+		}
+	}
+}
+
 // scopeValues is every value pogi holds for the account center's lists, each with how many resources use it.
 // The default and the current value are always offered, and "*" for all.
 func (ui *UI) scopeValues(w http.ResponseWriter, r *http.Request) {
@@ -346,39 +412,34 @@ func (ui *UI) scopeValues(w http.ResponseWriter, r *http.Request) {
 		}
 		n[k][v]++
 	}
-	for _, svc := range ui.hub.Services() {
-		b, ok := svc.(core.Browsable)
-		if !ok {
-			continue
+	ui.eachRow(func(cloud, _ string, t core.Table, row []string, d dims) {
+		switch cloud {
+		case core.AWS:
+			add("account", d.account)
+		case core.GCP:
+			add("project", d.project)
+			add("location", d.loc)
+		default:
+			add("subscription", d.sub)
+			add("azlocation", d.loc)
+			if t.Name == "Resource groups" && len(row) > 0 {
+				add("group", row[0])
+			} else {
+				add("group", d.group)
+			}
 		}
-		cloud := svc.Info().Cloud
-		for _, t := range b.Resources() {
-			if t.Log {
-				continue
+	})
+	for _, a := range ui.hub.Accounts("") { // an account made on the Accounts page is offered before it holds anything
+		if k := map[string]string{core.AWS: "account", core.GCP: "project", core.Azure: "subscription"}[a.Cloud]; a.Status != "closed" {
+			if n[k] == nil {
+				n[k] = map[string]int{}
 			}
-			for _, row := range t.Rows {
-				d := dimsOf(t.Columns, row)
-				switch cloud {
-				case core.AWS:
-					add("account", d.account)
-				case core.GCP:
-					add("project", d.project)
-					add("location", d.loc)
-				default:
-					add("subscription", d.sub)
-					add("azlocation", d.loc)
-					if t.Name == "Resource groups" && len(row) > 0 {
-						add("group", row[0])
-					} else {
-						add("group", d.group)
-					}
-				}
-			}
+			n[k][a.ID] += 0
 		}
 	}
 	out := map[string][]scopeOpt{}
 	for k, want := range map[string][2]string{"account": {cur.Account, def.Account}, "project": {cur.Project, def.Project}, "subscription": {cur.Subscription, def.Subscription},
-		"location": {cur.Location, defaultLocation}, "group": {cur.Group, defaultGroup}, "azlocation": {cur.AzLocation, defaultAzLocation}} {
+		"location": {cur.Location, def.Location}, "group": {cur.Group, defaultGroup}, "azlocation": {cur.AzLocation, def.AzLocation}} {
 		if n[k] == nil {
 			n[k] = map[string]int{}
 		}

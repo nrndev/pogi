@@ -297,6 +297,14 @@ func TestSCPEnforcement(t *testing.T) {
 	if _, err := dev.ListBuckets(ctx, &s3.ListBucketsInput{}); err != nil {
 		t.Fatalf("list still allowed: %v", err)
 	}
+	// SCPs restrict a member account's root user too; its 12-digit access key is the account id
+	devRoot := s3.NewFromConfig(awstest.ConfigAs(t, url, acct, "test", ""), func(o *s3.Options) { o.UsePathStyle = true })
+	if err := create(devRoot, "dev-root"); code(err) != "AccessDenied" || !strings.Contains(err.Error(), "with an explicit deny in a service control policy") {
+		t.Fatalf("SCP deny on the member account's root: %v", err)
+	}
+	if _, err := devRoot.ListBuckets(ctx, &s3.ListBucketsInput{}); err != nil {
+		t.Fatalf("root list still allowed: %v", err)
+	}
 	// SCPs never restrict the management account, even attached to the root
 	attach(deny, root)
 	if err := create(ops, "ops-bucket"); err != nil {

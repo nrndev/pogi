@@ -31,7 +31,7 @@ The web console is at `http://localhost:7644/_pogi/`. Open it in your browser to
 | Kind | Use it to | Pages |
 |---|---|---|
 | Tutorials | Learn pogi by doing. | [First run](tutorials/first-run.md), [Least privilege](tutorials/least-privilege.md), [Estimate a Terraform bill](tutorials/terraform-cost.md) |
-| How-to | Get one job done. | [Install pogi](how-to/install.md), [Troubleshoot](how-to/troubleshoot.md), [Connect your tools](how-to/connect-your-tools.md), [Switch IAM modes](how-to/switch-iam-modes.md), [Inject chaos](how-to/inject-chaos.md), [Save and load snapshots](how-to/save-and-load-snapshots.md), [Estimate cost](how-to/estimate-cost.md), [Estimate Terraform cost](how-to/estimate-terraform-cost.md), [See what a plan changes](how-to/see-what-a-plan-changes.md), [Read flows and the map](how-to/read-flows-and-the-map.md), [Migrate from LocalStack](how-to/migrate-from-localstack.md) |
+| How-to | Get one job done. | [Install pogi](how-to/install.md), [Troubleshoot](how-to/troubleshoot.md), [Connect your tools](how-to/connect-your-tools.md), [Use several accounts](how-to/use-several-accounts.md), [Switch IAM modes](how-to/switch-iam-modes.md), [Test what your users can do](how-to/test-what-your-users-can-do.md), [Inject chaos](how-to/inject-chaos.md), [Save and load snapshots](how-to/save-and-load-snapshots.md), [Estimate cost](how-to/estimate-cost.md), [Estimate Terraform cost](how-to/estimate-terraform-cost.md), [See what a plan changes](how-to/see-what-a-plan-changes.md), [Read flows and the map](how-to/read-flows-and-the-map.md), [Migrate from LocalStack](how-to/migrate-from-localstack.md) |
 | Reference | Look up a command, setting or endpoint. | [CLI](reference/cli.md), [Configuration](reference/configuration.md), [REST API](reference/rest-api.md), [Console](reference/console.md), [Terraform cost](reference/terraform-cost.md), [Coverage](reference/coverage.md), [AWS long-tail services](reference/aws-long-tail.md), [LocalStack to pogi mapping](reference/localstack-mapping.md), [pogi compared](reference/compared.md) |
 | Explanation | Understand why it works this way. | [How pogi works](explanation/how-pogi-works.md), [Flows and the Map](explanation/flows-and-the-map.md), [How Terraform cost works](explanation/how-terraform-cost-works.md), [IAM: record, then enforce](explanation/iam.md), [FAQ](explanation/faq.md) |
 
@@ -39,7 +39,7 @@ The web console is at `http://localhost:7644/_pogi/`. Open it in your browser to
 
 Each guide gets one kind of service working, with the commands for AWS, Google Cloud and Azure and the output they print.
 
-- [Use any service](how-to/use-any-service.md), including the Thin ones: Route 53, Cloud DNS, Azure DNS and the AWS long tail
+- [Use any service](how-to/use-any-service.md), including the Thin ones (pogi stores their resources, but nothing runs behind them): Route 53, Cloud DNS, Azure DNS and the AWS long tail
 - [Use object storage](how-to/use-object-storage.md): S3, Cloud Storage and Blob Storage
 - [Use queues and topics](how-to/use-queues-and-topics.md): SQS, SNS, Pub/Sub and Queue Storage
 - [Use key-value and document databases](how-to/use-nosql-databases.md): DynamoDB, Firestore and Table Storage

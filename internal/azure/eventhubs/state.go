@@ -82,7 +82,7 @@ func normalize(v any) any {
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ns := core.Table{Name: "Namespaces", Columns: []string{"Name", "Event hubs", "Kafka"}}
+	ns := core.Table{Name: "Namespaces", Columns: []string{"Name", "Event hubs", "Kafka", "Location"}}
 	hubs := core.Table{Name: "Event hubs", Columns: []string{"Name", "Namespace", "Partitions", "Retention", "Events", "Consumer groups"}}
 	groups := core.Table{Name: "Consumer groups", Columns: []string{"Name", "Namespace", "Event hub"}}
 	for _, nk := range core.SortedKeys(s.st.Namespaces) {
@@ -93,7 +93,7 @@ func (s *Service) Resources() []core.Table {
 				kafka = "stopped"
 			}
 		}
-		ns.Rows = append(ns.Rows, []string{n.Name, strconv.Itoa(len(n.Hubs)), kafka})
+		ns.Rows = append(ns.Rows, []string{n.Name, strconv.Itoa(len(n.Hubs)), kafka, s.st.ARM.LocationOf(namespaces, n.Name)})
 		for _, hk := range core.SortedKeys(n.Hubs) {
 			h := n.Hubs[hk]
 			events := 0

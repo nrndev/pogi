@@ -4,12 +4,16 @@
 // Resource Manager calls, dataActions and notDataActions for the data plane). pogi's default
 // credentials, requests without a token, and shared-key or SAS requests are never checked.
 //
-// ponytail: no deny assignments, no ABAC conditions, no management groups, no groups membership,
+// A group's role assignments count for its members, nested groups included.
+//
+// ponytail: no deny assignments, no ABAC conditions, no management groups,
 // and a custom role with several permission blocks reads as their union.
 package rbac
 
 import (
 	"cmp"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -56,7 +60,10 @@ func (s *Service) authorize(c *core.Ctx) *core.Error {
 	c.Principal = who.OID
 	verdict, reason := s.decide(who.OID, a)
 	s.record(who, a, verdict, reason)
-	if mode := c.Hub.IAMMode(); mode != "soft" && mode != "strict" {
+	if id, ok := arm.ParseID(a.Scope); ok && id.Subscription != "" {
+		c.SetIAMScope(strings.ToLower(id.Subscription)) // the subscription's own mode applies
+	}
+	if mode := c.IAMMode(); mode != "soft" && mode != "strict" {
 		return nil // recorded only: the console turns it into a role
 	}
 	if verdict == "allowed" {
@@ -79,20 +86,61 @@ func (s *Service) authorize(c *core.Ctx) *core.Error {
 
 // decide applies the principal's role assignments to one action: allowed or implicitDeny.
 func (s *Service) decide(oid string, a act) (string, string) {
-	for _, r := range s.rolesFor(oid, a.Scope) {
+	d := s.decideBy(oid, a)
+	if d.Allowed {
+		return "allowed", d.Reason
+	}
+	return "implicitDeny", d.Reason
+}
+
+// Decision is the answer to "may this principal do this action over this scope": Allowed, and the role
+// assignment that allowed it (its role, the scope it was made at, and the group it came through, if any), or the
+// reason it is not allowed. The 4c admin API shows it as the answer of a simulation.
+type Decision struct {
+	Allowed   bool   `json:"allowed"`
+	Reason    string `json:"reason"`
+	Role      string `json:"role,omitempty"`      // the role's name
+	RoleScope string `json:"roleScope,omitempty"` // where the assignment was made
+	Via       string `json:"via,omitempty"`       // the object ID of the group it came through; empty when it was made to the principal
+}
+
+// decideBy is decide with the assignment that decided. authorize, the recorder and Simulate all come here.
+func (s *Service) decideBy(oid string, a act) Decision {
+	for _, g := range s.grantsFor(oid, a.Scope) {
+		r := g.role
 		allow, not := r.Actions, r.NotActions
 		if a.Data {
 			allow, not = r.Data, r.NotData
 		}
 		if matchAny(allow, a.Name) && !matchAny(not, a.Name) {
-			return "allowed", "role " + r.Name
+			why := "role " + r.Name
+			if g.via != "" {
+				why += " through group " + g.via
+			}
+			return Decision{Allowed: true, Reason: why, Role: r.Name, RoleScope: cmp.Or(g.scope, "/"), Via: g.via}
 		}
 	}
-	return "implicitDeny", "no role assignment at " + a.Scope + " allows " + a.Name
+	return Decision{Reason: "no role assignment at " + a.Scope + " allows " + a.Name}
+}
+
+// Simulate answers "would the principal (an object ID) be allowed the action over the scope", whatever the
+// mode, with the assignment that decided. data says the action is a data action. It uses the same check as a
+// real call, so a group's assignments count.
+func Simulate(hub *core.Hub, principal, action, scope string, data bool) (Decision, error) {
+	s := service(hub)
+	switch {
+	case s == nil || s.arm() == nil:
+		return Decision{}, errors.New("Azure role-based access control is off: the arm service is not running")
+	case principal == "" || action == "":
+		return Decision{}, errors.New("a principal (an object ID) and an action are needed")
+	case !strings.HasPrefix(scope, "/"):
+		return Decision{}, fmt.Errorf("scope %q must be a resource ID such as /subscriptions/ID/resourceGroups/NAME", scope)
+	}
+	return s.decideBy(principal, act{action, data, scope}), nil
 }
 
 // assignment is a role assignment: where, to whom, which role.
-type assignment struct{ scope, principal, role string }
+type assignment struct{ scope, principal, role, id string }
 
 const assignMarker = "/providers/microsoft.authorization/roleassignments/"
 
@@ -105,32 +153,60 @@ func (s *Service) assignments() []assignment {
 		def, _ := p["roleDefinitionId"].(string)
 		who, _ := p["principalId"].(string)
 		if i >= 0 && who != "" {
-			out = append(out, assignment{cmp.Or(id[:i], "/"), who, def[strings.LastIndexByte(def, '/')+1:]})
+			out = append(out, assignment{cmp.Or(id[:i], "/"), who, def[strings.LastIndexByte(def, '/')+1:], id})
 		}
 	}
 	return out
 }
 
+// principals are the object IDs a principal's assignments can name: its own, then those of the groups it is in,
+// nested groups included, each with the group it came through ("" for its own).
+func (s *Service) principals(oid string) map[string]string {
+	out := map[string]string{strings.ToLower(oid): ""}
+	if g, ok := s.h.Service("graph").(interface{ GroupsOf(string) []string }); ok {
+		for _, id := range g.GroupsOf(oid) {
+			out[strings.ToLower(id)] = id
+		}
+	}
+	return out
+}
+
+// assigned reports whether the principal, or a group it is in, holds any role assignment.
 func (s *Service) assigned(oid string) bool {
+	who := s.principals(oid)
 	for _, a := range s.assignments() {
-		if strings.EqualFold(a.principal, oid) {
+		if _, ok := who[strings.ToLower(a.principal)]; ok {
 			return true
 		}
 	}
 	return false
 }
 
-// rolesFor are the roles the principal holds over a scope: assigned there or at an ancestor.
-func (s *Service) rolesFor(oid, scope string) []arm.Role {
-	var out []arm.Role
+// grant is a role the principal holds over a scope, where it was assigned, and the group it came through.
+type grant struct {
+	role       arm.Role
+	scope, via string
+}
+
+// grantsFor are the roles the principal holds over a scope: assigned there or at an ancestor, to the principal
+// or to a group it is in. Its own assignments come first.
+func (s *Service) grantsFor(oid, scope string) []grant {
+	who := s.principals(oid)
+	var own, viaGroup []grant
 	for _, a := range s.assignments() {
-		if strings.EqualFold(a.principal, oid) && covers(a.scope, scope) {
-			if r, ok := s.arm().Role(a.role); ok {
-				out = append(out, r)
+		via, ok := who[strings.ToLower(a.principal)]
+		if !ok || !covers(a.scope, scope) {
+			continue
+		}
+		if r, ok := s.arm().Role(a.role); ok {
+			if via == "" {
+				own = append(own, grant{r, a.scope, ""})
+			} else {
+				viaGroup = append(viaGroup, grant{r, a.scope, via})
 			}
 		}
 	}
-	return out
+	return append(own, viaGroup...)
 }
 
 // covers reports whether an assignment at scope reaches resource.
@@ -167,4 +243,34 @@ func glob(pattern, s string) bool {
 		s = s[i+len(p):]
 	}
 	return strings.HasSuffix(s, parts[len(parts)-1])
+}
+
+// Held is a role a principal holds: where it was assigned, and the group it came through ("" when made
+// to the principal itself).
+type Held struct{ Role, Scope, Via, ID string }
+
+// Access lists the role assignments that reach a principal: its own, then those of the groups it is in.
+func Access(hub *core.Hub, oid string) ([]Held, error) {
+	s := service(hub)
+	if s == nil || s.arm() == nil {
+		return nil, errors.New("Azure role-based access control is off: the arm service is not running")
+	}
+	who := s.principals(oid)
+	var own, viaGroup []Held
+	for _, a := range s.assignments() {
+		via, ok := who[strings.ToLower(a.principal)]
+		if !ok {
+			continue
+		}
+		name := a.role
+		if r, ok := s.arm().Role(a.role); ok {
+			name = r.Name
+		}
+		if via == "" {
+			own = append(own, Held{name, a.scope, "", a.id})
+		} else {
+			viaGroup = append(viaGroup, Held{name, a.scope, via, a.id})
+		}
+	}
+	return append(own, viaGroup...), nil
 }

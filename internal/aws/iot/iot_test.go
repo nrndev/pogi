@@ -370,3 +370,42 @@ func TestRegistry(t *testing.T) {
 		t.Fatalf("group things after delete = %v", l)
 	}
 }
+
+// Shadows belong to an account, and a rule runs only on messages published in its own account.
+func TestAccountsAreApart(t *testing.T) {
+	srv, port := start(t)
+	as := func(acct string) (*iot.Client, *iotdataplane.Client) {
+		cfg := awstest.ConfigAs(t, srv.URL, acct, "x", "")
+		return iot.NewFromConfig(cfg), iotdataplane.NewFromConfig(cfg)
+	}
+	ctlA, dataA := as("111111111111")
+	_, dataB := as("222222222222")
+	must(ctlA.DescribeEndpoint(ctx, &iot.DescribeEndpointInput{})) // opens the MQTT port
+
+	// Shadows
+	must(dataA.UpdateThingShadow(ctx, &iotdataplane.UpdateThingShadowInput{ThingName: aws.String("lamp"),
+		Payload: []byte(`{"state":{"reported":{"on":true}}}`)}))
+	_, err := dataB.GetThingShadow(ctx, &iotdataplane.GetThingShadowInput{ThingName: aws.String("lamp")})
+	wantErr(t, err, "ResourceNotFoundException")
+	must(dataA.GetThingShadow(ctx, &iotdataplane.GetThingShadowInput{ThingName: aws.String("lamp")}))
+	if n := must(dataB.ListNamedShadowsForThing(ctx, &iotdataplane.ListNamedShadowsForThingInput{ThingName: aws.String("lamp")})).Results; len(n) != 0 {
+		t.Errorf("B lists %v", n)
+	}
+
+	// Rules
+	must(ctlA.CreateTopicRule(ctx, &iot.CreateTopicRuleInput{RuleName: aws.String("echo"), TopicRulePayload: &types.TopicRulePayload{
+		Sql:     aws.String("SELECT * FROM 'in/#'"),
+		Actions: []types.Action{{Republish: &types.RepublishAction{Topic: aws.String("out/x"), RoleArn: aws.String(role)}}}}}))
+	mc := connect(t, fmt.Sprintf("tcp://127.0.0.1:%d", port), "watcher")
+	out := subscribe(t, mc, "out/x")
+	must(dataB.Publish(ctx, &iotdataplane.PublishInput{Topic: aws.String("in/x"), Payload: []byte(`{"from":"B"}`)}))
+	select {
+	case m := <-out:
+		t.Fatalf("A's rule ran on B's message: %s", m)
+	case <-time.After(500 * time.Millisecond):
+	}
+	must(dataA.Publish(ctx, &iotdataplane.PublishInput{Topic: aws.String("in/x"), Payload: []byte(`{"from":"A"}`)}))
+	if m := next(t, out); m["from"] != "A" {
+		t.Fatalf("republished = %v", m)
+	}
+}

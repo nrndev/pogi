@@ -37,6 +37,8 @@ type Config struct {
 	MQTTPort     int      // IoT MQTT broker port, plain TCP (pogi.New: 1883, Start: none); <0: WebSocket at /mqtt only
 	TransferPort int      // Transfer Family SFTP port, opened with the first server (pogi.New: 2222, Start: a free port)
 	Region       string   // default AWS region
+	GCPRegion    string   // default Google Cloud region
+	AzureLoc     string   // default Azure location
 	DataDir      string   // ~/.pogi
 	Persist      bool     // --persist: hybrid storage when Storage is empty
 	Services     []string // enabled services or clouds; empty means all
@@ -112,6 +114,7 @@ type Hub struct {
 	emulators []emulatorRoute
 
 	iamMode atomic.Pointer[string] // set by SetIAMMode; Cfg.IAM until then
+	acct    accountState           // per-account IAM modes and names, accounts seen in use, closed accounts
 
 	mu         sync.RWMutex
 	deliver    map[string]DeliverFunc
@@ -137,6 +140,12 @@ type mount struct {
 func NewHub(cfg Config, log *slog.Logger) *Hub {
 	if cfg.Region == "" {
 		cfg.Region = DefaultRegion
+	}
+	if cfg.GCPRegion == "" {
+		cfg.GCPRegion = DefaultGCPRegion
+	}
+	if cfg.AzureLoc == "" {
+		cfg.AzureLoc = DefaultAzureLocation
 	}
 	if cfg.Hostname == "" {
 		cfg.Hostname = "localhost"
@@ -274,6 +283,7 @@ func (h *Hub) Handler(svc Service) http.Handler {
 func (h *Hub) serve(svc Service, c *Ctx, w http.ResponseWriter, r *http.Request) {
 	info := svc.Info()
 	c.Cloud, c.Service = info.Cloud, info.Name
+	c.Method = r.Method
 	c.Bearer, _ = strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	c.RawQuery, c.Header = r.URL.RawQuery, r.Header
 	c.Internal = r.Header.Get(internalHeader) != "" && r.RemoteAddr == "" // in-process only, never from the network
@@ -317,11 +327,12 @@ func (h *Hub) serve(svc Service, c *Ctx, w http.ResponseWriter, r *http.Request)
 		}
 		w.Write(b.buf.Bytes())
 	}
+	region := c.logRegion(r.URL.Path, rec.body.Bytes())
 	h.Requests.Add(Entry{
 		Time: start, Cloud: c.Cloud, Service: c.Service, Op: c.Op, Method: r.Method,
 		Path: redactPath(r.URL.RequestURI()), Status: rec.status, Ms: float64(time.Since(start).Microseconds()) / 1000,
-		Account: c.Account, Region: c.Region, RequestID: c.RequestID, AccessKey: c.AccessKey, Principal: c.Principal,
-		Error: c.ErrCode, Chaos: c.Chaos, IAM: c.IAM, Trace: c.Trace,
+		Account: c.Account, Region: region, RequestID: c.RequestID, AccessKey: c.AccessKey, Principal: c.Principal,
+		Error: c.ErrCode, Chaos: c.Chaos, IAM: c.IAM, IAMAccount: c.iamAccount(), Trace: c.Trace,
 		ReqHeaders: flatHeaders(r.Header), ReqBody: preview(c.body, r.Header.Get("Content-Type"), r.URL.Path),
 		RespBody: preview(rec.body.Bytes(), rec.Header().Get("Content-Type"), r.URL.Path),
 	})
@@ -343,18 +354,24 @@ func (h *Hub) serveConsole(svc Service, c *Ctx, w http.ResponseWriter, r *http.R
 	h.Requests.Add(Entry{
 		Time: start, Cloud: c.Cloud, Service: c.Service, Op: cmp.Or(op, r.Method), Method: r.Method, Console: true,
 		Path: redactPath(r.URL.RequestURI()), Status: rec.status, Ms: float64(time.Since(start).Microseconds()) / 1000,
-		Account: c.Account, Region: c.Region, RequestID: c.RequestID, Error: c.ErrCode,
+		Account: c.Account, Region: c.logRegion(r.URL.Path, rec.body.Bytes()), RequestID: c.RequestID, Error: c.ErrCode,
 		RespBody: preview(rec.body.Bytes(), rec.Header().Get("Content-Type"), r.URL.Path),
 	})
 }
 
 // LogConsole records a write the console made straight on a service (not through the hub), marked
-// "console". err is the write's result. Every such write goes through it: web's UI.write.
-func (h *Hub) LogConsole(service, op, target string, took time.Duration, err error) {
+// "console", in account. err is the write's result. Every such write goes through it: web's UI.write.
+func (h *Hub) LogConsole(account, service, op, target string, took time.Duration, err error) {
 	e := Entry{Time: time.Now().Add(-took), Service: service, Op: op, Method: http.MethodPost, Path: target, Status: http.StatusOK,
-		Ms: float64(took.Microseconds()) / 1000, Console: true, Account: DefaultAccount, Region: h.Cfg.Region}
+		Ms: float64(took.Microseconds()) / 1000, Console: true, Account: account, Region: h.Cfg.Region}
 	if s := h.byName[service]; s != nil {
 		e.Cloud = s.Info().Cloud
+		switch e.Cloud {
+		case GCP:
+			e.Region = h.Cfg.GCPRegion
+		case Azure:
+			e.Region = h.Cfg.AzureLoc
+		}
 	}
 	if err != nil {
 		ce := AsError(err)
@@ -395,7 +412,7 @@ func (h *Hub) route(r *http.Request, signing string) Service {
 			wrongHost = true
 		}
 	}
-	if s := h.signing[signing]; s != nil {
+	if s := h.signing[signing]; s != nil && !s3Control(r) { // S3 Control is signed for s3; S3 claims its calls by Match
 		return s
 	}
 	if r.Header.Get("Authorization") == "" && r.Method == http.MethodGet && r.URL.Path == "/" &&
@@ -449,6 +466,10 @@ type Identity struct {
 	UserID  string    `json:"userId"`
 	Secret  string    `json:"-"` // secret access key, for signature checking
 	Expires time.Time `json:"-"` // temporary (STS) credentials stop working at this time; zero means never
+	// Session holds the session policies of an AssumeRole or GetFederationToken call: the session may do what
+	// its role or user allows and these policies allow too. Parent is the IAM user a federated user acts for.
+	Session []string `json:"-"`
+	Parent  string   `json:"-"`
 }
 
 // AddIdentity maps an access key (e.g. from STS AssumeRole) to an identity.

@@ -312,7 +312,7 @@ func (s *Service) Close() error {
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := core.Table{Name: "Web apps", Columns: []string{"Name", "Kind", "Plan", "State", "Container"}}
+	t := core.Table{Name: "Web apps", Columns: []string{"Name", "Kind", "Plan", "State", "Container", "Location"}}
 	for _, k := range core.SortedKeys(s.st.ARM) {
 		r := s.st.ARM[k]
 		if !strings.EqualFold(armres.Str(r, "type"), typSite) {
@@ -321,7 +321,7 @@ func (s *Service) Resources() []core.Table {
 		p := armres.Props(r)
 		plan := armres.Str(p, "serverFarmId")
 		t.Rows = append(t.Rows, []string{armres.Str(r, "name"), armres.Str(r, "kind"), plan[strings.LastIndexByte(plan, '/')+1:],
-			cmp.Or(armres.Str(p, "state"), "Running"), map[bool]string{true: "running", false: "none"}[s.insts[k] != nil]})
+			cmp.Or(armres.Str(p, "state"), "Running"), map[bool]string{true: "running", false: "none"}[s.insts[k] != nil], armres.Str(r, "location")})
 	}
 	return []core.Table{t, s.planTable()}
 }

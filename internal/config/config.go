@@ -26,16 +26,31 @@ type File struct {
 	AI         AI         `yaml:"ai"`
 	Email      Email      `yaml:"email"`
 	Chaos      []Chaos    `yaml:"chaos"`
+	Accounts   Accounts   `yaml:"accounts"`
 	Identities Identities `yaml:"identities"`
 	Resources  Resources  `yaml:"resources"`
 	Stacks     []Stack    `yaml:"stacks"`
 }
+
+// GCPRegions and AzureLocations are the regions pogi serves, one list for each cloud. The services,
+// the console and the checks of --gcp-region and --azure-location all read these.
+var GCPRegions = []string{"us-central1", "us-east1", "us-east4", "us-west1", "us-west2", "europe-west1", "europe-west2", "europe-west3",
+	"europe-west4", "asia-east1", "asia-northeast1", "asia-south1", "asia-southeast1", "australia-southeast1", "southamerica-east1"}
+
+// AzureLocations are pairs of a location's name and its display name.
+var AzureLocations = [][2]string{{"eastus", "East US"}, {"eastus2", "East US 2"}, {"centralus", "Central US"}, {"westus", "West US"},
+	{"westus2", "West US 2"}, {"westus3", "West US 3"}, {"northeurope", "North Europe"}, {"westeurope", "West Europe"},
+	{"uksouth", "UK South"}, {"francecentral", "France Central"}, {"germanywestcentral", "Germany West Central"},
+	{"southeastasia", "Southeast Asia"}, {"japaneast", "Japan East"}, {"australiaeast", "Australia East"},
+	{"canadacentral", "Canada Central"}, {"brazilsouth", "Brazil South"}, {"centralindia", "Central India"}}
 
 // Server is where and how pogi listens.
 type Server struct {
 	Port          int    `yaml:"port"`
 	Host          string `yaml:"host"`          // anything but loopback needs AllowExternal
 	Region        string `yaml:"region"`        // the partition follows the region (cn-*, us-gov-*)
+	GCPRegion     string `yaml:"gcpRegion"`     // default Google Cloud region (us-central1)
+	AzureLocation string `yaml:"azureLocation"` // default Azure location (eastus)
 	Hostname      string `yaml:"hostname"`      // localhost; aws.localhost enables virtual-host style
 	TLS           TLS    `yaml:"tls"`           // empty: pogi's local CA
 	CORS          CORS   `yaml:"cors"`          // extra origins allowed to call the APIs from a browser
@@ -119,9 +134,56 @@ type Chaos struct {
 	Message string        `yaml:"message"`
 }
 
-// Identities are IAM users and roles created at startup (and after a reset).
+// Accounts are the AWS accounts, Google Cloud projects and Azure subscriptions made at startup (and after a
+// reset). One that exists is not changed, except its IAM mode, which the file sets at every start.
+type Accounts struct {
+	AWS   []Account `yaml:"aws"`
+	GCP   []Account `yaml:"gcp"`
+	Azure []Account `yaml:"azure"`
+}
+
+// Account is one account. ID is the 12-digit AWS account id or the Google project id (required); for Azure it is
+// the subscription's GUID, and without one it comes from the name, so it is the same at every start. IAM is off,
+// soft, strict or default (the global mode).
+type Account struct {
+	ID   string `yaml:"id"`
+	Name string `yaml:"name"` // default: the id (Azure: required)
+	IAM  string `yaml:"iam"`
+	Line int    `yaml:"-"`
+}
+
+// Identities are IAM users and roles, Google service accounts and Azure service principals created at startup
+// (and after a reset).
 type Identities struct {
-	AWS AWSIdentities `yaml:"aws"`
+	AWS   AWSIdentities   `yaml:"aws"`
+	GCP   GCPIdentities   `yaml:"gcp"`
+	Azure AzureIdentities `yaml:"azure"`
+}
+
+// GCPIdentities are service accounts, each in a project (default: pogi).
+type GCPIdentities struct {
+	ServiceAccounts []ServiceAccount `yaml:"serviceAccounts"`
+	Users           []string         `yaml:"users"` // emails such as alice@example.com: Google has no API that makes users
+}
+
+// ServiceAccount is a Google service account: name@project.iam.gserviceaccount.com.
+type ServiceAccount struct {
+	Name    string `yaml:"name"`
+	Project string `yaml:"project"`
+}
+
+// AzureIdentities are service principals with a fixed client secret.
+type AzureIdentities struct {
+	ServicePrincipals []ServicePrincipal `yaml:"servicePrincipals"`
+}
+
+// ServicePrincipal is an app and its service principal. AppID is the client id (default: made from the name, so
+// it is the same at every start); Secret is the client secret it signs in with. Use ${VAR} for it: a secret does
+// not belong in a file that is checked in.
+type ServicePrincipal struct {
+	Name   string `yaml:"name"`
+	AppID  string `yaml:"appId"`
+	Secret string `yaml:"secret"`
 }
 
 // AWSIdentities are IAM users (with fixed access keys) and roles.

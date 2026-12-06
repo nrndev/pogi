@@ -7,7 +7,7 @@ import (
 )
 
 func TestGlobalTableIgnoresRegion(t *testing.T) {
-	sc := scope{Account: "000000000000", Region: "us-east-1", Project: all, Subscription: all}
+	sc := scope{Account: "000000000000", Region: "us-east-1", Project: all, Subscription: all, Location: all, Group: all, AzLocation: all}
 	cols := []string{"Name", "Region", "Account"}
 	other := []string{"b", "ap-south-1", "000000000000"}
 	if sc.keeps(core.Table{Columns: cols}, other) {

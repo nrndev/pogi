@@ -37,7 +37,9 @@ func (azureARM) ServeHTTP(w http.ResponseWriter, r *http.Request) { w.Write([]by
 
 type awsS3 struct{}
 
-func (awsS3) Info() Info                                       { return Info{Name: "s3", Cloud: AWS, Signing: []string{"s3"}} }
+func (awsS3) Info() Info {
+	return Info{Name: "s3", Cloud: AWS, Signing: []string{"s3"}, Match: func(r *http.Request) bool { return strings.HasPrefix(r.URL.Path, "/v20180820/tags/") }}
+}
 func (awsS3) ServeHTTP(w http.ResponseWriter, r *http.Request) { w.Write([]byte("s3")) }
 
 // A request no service claims is answered in the error shape of its cloud, never by S3, and
@@ -74,6 +76,11 @@ func TestUnknownAPI(t *testing.T) {
 		{"bad Azure credentials", "/secrets", []string{"Authorization", "Basic x"}, 404, `"code":"NotFound"`},
 		{"anonymous S3 request", "/bucket/key", nil, 200, "s3"},
 		{"unknown AWS REST service", "/v1/things", []string{"Authorization", sig("nosuch")}, 404, "UnknownOperationException"},
+		{"S3 Outposts, signed s3-outposts", "/S3Outposts/ListEndpoints", []string{"Authorization", sig("s3-outposts")}, 404, "pogi does not implement the AWS service s3-outposts"},
+		{"S3 Files, signed s3files", "/file-systems", []string{"Authorization", sig("s3files")}, 404, "pogi does not implement the AWS service s3files"},
+		{"S3 Control call S3 does not claim", "/v20180820/jobs", []string{"Authorization", sig("s3"), "X-Amz-Account-Id", "000000000000"}, 404, "<Code>UnknownOperationException</Code><Message>pogi does not implement S3 Control GET /v20180820/jobs</Message>"},
+		{"S3 Control call S3 claims", "/v20180820/tags/arn", []string{"Authorization", sig("s3"), "X-Amz-Account-Id", "000000000000"}, 200, "s3"},
+		{"S3 bucket named v20180820", "/v20180820/jobs", []string{"Authorization", sig("s3")}, 200, "s3"},
 	} {
 		method := "GET"
 		if c.path == "/" {

@@ -1,0 +1,24 @@
+{{define "head"}}{{with .Data}}<div class="ph"><div><h1>Accounts</h1><p class="sub">Every AWS account, Google Cloud project and Azure subscription pogi knows. Each can have its own IAM mode. "Default" follows the mode for all accounts: <span class="mono">{{.Global}}</span>.</p></div>
+  <div class="actions"><a class="btn primary" href="/_pogi/accounts/new?cloud={{.Create}}" data-drawer data-create>{{icon "plus"}}Create</a></div></div>{{end}}{{end}}
+
+{{define "content"}}{{with .Data}}{{$g := .Global}}
+{{range .Cards}}{{$cloud := .Cloud}}{{$noun := .Noun}}
+<section aria-labelledby="h-{{.Cloud}}" style="margin-bottom:20px">
+  <div class="toolbar" style="margin-bottom:8px"><h2 id="h-{{.Cloud}}" style="margin:0;font-size:14px"><span class="dot {{.Cloud}}"></span> {{.Title}} <span class="dim">· {{len .Rows}}</span></h2><span class="spacer"></span>
+    <a class="btn sm" href="/_pogi/accounts/new?cloud={{.Cloud}}" data-drawer>{{icon "plus"}}Create {{.Noun}}</a></div>
+  <div class="tablecard"><table class="dt"><thead><tr><th>Name</th><th>ID</th><th>Status</th><th class="num">Resources</th><th>IAM mode</th><th></th></tr></thead><tbody>
+  {{range .Rows}}<tr data-drawer="/_pogi/accounts/{{.ID}}">
+    <td class="name"><a href="/_pogi/accounts/{{.ID}}" data-drawer>{{if .Name}}{{.Name}}{{else}}<span class="dim">{{.ID}}</span>{{end}}</a>{{if .Current}} <span class="tag core">Current</span>{{end}}</td>
+    <td class="mono dim">{{.ID}}</td>
+    <td>{{if eq .Status "closed"}}<span class="st bad">Closed</span>{{else if not .Created}}<span class="st mute">In use, not created</span>{{else}}<span class="st ok">Active</span>{{end}}</td>
+    <td class="num">{{.Resources}}</td>
+    <td><select class="input" name="iam" style="width:auto" aria-label="IAM mode of {{or .Name .ID}}" hx-post="/_pogi/accounts/{{.ID}}/iam" hx-trigger="change" hx-swap="none">
+      <option value="default" {{if eq .IAM "default"}}selected{{end}}>Default ({{$g}})</option><option value="off" {{if eq .IAM "off"}}selected{{end}}>Off</option><option value="soft" {{if eq .IAM "soft"}}selected{{end}}>Soft</option><option value="strict" {{if eq .IAM "strict"}}selected{{end}}>Strict</option></select></td>
+    <td class="num"><button class="btn icon ghost" data-menu="acct-{{.ID}}" aria-label="Actions for {{or .Name .ID}}" aria-haspopup="menu" aria-expanded="false">{{icon "more"}}</button>
+      <div hidden>{{if or .Created (eq .Cloud "aws")}}<a href="/_pogi/accounts/{{.ID}}?rename=1" data-drawer>{{icon "tag"}}Rename…</a>{{end}}{{if ne .Status "closed"}}
+        <button type="button" role="menuitem" hx-post="/_pogi/accounts/{{.ID}}/use">{{icon "check"}}Use this account</button>{{end}}
+        {{if .CanClose}}<hr><button type="button" role="menuitem" class="danger" hx-post="/_pogi/accounts/{{.ID}}/close" hx-confirm="{{.Confirm}}">{{icon "x"}}Close…</button>{{end}}
+        {{if .CanReopen}}<hr><button type="button" role="menuitem" hx-post="/_pogi/accounts/{{.ID}}/reopen">{{icon "reset"}}{{.ReopenLabel}}</button>{{end}}</div></td></tr>
+  {{end}}</tbody></table></div>
+</section>{{end}}
+{{end}}{{end}}

@@ -1,0 +1,127 @@
+{{define "head"}}{{template "iam-head" .Data}}{{end}}
+
+{{define "secret"}}<section class="card" style="margin-bottom:14px" aria-labelledby="sec-h"><header id="sec-h">{{icon "key"}} {{.Title}}</header>
+  <div class="body"><div class="flash ok" role="status" style="margin-bottom:10px">{{.Note}}</div>
+  {{range $i, $l := .Lines}}<div class="faint" style="margin:8px 0 4px">{{$l.Label}}</div><div class="codewrap"><pre class="code" id="sec-{{$i}}" style="white-space:pre-wrap;word-break:break-all">{{$l.Value}}</pre><button type="button" class="btn sm copy" data-copy="#sec-{{$i}}">{{icon "copy"}}Copy</button></div>{{end}}</div></section>{{end}}
+
+{{define "picker"}}<div class="toolbar"><form method="get" action="/_pogi/iam"><input type="hidden" name="c" value="{{.View}}"><input type="hidden" name="tab" value="{{.Tab}}">
+  <label for="who" class="sr">Identity</label><select class="input mono tb-principal" id="who" name="identity" data-autosubmit>{{$w := .Who}}{{range .Idents}}<option value="{{.ID}}" {{if eq .ID $w}}selected{{end}}>{{.KindName}} · {{.Name}}</option>{{end}}</select><noscript><button class="btn">Show</button></noscript></form>
+  <span class="faint">in {{.Noun}} <span class="mono">{{.Target}}</span></span></div>{{end}}
+
+{{define "none"}}<div class="card"><div class="empty"><div class="ico">{{icon "lock"}}</div><h2>No identities yet</h2><p>Create one on the Identities tab.</p></div></div>{{end}}
+
+{{define "content"}}{{with .Data}}
+{{if .Hint}}<div class="flash" role="alert">{{.Hint}}</div>{{end}}
+{{with .Secret}}{{template "secret" .}}{{end}}
+{{if eq .Tab "identities"}}{{template "t-identities" .}}
+{{else if eq .Tab "access"}}{{template "t-access" .}}
+{{else if eq .Tab "simulate"}}{{template "t-simulate" .}}
+{{else}}{{template "t-decisions" .}}{{end}}
+{{end}}{{end}}
+
+{{define "t-identities"}}
+<div class="grid2" style="grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);align-items:start">
+  <div>
+  <section class="card" style="margin-bottom:16px"><header>Identities <span class="dim">· {{len .Idents}} in {{.Noun}} {{if .Account}}<span class="mono">{{.Account}}</span>{{else}}(all){{end}}</span></header>
+    {{if .Idents}}<table class="dt"><thead><tr><th>Kind</th><th>Name</th>{{if eq .View "aws"}}<th>ARN</th>{{end}}<th>Created</th><th><span class="sr">Actions</span></th></tr></thead><tbody>
+    {{range .Idents}}<tr{{if .Picked}} aria-selected="true"{{end}}><td>{{.KindName}}</td>
+      <td class="name mono"><a href="/_pogi/iam?c={{$.View}}&tab=identities&identity={{q .ID}}">{{.Name}}</a></td>
+      {{if eq $.View "aws"}}<td class="mono dim trunc" style="max-width:240px" title="{{.ID}}">{{.ID}}</td>{{end}}<td class="dim" style="white-space:nowrap">{{if .When}}{{.When}}{{else}}-{{end}}</td>
+      <td class="num">{{if .CanDelete}}<button type="button" class="btn sm ghost danger" hx-post="/_pogi/iam/identity" hx-vals="{{.Vals}}" hx-confirm="{{.Confirm}}" aria-label="Delete {{.Name}}">{{icon "trash"}}Delete</button>{{end}}</td></tr>{{end}}
+    </tbody></table>
+    {{else}}{{template "none"}}{{end}}</section>
+  {{with .Picked}}{{template "t-detail" $}}{{end}}
+  </div>
+  <div>{{template "t-create" .}}</div>
+</div>{{end}}
+
+{{define "t-detail"}}{{$p := .Picked}}
+<section class="card" aria-labelledby="det-h"><header id="det-h">{{$p.Name}} <span class="dim">· {{$p.KindName}}</span></header><div class="body">
+  <div class="kvs" style="margin-bottom:12px"><div>ID</div><div class="mono">{{$p.ID}}</div>{{if $p.When}}<div>Created</div><div>{{$p.When}}</div>{{end}}</div>
+  {{if or (and (eq .View "aws") (eq $p.Kind "user")) (and (eq .View "gcp") (eq $p.Kind "serviceAccount"))}}
+  <h4 style="margin:0 0 8px">{{if eq .View "aws"}}Access keys{{else}}Keys{{end}} <span class="dim">· {{len .Keys}}</span></h4>
+  {{if .Keys}}<table class="dt"><thead><tr><th>Key</th><th>{{if eq .View "aws"}}Status{{else}}Type{{end}}</th><th>Created</th><th><span class="sr">Actions</span></th></tr></thead><tbody>
+  {{range .Keys}}<tr><td class="mono">{{.Label}}</td><td>{{.Status}}</td><td class="dim">{{.When}}</td><td class="num"><button type="button" class="btn sm ghost danger" hx-post="/_pogi/iam/identity" hx-vals="{{.Vals}}" hx-confirm="{{.Confirm}}" aria-label="Delete key {{.Label}}">{{icon "trash"}}Delete</button></td></tr>{{end}}</tbody></table>{{else}}<p class="dim" style="margin:0 0 10px">None yet.</p>{{end}}
+  <form method="post" action="/_pogi/iam/identity" style="margin-top:10px"><input type="hidden" name="c" value="{{.View}}"><input type="hidden" name="op" value="create-key"><input type="hidden" name="id" value="{{$p.ID}}"><input type="hidden" name="keep" value="{{$p.ID}}">
+    <button class="btn">{{icon "plus"}}New {{if eq .View "aws"}}access key{{else}}key{{end}}</button></form>
+  {{else if and (eq .View "azure") (eq $p.Kind "group")}}
+  <h4 style="margin:0 0 8px">Members <span class="dim">· {{len .Members}}</span></h4>
+  {{if .Members}}<table class="dt"><thead><tr><th>Member</th><th><span class="sr">Actions</span></th></tr></thead><tbody>
+  {{range .Members}}<tr><td class="mono">{{.Label}}</td><td class="num"><button type="button" class="btn sm ghost danger" hx-post="/_pogi/iam/identity" hx-vals="{{.Vals}}" hx-confirm="{{.Confirm}}" aria-label="Remove {{.Label}}">{{icon "x"}}Remove</button></td></tr>{{end}}</tbody></table>{{else}}<p class="dim" style="margin:0 0 10px">No members yet.</p>{{end}}
+  <form method="post" action="/_pogi/iam/identity" style="margin-top:10px"><input type="hidden" name="c" value="azure"><input type="hidden" name="op" value="add-member"><input type="hidden" name="id" value="{{$p.ID}}"><input type="hidden" name="keep" value="{{$p.ID}}">
+    <div class="field"><label for="m-add">Add a member</label><select class="input" id="m-add" name="member" required>{{range .Candidates}}<option value="{{.ID}}">{{.KindName}} · {{.Name}}</option>{{else}}<option value="">No one to add</option>{{end}}</select></div>
+    <button class="btn">{{icon "plus"}}Add to group</button></form>
+  {{else}}<p class="dim" style="margin:0">{{if eq .View "gcp"}}Google users hold no keys here: they sign in with a token.{{else if eq .View "azure"}}A client secret is made with the service principal.{{else}}A {{$p.KindName}} has no keys.{{end}} What it holds is on the Access tab.</p>{{end}}
+</div></section>{{end}}
+
+{{define "t-create"}}
+{{if eq .View "aws"}}
+<section class="card" style="margin-bottom:16px"><header>New user</header><div class="body"><form method="post" action="/_pogi/iam/identity"><input type="hidden" name="c" value="aws"><input type="hidden" name="op" value="create-user">
+  <div class="field"><label for="u-name">Name <span class="req">*</span></label><input class="input mono" id="u-name" name="name" required maxlength="64" autocomplete="off"></div><button class="btn primary">Create user</button></form></div></section>
+<section class="card" style="margin-bottom:16px"><header>New group</header><div class="body"><form method="post" action="/_pogi/iam/identity"><input type="hidden" name="c" value="aws"><input type="hidden" name="op" value="create-group">
+  <div class="field"><label for="g-name">Name <span class="req">*</span></label><input class="input mono" id="g-name" name="name" required maxlength="128" autocomplete="off"></div><button class="btn primary">Create group</button></form></div></section>
+<section class="card"><header>New role</header><div class="body"><form method="post" action="/_pogi/iam/identity"><input type="hidden" name="c" value="aws"><input type="hidden" name="op" value="create-role">
+  <div class="field"><label for="r-name">Name <span class="req">*</span></label><input class="input mono" id="r-name" name="name" required maxlength="64" autocomplete="off"></div>
+  <div class="field"><label for="r-trust">Trust policy</label><textarea class="input mono" id="r-trust" name="trust" rows="8" maxlength="20000" spellcheck="false">{{.TrustDoc}}</textarea><span class="help">Who may assume the role. By default the account itself.</span></div><button class="btn primary">Create role</button></form></div></section>
+{{else if eq .View "gcp"}}
+<section class="card" style="margin-bottom:16px"><header>New service account</header><div class="body"><form method="post" action="/_pogi/iam/identity"><input type="hidden" name="c" value="gcp"><input type="hidden" name="op" value="create-sa">
+  <div class="field"><label for="s-name">Account ID <span class="req">*</span></label><input class="input mono" id="s-name" name="name" required maxlength="30" autocomplete="off" placeholder="orders-worker"></div>
+  <div class="field"><label for="s-disp">Display name</label><input class="input" id="s-disp" name="display" maxlength="100" autocomplete="off"></div>
+  <button class="btn primary">Create service account</button><p class="faint" style="margin:10px 0 0">It goes to project <span class="mono">{{.Target}}</span>.</p></form></div></section>
+<section class="card"><header>New user</header><div class="body"><form method="post" action="/_pogi/iam/identity"><input type="hidden" name="c" value="gcp"><input type="hidden" name="op" value="create-user">
+  <div class="field"><label for="gu-email">Email <span class="req">*</span></label><input class="input mono" id="gu-email" name="email" type="email" required maxlength="254" autocomplete="off" placeholder="alice@example.com"></div>
+  <button class="btn primary">Create user</button><p class="faint" style="margin:10px 0 0">Google users belong to no project: pogi keeps one directory.</p></form></div></section>
+{{else}}
+<section class="card" style="margin-bottom:16px"><header>New user</header><div class="body"><form method="post" action="/_pogi/iam/identity"><input type="hidden" name="c" value="azure"><input type="hidden" name="op" value="create-user">
+  <div class="field"><label for="au-upn">User principal name <span class="req">*</span></label><input class="input mono" id="au-upn" name="upn" required maxlength="113" autocomplete="off" placeholder="alice@pogi.onmicrosoft.com"></div>
+  <div class="field"><label for="au-disp">Display name</label><input class="input" id="au-disp" name="display" maxlength="256" autocomplete="off"></div><button class="btn primary">Create user</button></form></div></section>
+<section class="card" style="margin-bottom:16px"><header>New group</header><div class="body"><form method="post" action="/_pogi/iam/identity"><input type="hidden" name="c" value="azure"><input type="hidden" name="op" value="create-group">
+  <div class="field"><label for="ag-name">Display name <span class="req">*</span></label><input class="input" id="ag-name" name="name" required maxlength="256" autocomplete="off"></div><button class="btn primary">Create group</button></form></div></section>
+<section class="card"><header>New service principal</header><div class="body"><form method="post" action="/_pogi/iam/identity"><input type="hidden" name="c" value="azure"><input type="hidden" name="op" value="create-sp">
+  <div class="field"><label for="sp-name">Display name <span class="req">*</span></label><input class="input" id="sp-name" name="name" required maxlength="256" autocomplete="off"><span class="help">Makes an app registration, its service principal and a client secret.</span></div><button class="btn primary">Create service principal</button></form></div></section>
+{{end}}{{end}}
+
+{{define "t-access"}}
+{{if .Idents}}{{template "picker" .}}
+{{with .Picked}}
+<div class="grid2" style="grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);align-items:start">
+  <section class="card"><header>{{.Name}} holds <span class="dim">· {{len $.GrantRow}}</span></header>
+    {{if $.GrantRow}}<table class="dt"><thead><tr><th>{{if eq $.View "aws"}}Policy{{else}}Role{{end}}</th><th>{{if eq $.View "aws"}}Kind{{else}}Where{{end}}</th><th>{{if eq $.View "gcp"}}Condition{{else}}Through{{end}}</th><th><span class="sr">Actions</span></th></tr></thead><tbody>
+    {{range $.GrantRow}}<tr><td class="mono name">{{.Name}}</td><td class="mono dim trunc" style="max-width:240px" title="{{.Scope}}">{{if eq $.View "aws"}}{{.Kind}}{{else}}{{.Scope}}{{end}}</td>
+      <td class="mono dim trunc" style="max-width:200px">{{if eq $.View "gcp"}}{{.Condition}}{{else if .Via}}group {{.Via}}{{else}}-{{end}}</td>
+      <td class="num">{{if .CanDetach}}<button type="button" class="btn sm ghost danger" hx-post="/_pogi/iam/grant" hx-vals="{{.Vals}}" hx-confirm="{{.Confirm}}" aria-label="Detach {{.Name}}">{{icon "x"}}Detach</button>{{end}}</td></tr>{{end}}
+    </tbody></table>{{else}}<div class="body"><p class="dim" style="margin:0">Nothing yet. Attach {{if eq $.View "aws"}}a policy{{else}}a role{{end}} with the form.</p></div>{{end}}</section>
+  <section class="card"><header>{{if eq $.View "aws"}}Attach a managed policy{{else if eq $.View "gcp"}}Add a binding{{else}}Assign a role{{end}}</header><div class="body">
+    <form method="post" action="/_pogi/iam/grant" hx-boost="false"><input type="hidden" name="c" value="{{$.View}}"><input type="hidden" name="op" value="attach"><input type="hidden" name="id" value="{{.ID}}">
+      <div class="field"><label for="g-role">{{if eq $.View "aws"}}Policy ARN{{else}}Role{{end}} <span class="req">*</span></label><input class="input mono" id="g-role" name="role" required list="dl-roles" autocomplete="off" placeholder="{{if eq $.View "aws"}}arn:aws:iam::aws:policy/ReadOnlyAccess{{else if eq $.View "gcp"}}roles/pubsub.publisher{{else}}Reader{{end}}"><datalist id="dl-roles">{{range $.Roles}}<option value="{{.}}">{{end}}</datalist></div>
+      {{if eq $.View "gcp"}}<div class="field"><label for="g-cond">Condition <span class="faint">optional</span></label><input class="input mono" id="g-cond" name="condition" autocomplete="off" placeholder='request.time < timestamp("2030-01-01T00:00:00Z")'></div>{{end}}
+      {{if eq $.View "azure"}}<div class="field"><label for="g-scope">Scope <span class="faint">optional</span></label><input class="input mono" id="g-scope" name="scope" autocomplete="off" placeholder="/subscriptions/{{$.Target}}"><span class="help">The whole subscription when empty.</span></div>{{end}}
+      <button class="btn primary">{{icon "plus"}}{{if eq $.View "aws"}}Attach{{else if eq $.View "gcp"}}Add binding{{else}}Assign{{end}}</button></form></div></section>
+</div>{{end}}
+{{else}}{{template "none"}}{{end}}{{end}}
+
+{{define "t-simulate"}}
+{{if .Idents}}
+<section class="card" style="max-width:760px;margin-bottom:16px"><header>Ask whether a request would be allowed</header><div class="body">
+  <form method="get" action="/_pogi/iam"><input type="hidden" name="c" value="{{.View}}"><input type="hidden" name="tab" value="simulate">
+    <div class="field"><label for="s-who">Identity <span class="req">*</span></label><select class="input mono" id="s-who" name="identity">{{$w := .Who}}{{range .Idents}}<option value="{{.ID}}" {{if eq .ID $w}}selected{{end}}>{{.KindName}} · {{.Name}}</option>{{end}}</select></div>
+    <div class="field"><label for="s-action">{{if eq .View "gcp"}}Permission{{else}}Action{{end}} <span class="req">*</span></label><input class="input mono" id="s-action" name="action" required value="{{.Action}}" autocomplete="off" placeholder="{{if eq .View "aws"}}sqs:SendMessage{{else if eq .View "gcp"}}pubsub.topics.publish{{else}}Microsoft.Storage/storageAccounts/read{{end}}"></div>
+    <div class="field"><label for="s-res">Resource{{if ne .View "aws"}} <span class="req">*</span>{{end}}</label><input class="input mono" id="s-res" name="resource" {{if ne .View "aws"}}required{{end}} value="{{.Resource}}" autocomplete="off" placeholder="{{if eq .View "aws"}}arn:aws:sqs:us-east-1:{{.Target}}:orders{{else if eq .View "gcp"}}projects/{{.Target}}/topics/orders{{else}}/subscriptions/{{.Target}}/resourceGroups/NAME{{end}}"></div>
+    {{if eq .View "aws"}}<div class="field"><label for="s-ctx">Condition keys <span class="faint">optional, one key=value per line</span></label><textarea class="input mono" id="s-ctx" name="ctx" rows="3" maxlength="4000" spellcheck="false" placeholder="aws:SourceIp=10.0.0.1">{{.Ctx}}</textarea></div>
+    {{else if eq .View "gcp"}}<div class="field"><label for="s-time">Time <span class="faint">optional, RFC 3339</span></label><input class="input mono" id="s-time" name="time" value="{{.Time}}" autocomplete="off" placeholder="2026-12-04T09:00:00Z"></div>
+    {{else}}<div class="field"><label style="flex-direction:row;gap:8px;align-items:center"><input type="checkbox" name="data" value="true" {{if .Data}}checked{{end}}> A data action</label></div>{{end}}
+    <button class="btn primary">Simulate</button><span class="faint" style="margin-left:10px">Nothing changes. The address holds the question, so you can share it.</span></form></div></section>
+{{with .Sim}}<section class="card" style="max-width:760px" aria-live="polite" aria-labelledby="sim-h"><header id="sim-h">Answer</header><div class="body">
+  {{if .Err}}<div class="flash" role="alert" style="margin:0">{{.Err}}</div>{{else}}
+  <p style="margin:0 0 12px"><span class="st {{if eq .Decision "allowed"}}ok{{else}}bad{{end}}" id="sim-decision">{{if eq .Decision "allowed"}}Allowed{{else}}Denied{{end}}</span></p>
+  <div class="kvs"><div>Reason</div><div>{{.Reason}}</div>{{if .By}}<div>Decided by</div><div class="mono">{{.By}}</div>{{end}}{{if .Via}}<div>Through</div><div class="mono">group {{.Via}}</div>{{end}}{{if .Kind}}<div>Kind</div><div class="mono">{{.Kind}}</div>{{end}}</div>{{end}}</div></section>{{end}}
+{{else}}{{template "none"}}{{end}}{{end}}
+
+{{define "t-decisions"}}
+<p class="faint" style="margin:0 0 10px">What pogi decided for requests in {{if .Account}}{{.Noun}} <span class="mono">{{.Account}}</span>{{else}}every {{.Noun}}{{end}}, newest first. Enforcement is <b>{{.Mode}}</b>{{if eq .Mode "soft"}}: a deny is only logged{{end}}.</p>
+{{if and .Note (eq .Mode "off")}}<div class="banner">{{icon "lock"}}{{.Note}}</div>{{end}}
+{{if .Decisions}}<div class="tablecard"><table class="dt"><thead><tr><th>Time</th><th>Decision</th><th>Principal</th><th>Operation</th><th>Account</th><th>Detail</th></tr></thead><tbody>
+{{range .Decisions}}<tr><td class="dim">{{.When}}</td><td>{{if eq .Verdict "allow"}}<span class="st ok">allow</span>{{else}}<span class="st warn">deny</span>{{end}}</td><td class="mono trunc" style="max-width:200px" title="{{.Principal}}">{{.Who}}</td>
+  <td class="mono">{{.Service}} {{.Op}}</td><td class="mono dim">{{.Account}}</td><td class="dim trunc" style="max-width:320px" title="{{.Detail}}">{{.Detail}}</td></tr>{{end}}</tbody></table></div>
+<nav class="actions" style="margin-top:12px" aria-label="Pages">{{if .Newer}}<a class="btn" href="/_pogi/iam?c={{.View}}&tab=decisions&page={{.Newer}}">{{icon "left"}}Newer</a>{{end}}<span class="faint">Page {{.Page}}</span>{{if .Older}}<a class="btn" href="/_pogi/iam?c={{.View}}&tab=decisions&page={{.Older}}">Older{{icon "right"}}</a>{{end}}</nav>
+{{else}}<div class="card"><div class="empty"><div class="ico">{{icon "lock"}}</div><h2>No decisions yet</h2><p>pogi logs a decision for each call made as an IAM identity of an account whose mode is soft or strict.</p></div></div>{{end}}{{end}}

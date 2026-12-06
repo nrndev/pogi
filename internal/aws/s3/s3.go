@@ -90,7 +90,8 @@ func New(hub *core.Hub) *Service {
 func (s *Service) Close() error { s.stop(); return nil }
 
 func (s *Service) Info() core.Info {
-	return core.Info{Name: "s3", Cloud: core.AWS, Title: "S3", Signing: []string{"s3"}, Protocol: "rest-xml"}
+	return core.Info{Name: "s3", Cloud: core.AWS, Title: "S3", Signing: []string{"s3", "s3express"}, Protocol: "rest-xml", // s3express: S3 Express calls (ListDirectoryBuckets)
+		Match: func(r *http.Request) bool { return strings.HasPrefix(r.URL.Path, "/v20180820/tags/") }} // the S3 Control calls S3 serves; the hub answers the others
 }
 
 func (s *Service) Reset() {
@@ -191,7 +192,11 @@ type handler func(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, k
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c := core.C(r)
 	if arn, ok := strings.CutPrefix(r.URL.EscapedPath(), "/v20180820/tags/"); ok { // S3 Control tags of a bucket
-		c.Op = "ListTagsForResource"
+		// Named before Intercept, which checks IAM against it, and before the ARN check can refuse the call.
+		c.Op = map[string]string{http.MethodPost: "TagResource", http.MethodDelete: "UntagResource"}[r.Method]
+		if c.Op == "" {
+			c.Op = "ListTagsForResource"
+		}
 		w.Header().Set("x-amz-request-id", c.RequestID)
 		err := c.Intercept()
 		if err == nil {

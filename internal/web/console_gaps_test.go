@@ -107,3 +107,31 @@ func TestNotificationsBaseline(t *testing.T) {
 	body := c.get("/_pogi/notes/poll") // the jar now holds the cookie
 	want(t, body, `"unread":0`)
 }
+
+// A write the console makes is logged in the account of the scope, not the default account.
+func TestConsoleWriteIsLoggedInTheScopedAccount(t *testing.T) {
+	c := start(t, "s3")
+	c.cookie("pogi-account", "111122223333")
+	c.ok("/_pogi/new/s3/CreateBucket", url.Values{"Bucket": {"scoped-bucket"}})
+	for _, e := range c.srv.Hub.Requests.Query(0, 50, "s3", "", false) {
+		if e.Console && e.Op == "CreateBucket" {
+			if e.Account != "111122223333" {
+				t.Fatalf("logged in account %s", e.Account)
+			}
+			return
+		}
+	}
+	t.Fatal("the console write is not in Activity")
+}
+
+// Activity shows one account's requests, or every account's when the scope says all.
+func TestActivityFollowsAccountScope(t *testing.T) {
+	c := start(t, "s3")
+	c.cookie("pogi-account", "111122223333")
+	c.ok("/_pogi/new/s3/CreateBucket", url.Values{"Bucket": {"only-in-a"}})
+	want(t, c.get("/_pogi/requests"), "only-in-a")
+	c.cookie("pogi-account", "444455556666")
+	wantNot(t, c.get("/_pogi/requests"), "only-in-a")
+	c.cookie("pogi-account", "*")
+	want(t, c.get("/_pogi/requests"), "only-in-a")
+}

@@ -1,6 +1,7 @@
 package rbac
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -134,4 +135,43 @@ func Short(scope string) string {
 		return scope
 	}
 	return ".../" + strings.Join(seg[len(seg)-2:], "/")
+}
+
+// Save, Load and Reset keep the recorder with Entra ID's state (snapshots, --persist), which carries them:
+// rbac is no service of its own.
+func (s *Service) Save() ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Principal
+	for _, p := range s.rec {
+		c := *p
+		c.Actions = slices.Clone(p.Actions)
+		out = append(out, c)
+	}
+	slices.SortFunc(out, func(a, b Principal) int { return strings.Compare(a.OID, b.OID) })
+	return json.Marshal(out)
+}
+
+func (s *Service) Load(b []byte) error {
+	var ps []Principal
+	if err := json.Unmarshal(b, &ps); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rec = nil
+	for _, p := range ps {
+		if s.rec == nil {
+			s.rec = map[string]*Principal{}
+		}
+		p := p
+		s.rec[p.OID] = &p
+	}
+	return nil
+}
+
+func (s *Service) Reset() {
+	s.mu.Lock()
+	s.rec = nil
+	s.mu.Unlock()
 }

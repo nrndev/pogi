@@ -29,7 +29,13 @@ const monthSeconds = 30 * 24 * 3600 // traffic is scaled to 30 days; always-on r
 
 // costCache keeps the sidebar badge and the Home card from walking every service on each page: an
 // estimate is reused for 5 seconds while the request count has not moved. One per console.
-var costCache sync.Map // *UI → *costEntry
+var costCache sync.Map // costKey → *costEntry
+
+// costKey is one console and the account its estimate is for (the header total follows the scope).
+type costKey struct {
+	ui      *UI
+	account string
+}
 
 type costEntry struct {
 	sync.Mutex
@@ -39,8 +45,8 @@ type costEntry struct {
 }
 
 func init() {
-	cached := func(ui *UI) map[string]float64 {
-		v, _ := costCache.LoadOrStore(ui, &costEntry{})
+	cached := func(ui *UI, account string) map[string]float64 {
+		v, _ := costCache.LoadOrStore(costKey{ui, account}, &costEntry{})
 		e := v.(*costEntry)
 		e.Lock()
 		defer e.Unlock()
@@ -49,7 +55,7 @@ func init() {
 			n += c
 		}
 		if n != e.n || time.Since(e.at) > 5*time.Second {
-			est := ui.estimate(ui.defaultRegion(), scope{Account: all, Region: all}, "")
+			est := ui.estimate(ui.defaultRegion(), scope{Account: account, Region: all}, "")
 			e.total, e.n, e.at = map[string]float64{"": est.Total}, n, time.Now()
 			for _, c := range est.Clouds {
 				e.total[c.Service] = c.Monthly
@@ -57,9 +63,12 @@ func init() {
 		}
 		return e.total
 	}
-	costTotal = func(ui *UI, r *http.Request) (float64, bool) { t := cached(ui)[ui.cloud(r)]; return t, t > 0 }
+	costTotal = func(ui *UI, r *http.Request) (float64, bool) {
+		t := cached(ui, ui.scope(r).Account)[ui.cloud(r)]
+		return t, t > 0
+	}
 	badgeFuncs = append(badgeFuncs, func(ui *UI, r *http.Request, b map[string]badge) {
-		if t := cached(ui)[ui.cloud(r)]; t > 0 {
+		if t := cached(ui, ui.scope(r).Account)[ui.cloud(r)]; t > 0 {
 			b["cost"] = badge{perMonth(t) + "/mo", ""}
 		}
 	})
@@ -167,9 +176,9 @@ func (ui *UI) traffic() (t traffic, sample map[string]float64) {
 			switch {
 			case bucket == "", strings.HasPrefix(e.Op, "Delete"):
 			case slices.ContainsFunc([]string{"Put", "Copy", "Post", "List", "Create", "Upload", "Complete"}, func(p string) bool { return strings.HasPrefix(e.Op, p) }):
-				t.s3Tier1[bucket]++
+				t.s3Tier1[e.Account+"/"+bucket]++
 			default:
-				t.s3Tier2[bucket]++
+				t.s3Tier2[e.Account+"/"+bucket]++
 			}
 		case "sqs":
 			full, _ := ui.hub.Requests.Get(e.ID)
@@ -180,23 +189,23 @@ func (ui *UI) traffic() (t traffic, sample map[string]float64) {
 				name = p[len(p)-1]
 			}
 			if name != "" {
-				t.sqs[name]++
+				t.sqs[e.Account+"/"+name]++
 			}
 		case "dynamodb":
 			full, _ := ui.hub.Requests.Get(e.ID)
 			if m := reTable.FindStringSubmatch(full.ReqBody); m != nil {
 				if strings.HasPrefix(e.Op, "Put") || strings.HasPrefix(e.Op, "Update") || strings.HasPrefix(e.Op, "Delete") && e.Op != "DeleteTable" || strings.HasSuffix(e.Op, "WriteItem") || e.Op == "TransactWriteItems" {
-					t.ddbW[m[1]]++
+					t.ddbW[e.Account+"/"+m[1]]++
 				} else if e.Op == "GetItem" || e.Op == "Query" || e.Op == "Scan" || strings.HasPrefix(e.Op, "BatchGet") || e.Op == "TransactGetItems" {
-					t.ddbR[m[1]]++
+					t.ddbR[e.Account+"/"+m[1]]++
 				}
 			}
 		case "lambda":
 			if e.Op == "Invoke" {
 				if _, rest, ok := strings.Cut(e.Path, "/functions/"); ok {
 					name, _, _ := strings.Cut(rest, "/")
-					t.lambda[name]++
-					t.lambdaMs[name] += max(e.Ms, 1)
+					t.lambda[e.Account+"/"+name]++
+					t.lambdaMs[e.Account+"/"+name] += max(e.Ms, 1)
 				}
 			}
 		}
@@ -263,26 +272,28 @@ func (ui *UI) estimate(region string, sc scope, cloud string) costEstimate {
 					continue
 				}
 				name := row[0]
+				// traffic is counted by account and name: two accounts may use one name
+				tk := dimsOf(t.Columns, row).account + "/" + name
 				switch {
 				case info.Name == "s3" && t.Name == "Buckets":
 					gb := parseSize(col(row, "Size")) / (1 << 30)
-					t1, t2 := tr.s3Tier1[name]*scale("s3"), tr.s3Tier2[name]*scale("s3")
+					t1, t2 := tr.s3Tier1[tk]*scale("s3"), tr.s3Tier2[tk]*scale("s3")
 					add("aws", "S3", name, fmt.Sprintf("%s stored · %s requests", col(row, "Size"), count(t1+t2)),
 						gb*rt("aws/s3/standard/storage")+(t1*rt("aws/s3/put")+t2*rt("aws/s3/get"))*perM)
 				case info.Name == "sqs" && t.Name == "Queues":
-					n, kind := tr.sqs[name]*scale("sqs"), "standard"
+					n, kind := tr.sqs[tk]*scale("sqs"), "standard"
 					if strings.HasSuffix(name, ".fifo") {
 						kind = "fifo"
 					}
 					add("aws", "SQS", name, count(n)+" requests", n*rt("aws/sqs/"+kind+"/request")*perM)
 				case info.Name == "dynamodb" && t.Name == "Tables":
-					w, rd := tr.ddbW[name]*scale("dynamodb"), tr.ddbR[name]*scale("dynamodb")
+					w, rd := tr.ddbW[tk]*scale("dynamodb"), tr.ddbR[tk]*scale("dynamodb")
 					bytes, _ := strconv.ParseFloat(col(row, "Size"), 64)
 					add("aws", "DynamoDB", name, fmt.Sprintf("%s writes, %s reads", count(w), count(rd)),
 						(w*rt("aws/dynamodb/write-request")+rd*rt("aws/dynamodb/read-request"))*perM+bytes/(1<<30)*rt("aws/dynamodb/storage"))
 				case info.Name == "lambda" && t.Name == "Functions":
 					mb, _ := strconv.ParseFloat(strings.TrimSuffix(col(row, "Memory"), " MB"), 64)
-					n, ms := tr.lambda[name]*scale("lambda"), tr.lambdaMs[name]*scale("lambda")
+					n, ms := tr.lambda[tk]*scale("lambda"), tr.lambdaMs[tk]*scale("lambda")
 					avg := 0.0
 					if n > 0 {
 						avg = ms / n

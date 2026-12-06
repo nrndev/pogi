@@ -687,16 +687,16 @@ func (s *Service) Reset() { s.Load([]byte("{}")) }
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	srv := core.Table{Name: "Servers", Columns: []string{"Name", "Type", "State", "Endpoint", "Resource group"}}
-	db := core.Table{Name: "Databases", Columns: []string{"Name", "Server", "Type"}}
+	srv := core.Table{Name: "Servers", Columns: []string{"Name", "Type", "State", "Endpoint", "Resource group", "Location"}}
+	db := core.Table{Name: "Databases", Columns: []string{"Name", "Server", "Type", "Location"}}
 	for _, k := range core.SortedKeys(s.st.Res) {
 		r := s.st.Res[k]
 		id, _ := arm.ParseID(r.ID)
 		switch {
 		case r.Pogi.State != "":
-			srv.Rows = append(srv.Rows, []string{id.Name(), r.Type, rds.StatusCell(s.stateOf(kindOf(r.Kind), r), &r.Pogi), fmt.Sprintf("localhost:%d", r.Pogi.HostPort), id.ResourceGroup})
+			srv.Rows = append(srv.Rows, []string{id.Name(), r.Type, rds.StatusCell(s.stateOf(kindOf(r.Kind), r), &r.Pogi), fmt.Sprintf("localhost:%d", r.Pogi.HostPort), id.ResourceGroup, r.Location})
 		case strings.HasSuffix(strings.ToLower(r.Type), "/databases"):
-			db.Rows = append(db.Rows, []string{id.Name(), id.Parent().Name(), r.Type})
+			db.Rows = append(db.Rows, []string{id.Name(), id.Parent().Name(), r.Type, r.Location})
 		}
 	}
 	return []core.Table{srv, db}

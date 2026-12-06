@@ -1177,7 +1177,7 @@ func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	dbs := core.Table{Name: "Databases", Columns: []string{"Database", "Tables", "Location", "Region", "Account"}}
-	tables := core.Table{Name: "Tables", Columns: []string{"Table", "Location", "Format", "Partitions", "Version"}}
+	tables := core.Table{Name: "Tables", Columns: []string{"Table", "Location", "Format", "Partitions", "Version", "Account"}}
 	crawlers := core.Table{Name: "Crawlers", Columns: []string{"Crawler", "State", "Database", "Region", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Objects) {
 		o := s.st.Objects[k]
@@ -1201,7 +1201,7 @@ func (s *Service) Resources() []core.Table {
 		sd, _ := v["StorageDescriptor"].(obj)
 		params, _ := v["Parameters"].(obj)
 		tables.Rows = append(tables.Rows, []string{str(v["DatabaseName"]) + "." + str(v["Name"]), str(sd["Location"]),
-			str(params["classification"]), strconv.Itoa(len(t.Partitions)), str(v["VersionId"])})
+			str(params["classification"]), strconv.Itoa(len(t.Partitions)), str(v["VersionId"]), strings.Split(k, "/")[0]})
 	}
 	return []core.Table{dbs, tables, crawlers}
 }

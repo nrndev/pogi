@@ -132,7 +132,7 @@ func (s *Service) authorizeDeleteObjects(c *core.Ctx, keys map[string]string) {
 		}
 		decision, reason := s.evaluate(c, a)
 		s.record(principalOf(c), a.action, a.resource, decision, reason)
-		if decision != "allowed" && c.Hub.IAMMode() == "strict" {
+		if decision != "allowed" && c.IAMMode() == "strict" {
 			if c.Denied == nil {
 				c.Denied = map[string]bool{}
 			}
@@ -159,62 +159,9 @@ func AnonymousAllowed(c *core.Ctx, policy string) bool {
 	doc, _ := json.Marshal(map[string]any{"Statement": public})
 	resource, keys := resourceOf(c), contextKeys(c)
 	for _, a := range s3Accesses(c, access{actionOf("s3", c.Op), resource, keys}) {
-		if d, _ := decide([]string{string(doc)}, a.action, a.resource, a.keys); d != "allowed" {
+		if d, _, _ := decide([]namedDoc{{"a bucket policy", string(doc)}}, a.action, a.resource, a.keys); d != "allowed" {
 			return false
 		}
 	}
 	return true
-}
-
-// withBucketPolicy folds an S3 bucket policy into the identity decision, as AWS does.
-// An explicit Deny in the policy wins. In the bucket's own account an Allow that names
-// the caller (or "*") grants access even when the identity policies do not. From another
-// account both sides must allow, so the policy must also Allow the caller or its account.
-func withBucketPolicy(c *core.Ctx, a access, decision, reason string) (string, string) {
-	svc, _, _, res, ok := core.ParseARN(a.resource)
-	bucket, _, _ := strings.Cut(res, "/")
-	bp, isS3 := c.Hub.Service("s3").(bucketPolicies)
-	if !ok || svc != "s3" || bucket == "" || !isS3 || !strings.HasPrefix(a.action, "s3:") {
-		return decision, reason
-	}
-	policy, owner, found := bp.BucketPolicy(bucket)
-	if !found {
-		return decision, reason
-	}
-	crossAccount, allowed := owner != c.Account, false
-	for _, st := range statements(policy) {
-		direct, viaAccount := policyPrincipal(st["Principal"], c, a.keys)
-		deny := st["Effect"] == "Deny"
-		if !(direct || viaAccount) || !applies(st, a.action, a.resource, a.keys, deny) {
-			continue
-		}
-		if deny {
-			return "explicitDeny", "with an explicit deny in a resource-based policy"
-		}
-		allowed = allowed || direct || crossAccount // naming the account only delegates inside it
-	}
-	switch {
-	case crossAccount && decision == "allowed" && !allowed:
-		return "implicitDeny", "no resource-based policy allows the " + a.action + " action"
-	case !crossAccount && allowed:
-		return "allowed", ""
-	}
-	return decision, reason
-}
-
-// policyPrincipal tells how a statement's Principal covers the caller: direct (it names
-// the caller, its role or "*") or viaAccount (it names the caller's account).
-func policyPrincipal(p any, c *core.Ctx, keys map[string]string) (direct, viaAccount bool) {
-	if m, ok := p.(map[string]any); ok {
-		p = m["AWS"]
-	}
-	for _, x := range asStrings(p) {
-		switch x {
-		case "*", c.Principal, keys["aws:principalarn"]:
-			direct = true
-		case c.Account, c.GlobalARN("iam", "root"):
-			viaAccount = true
-		}
-	}
-	return
 }

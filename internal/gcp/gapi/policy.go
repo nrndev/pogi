@@ -6,6 +6,7 @@ import (
 
 	"cloud.google.com/go/iam/apiv1/iampb"
 	"github.com/nrndev/pogi/internal/core"
+	"github.com/nrndev/pogi/internal/gcp/iamcond"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -31,6 +32,9 @@ func SetPolicy(cur, in *iampb.Policy) (*iampb.Policy, error) {
 	}
 	if len(in.Etag) > 0 && !bytes.Equal(in.Etag, Policy(cur).Etag) {
 		return nil, status.Error(codes.Aborted, "There were concurrent policy changes. Please retry the whole read-modify-write with exponential backoff.")
+	}
+	if err := iamcond.Validate(in); err != nil {
+		return nil, err
 	}
 	p := proto.Clone(in).(*iampb.Policy)
 	p.Bindings = slices.DeleteFunc(p.Bindings, func(b *iampb.Binding) bool { return len(b.Members) == 0 })

@@ -148,13 +148,16 @@ func (s *Service) Info() core.Info {
 }
 
 // match claims Key Vault data-plane paths that carry an api-version and are
-// anonymous or bearer-authenticated (not AWS- or HMAC-signed).
+// anonymous or bearer-authenticated (not AWS- or HMAC-signed). It reads the
+// path cleaned as ServeHTTP will serve it, so "//secrets/name" (the vault URI's
+// trailing slash joined to "/secrets", as azurerm sends it) is claimed too.
 func match(r *http.Request) bool {
-	first, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	p := path.Clean(r.URL.Path)
+	first, _, _ := strings.Cut(strings.TrimPrefix(p, "/"), "/")
 	switch first {
 	case "secrets", "deletedsecrets", "keys", "deletedkeys", "certificates", "deletedcertificates":
 	default:
-		if r.URL.Path != "/rng" {
+		if p != "/rng" {
 			return false
 		}
 	}

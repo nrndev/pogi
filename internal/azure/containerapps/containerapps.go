@@ -315,7 +315,7 @@ func (s *Service) Resources() []core.Table {
 	defer s.mu.Unlock()
 	tabs := map[string]*core.Table{
 		typEnv:  {Name: "Environments", Columns: []string{"Name", "Location", "Default domain"}},
-		typApp:  {Name: "Container apps", Columns: []string{"Name", "Environment", "Latest revision", "Mode"}},
+		typApp:  {Name: "Container apps", Columns: []string{"Name", "Environment", "Latest revision", "Mode", "Location"}},
 		typRev:  {Name: "Revisions", Columns: []string{"Name", "Active", "Traffic", "Image", "Running"}},
 		typJob:  {Name: "Jobs", Columns: []string{"Name", "Environment", "Trigger"}},
 		typExec: {Name: "Executions", Columns: []string{"Name", "Status", "Started", "Finished"}},
@@ -332,7 +332,7 @@ func (s *Service) Resources() []core.Table {
 			t.Rows = append(t.Rows, []string{name, armres.Str(r, "location"), name + hostSuffix})
 		case typApp:
 			cfg, _ := p["configuration"].(map[string]any)
-			t.Rows = append(t.Rows, []string{name, lastSeg(envOf(r)), s.st.Latest[k], cmp.Or(armres.Str(cfg, "activeRevisionsMode"), "Single")})
+			t.Rows = append(t.Rows, []string{name, lastSeg(envOf(r)), s.st.Latest[k], cmp.Or(armres.Str(cfg, "activeRevisionsMode"), "Single"), armres.Str(r, "location")})
 		case typRev:
 			t.Rows = append(t.Rows, []string{name, boolStr(p["active"]), "", firstImage(p), boolStr(s.insts[k] != nil)})
 		case typJob:

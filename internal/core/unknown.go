@@ -141,16 +141,23 @@ func azureKind(r *http.Request) string {
 	return ""
 }
 
+// s3Control says whether a request is for S3 Control. It is signed for "s3" like S3's own calls, but its
+// path is under /v20180820/ and it names the account (or, for CreateBucket, the Outpost) in a header that
+// no S3 call sends, so a bucket named v20180820 is still S3's.
+func s3Control(r *http.Request) bool {
+	return strings.HasPrefix(r.URL.Path, "/v20180820/") && (r.Header.Get("X-Amz-Account-Id") != "" || r.Header.Get("X-Amz-Outpost-Id") != "")
+}
+
 // looksAWS says whether an unclaimed request is aimed at an AWS service that
-// is not S3: an unknown target or signing name, or an amazonaws.com host
-// without an s3 label. A request S3 would serve (anonymous, presigned,
-// signed for "s3") has none of these.
+// is not S3: an unknown target or signing name (s3-outposts and s3files too),
+// an S3 Control call, or an amazonaws.com host without an s3 label. A request
+// S3 would serve (anonymous, presigned, signed for "s3") has none of these.
 func looksAWS(r *http.Request, signing string) bool {
-	if r.Header.Get("X-Amz-Target") != "" || strings.HasPrefix(r.Header.Get("Smithy-Protocol"), "rpc-v2") {
+	if r.Header.Get("X-Amz-Target") != "" || strings.HasPrefix(r.Header.Get("Smithy-Protocol"), "rpc-v2") || s3Control(r) {
 		return true
 	}
 	if signing != "" {
-		return !strings.HasPrefix(signing, "s3")
+		return signing != "s3"
 	}
 	if !hostSuffix(r, ".amazonaws.com", ".amazonaws.com.cn") {
 		return false
@@ -215,6 +222,9 @@ func (u unknownAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	msg := "pogi does not implement the AWS service " + name
 	ct := r.Header.Get("Content-Type")
 	switch {
+	case s3Control(r): // signed for s3 like S3 itself; S3 Control's XML error shape
+		WriteQueryError(w, c, "http://awss3control.amazonaws.com/doc/2018-08-20/", http.StatusNotFound, "UnknownOperationException",
+			"pogi does not implement S3 Control "+r.Method+" "+r.URL.Path)
 	case r.Header.Get("X-Amz-Target") != "" || strings.HasPrefix(r.Header.Get("Smithy-Protocol"), "rpc-v2"):
 		_, version, _ := strings.Cut(ct, "application/x-amz-json-")
 		WriteJSONError(w, c, version, Errorf(http.StatusBadRequest, "UnknownOperationException", "%s", msg))

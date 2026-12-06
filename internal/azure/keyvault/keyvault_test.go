@@ -81,6 +81,20 @@ func keysClient(url string, opts azcore.ClientOptions) *azkeys.Client {
 	return must(azkeys.NewClient(url, token{}, &azkeys.ClientOptions{ClientOptions: opts, DisableChallengeResourceVerification: true}))
 }
 
+// The azurerm provider joins the vault URI, which ends in "/", to "/secrets/…",
+// so it sends "//secrets/name". Azure accepts that, and so must pogi.
+func TestDoubleSlashPath(t *testing.T) {
+	_, url, opts := serve(t)
+	req := must(http.NewRequest(http.MethodPut, url+"//secrets/db-password?api-version=7.4", strings.NewReader(`{"value":"x"}`)))
+	req.Header.Set("Authorization", "Bearer pogi")
+	req.Header.Set("Content-Type", "application/json")
+	resp := must(opts.Transport.Do(req))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT //secrets/db-password = %d, want 200", resp.StatusCode)
+	}
+}
+
 func TestSecrets(t *testing.T) {
 	h, url, opts := serve(t)
 	c := secretsClient(url, opts)

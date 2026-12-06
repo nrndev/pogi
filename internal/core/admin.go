@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,24 +25,26 @@ type ServiceStatus struct {
 
 // Status is the payload of /_pogi/api/info.
 type Status struct {
-	Version  string          `json:"version"`
-	Started  time.Time       `json:"started"`
-	Uptime   int64           `json:"uptime"`
-	Region   string          `json:"region"`
-	Persist  bool            `json:"persist"`
-	DataDir  string          `json:"dataDir"`
-	IAM      string          `json:"iam"`
-	Lambda   string          `json:"lambda"`
-	Ready    bool            `json:"ready"`
-	Services []ServiceStatus `json:"services"`
-	Problems []Problem       `json:"problems,omitempty"` // saved state that could not be read or written, ports that could not be opened
+	Version       string          `json:"version"`
+	Started       time.Time       `json:"started"`
+	Uptime        int64           `json:"uptime"`
+	Region        string          `json:"region"`
+	GCPRegion     string          `json:"gcpRegion"`
+	AzureLocation string          `json:"azureLocation"`
+	Persist       bool            `json:"persist"`
+	DataDir       string          `json:"dataDir"`
+	IAM           string          `json:"iam"`
+	Lambda        string          `json:"lambda"`
+	Ready         bool            `json:"ready"`
+	Services      []ServiceStatus `json:"services"`
+	Problems      []Problem       `json:"problems,omitempty"` // saved state that could not be read or written, ports that could not be opened
 }
 
 // Status reports versions, uptime and per-service counts.
 func (h *Hub) Status() Status {
 	totals := h.Requests.Totals()
 	st := Status{Version: h.Cfg.Version, Started: h.Started, Uptime: int64(time.Since(h.Started).Seconds()),
-		Region: h.Cfg.Region, Persist: len(h.stores) > 0, DataDir: h.Cfg.DataDir, IAM: h.IAMMode(), Lambda: h.Cfg.Lambda, Ready: h.Ready.Load(), Problems: h.Problems()}
+		Region: h.Cfg.Region, GCPRegion: h.Cfg.GCPRegion, AzureLocation: h.Cfg.AzureLoc, Persist: len(h.stores) > 0, DataDir: h.Cfg.DataDir, IAM: h.IAMMode(), Lambda: h.Cfg.Lambda, Ready: h.Ready.Load(), Problems: h.Problems()}
 	for _, s := range h.services {
 		info := s.Info()
 		n := 0
@@ -71,6 +74,12 @@ func (h *Hub) Resources(service string) map[string][]Table {
 func (h *Hub) adminMux() *http.ServeMux {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /_pogi/api/info", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, h.Status()) })
+	m.HandleFunc("GET /_pogi/api/accounts", h.apiAccounts)
+	m.HandleFunc("POST /_pogi/api/accounts", h.apiAccountCreate)
+	m.HandleFunc("PATCH /_pogi/api/accounts/{id}", h.apiAccountPatch)
+	m.HandleFunc("GET /_pogi/api/accounts/{id}/env", h.apiAccountEnv)
+	m.HandleFunc("DELETE /_pogi/api/accounts/{id}", h.apiAccountClose)
+	m.HandleFunc("POST /_pogi/api/accounts/{id}/reopen", h.apiAccountReopen)
 	m.HandleFunc("GET /_pogi/api/requests", h.apiRequests)
 	m.HandleFunc("GET /_pogi/api/spans", h.apiSpans)
 	m.HandleFunc("GET /_pogi/api/requests/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +92,19 @@ func (h *Hub) adminMux() *http.ServeMux {
 	})
 	m.HandleFunc("GET /_pogi/api/resources", func(w http.ResponseWriter, r *http.Request) {
 		if name := r.URL.Query().Get("service"); h.knownService(w, name) {
-			writeJSON(w, 200, h.Resources(name))
+			account, ok := adminAccount(w, r)
+			if !ok {
+				return
+			}
+			out := h.Resources(name)
+			if account != "" {
+				for svc, tables := range out {
+					if h.Service(svc).Info().Cloud == AWS {
+						out[svc] = inAccount(tables, account)
+					}
+				}
+			}
+			writeJSON(w, 200, out)
 		}
 	})
 	m.HandleFunc("GET /_pogi/api/resources/{service}/{table}/{id...}", func(w http.ResponseWriter, r *http.Request) {
@@ -195,6 +216,42 @@ func (h *Hub) knownService(w http.ResponseWriter, name string) bool {
 	return false
 }
 
+// adminAccount reads ?account=, a 12-digit AWS account id; "" is every account. It answers 400 for anything else.
+func adminAccount(w http.ResponseWriter, r *http.Request) (string, bool) {
+	a := r.URL.Query().Get("account")
+	if a != "" && (len(a) != 12 || strings.Trim(a, "0123456789") != "") {
+		writeJSON(w, 400, map[string]string{"error": "account must be a 12-digit AWS account id"})
+		return "", false
+	}
+	return a, true
+}
+
+// inAccount keeps the rows that belong to account: those with an Account column that says so, or an ARN or
+// account/region/key as the first cell. A row that names no account is left out, as in the console.
+func inAccount(tables []Table, account string) []Table {
+	out := make([]Table, len(tables))
+	for i, t := range tables {
+		t.Rows = nil
+		col := slices.IndexFunc(t.Columns, func(c string) bool { return strings.EqualFold(c, "account") })
+		for _, row := range tables[i].Rows {
+			have := ""
+			switch {
+			case col >= 0 && col < len(row):
+				have = row[col]
+			case len(row) > 0 && strings.HasPrefix(row[0], "arn:"):
+				_, _, have, _, _ = ParseARN(row[0])
+			case len(row) > 0 && len(row[0]) > 13 && row[0][12] == '/':
+				have = row[0][:12]
+			}
+			if have == account {
+				t.Rows = append(t.Rows, row)
+			}
+		}
+		out[i] = t
+	}
+	return out
+}
+
 func (h *Hub) apiRequests(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if !h.knownService(w, q.Get("service")) {
@@ -208,7 +265,19 @@ func (h *Hub) apiRequests(w http.ResponseWriter, r *http.Request) {
 	if wait, _ := strconv.Atoi(q.Get("wait")); wait > 0 {
 		h.Requests.Wait(r.Context(), after, time.Duration(min(wait, 60))*time.Second)
 	}
-	out := h.Requests.Query(after, limit, q.Get("service"), q.Get("q"), q.Get("errors") != "")
+	account, ok := adminAccount(w, r)
+	if !ok {
+		return
+	}
+	n := limit
+	if account != "" {
+		n = 0 // cut by account first, then keep the newest limit
+	}
+	out := h.Requests.Query(after, n, q.Get("service"), q.Get("q"), q.Get("errors") != "")
+	if account != "" {
+		out = slices.DeleteFunc(out, func(e Entry) bool { return e.Cloud == AWS && e.Account != account })
+		out = out[max(0, len(out)-limit):]
+	}
 	if out == nil {
 		out = []Entry{}
 	}

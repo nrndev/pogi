@@ -1336,7 +1336,7 @@ func (s *Service) Load(b []byte) error {
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	projects := core.Table{Name: "Projects", Columns: []string{"Project", "Region", "Source", "Image"}}
+	projects := core.Table{Name: "Projects", Columns: []string{"Project", "Region", "Source", "Image", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Projects) {
 		var v struct {
 			Name        string
@@ -1344,12 +1344,12 @@ func (s *Service) Resources() []core.Table {
 			Environment Environment
 		}
 		json.Unmarshal(snap(s.st.Projects[k]), &v)
-		projects.Rows = append(projects.Rows, []string{v.Name, strings.Split(k, "/")[1], v.Source.Type, v.Environment.Image})
+		projects.Rows = append(projects.Rows, []string{v.Name, strings.Split(k, "/")[1], v.Source.Type, v.Environment.Image, strings.Split(k, "/")[0]})
 	}
-	builds := core.Table{Name: "Builds", Columns: []string{"Build", "Status", "Phase", "Started"}}
+	builds := core.Table{Name: "Builds", Columns: []string{"Build", "Status", "Phase", "Started", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Builds) {
 		b := s.st.Builds[k]
-		builds.Rows = append(builds.Rows, []string{b.ID, b.BuildStatus, b.CurrentPhase, time.Time(b.StartTime).Format(time.RFC3339)})
+		builds.Rows = append(builds.Rows, []string{b.ID, b.BuildStatus, b.CurrentPhase, time.Time(b.StartTime).Format(time.RFC3339), strings.Split(k, "/")[0]})
 	}
 	return []core.Table{projects, builds}
 }

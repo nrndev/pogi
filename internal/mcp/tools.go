@@ -1,11 +1,14 @@
 package mcp
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -18,6 +21,7 @@ import (
 	"github.com/nrndev/pogi/internal/azure/email"
 	"github.com/nrndev/pogi/internal/core"
 	"github.com/nrndev/pogi/internal/cost"
+	"github.com/nrndev/pogi/internal/iamapi"
 	"github.com/nrndev/pogi/internal/terraform"
 )
 
@@ -92,6 +96,25 @@ type (
 		MinVCPU      float64 `json:"min_vcpu,omitempty" jsonschema:"only sizes with at least this many vCPUs"`
 		MinMemoryGB  float64 `json:"min_memory_gb,omitempty" jsonschema:"only sizes with at least this much memory, in GB"`
 	}
+	decisionsArg struct {
+		Limit   int    `json:"limit,omitempty" jsonschema:"maximum entries, newest first (default 20)"`
+		Account string `json:"account,omitempty" jsonschema:"only this AWS account, Google project or Azure subscription (iam_mode lists them)"`
+	}
+	simulateArg struct {
+		Cloud    string            `json:"cloud" jsonschema:"aws, gcp or azure"`
+		Account  string            `json:"account,omitempty" jsonschema:"AWS account, Google project or Azure subscription (default: the cloud's default one)"`
+		Identity string            `json:"identity" jsonschema:"aws: the user or role ARN; gcp: user:EMAIL or serviceAccount:EMAIL; azure: the object ID or the name"`
+		Action   string            `json:"action" jsonschema:"aws: sqs:SendMessage; gcp: a permission such as pubsub.topics.publish; azure: an action such as Microsoft.Storage/storageAccounts/read"`
+		Resource string            `json:"resource,omitempty" jsonschema:"aws: an ARN (optional); gcp: projects/PROJECT/topics/NAME; azure: a resource ID in the subscription"`
+		Context  map[string]string `json:"context,omitempty" jsonschema:"aws: condition keys such as aws:SourceIp; gcp: time (RFC 3339); azure: data=true for a data action"`
+	}
+	policyArg struct {
+		Cloud    string `json:"cloud" jsonschema:"aws, gcp or azure"`
+		Account  string `json:"account,omitempty" jsonschema:"AWS account, Google project or Azure subscription (default: the cloud's default one)"`
+		Identity string `json:"identity" jsonschema:"aws: the user or role ARN; gcp: user:EMAIL or serviceAccount:EMAIL; azure: the object ID or the name"`
+		Format   string `json:"format,omitempty" jsonschema:"aws: json or terraform; gcp: gcloud or terraform; azure: json or cli (the first is the default)"`
+		Custom   bool   `json:"custom,omitempty" jsonschema:"gcp only: one custom role with exactly the permissions"`
+	}
 	seedArg struct {
 		YAML string `json:"yaml" jsonschema:"YAML shaped like the resources section of pogi.yaml, e.g. aws: {s3: {buckets: [uploads]}, sqs: {queues: [jobs]}}"`
 	}
@@ -147,22 +170,49 @@ func register(s *sdk.Server, h *core.Hub) {
 			return nil, fmt.Errorf("request %d not found (the log keeps the last 1000)", in.ID)
 		})
 
-	add(s, "iam_decisions", "Recent IAM policy decisions from the request log, newest first: allow, or deny with the reason. pogi records them only with --iam soft (log) or --iam strict (log and deny).", true,
-		func(in limitArg) (any, error) {
+	add(s, "iam_decisions", "Recent IAM policy decisions from the request log, newest first: allow, or deny with the reason. pogi records them only with --iam soft (log) or --iam strict (log and deny), by default or for an account.", true,
+		func(in decisionsArg) (any, error) {
+			if in.Account != "" && !slices.ContainsFunc(h.Accounts(""), func(a core.Account) bool { return strings.EqualFold(a.ID, in.Account) }) {
+				return nil, fmt.Errorf("account: no account, project or subscription %q (iam_mode lists them)", in.Account)
+			}
 			var out []core.Entry
 			for _, e := range slices.Backward(h.Requests.Query(0, 0, "", "", false)) {
 				if len(out) == positive(in.Limit, 20) {
 					break
 				}
-				if e.IAM != "" {
+				if e.IAM != "" && (in.Account == "" || strings.EqualFold(e.IAMAccount, in.Account)) {
 					out = append(out, e)
 				}
 			}
 			res := obj{"mode": h.IAMMode(), "decisions": out}
+			own := obj{} // accounts, projects and subscriptions with a mode of their own
+			for _, a := range h.Accounts("") {
+				if a.IAM != "default" {
+					own[a.Cloud+"/"+a.ID] = a.IAM
+				}
+			}
+			if len(own) > 0 {
+				res["accountModes"] = own
+			}
 			if m := h.IAMMode(); m != "soft" && m != "strict" {
 				res["note"] = "IAM enforcement is off: start pogi with --iam soft to record decisions, or --iam strict to also deny"
 			}
 			return res, nil
+		})
+
+	add(s, "iam_mode", "The IAM enforcement mode (off, soft or strict) by default and for each account, project and subscription.", true,
+		func(none) (any, error) { return iamCall(h, "GET", "", nil) })
+
+	add(s, "iam_simulate", "Ask whether an identity may do an action on a resource, on any cloud. Answers allowed or denied, the reason, and which statement, binding or role assignment decided. Changes nothing and logs nothing.", true,
+		func(in simulateArg) (any, error) { return iamCall(h, "POST", "/simulate", in) })
+
+	add(s, "iam_policy", "The least-privilege policy pogi generated from what an identity really called: an AWS policy, Google Cloud role bindings or an Azure custom role. Read only: attaching it is done with 'pogi iam policy --attach'.", true,
+		func(in policyArg) (any, error) {
+			v := url.Values{"cloud": {in.Cloud}, "account": {in.Account}, "identity": {in.Identity}, "format": {in.Format}}
+			if in.Custom {
+				v.Set("custom", "true")
+			}
+			return iamCall(h, "GET", "/policy?"+v.Encode(), nil)
 		})
 
 	add(s, "connection_info", "How to point code and tools at pogi: the endpoint, the web console, the environment variables for the AWS, Google Cloud and Azure SDKs, and hints for the AWS CLI, Terraform and CDK.", true,
@@ -457,6 +507,26 @@ func positive(n, def int) int {
 		return def
 	}
 	return n
+}
+
+// iamCall runs one call of the IAM admin API (/_pogi/api/iam) inside this process, so a tool and the API say the
+// same thing and the same errors. A 4xx answer becomes the tool's error.
+func iamCall(h *core.Hub, method, path string, body any) (any, error) {
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	w := httptest.NewRecorder()
+	iamapi.Handler(h).ServeHTTP(w, httptest.NewRequest(method, "/_pogi/api/iam"+path, rd))
+	var out obj
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		return nil, fmt.Errorf("the IAM API answered %d with something that is not JSON", w.Code)
+	}
+	if msg, _ := out["error"].(string); w.Code >= 400 {
+		return nil, errors.New(msg)
+	}
+	return out, nil
 }
 
 // newest reverses list (oldest first) and keeps the first n.

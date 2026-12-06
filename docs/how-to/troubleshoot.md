@@ -16,7 +16,7 @@ pogi doctor
 A line that starts with `✗` is a check that failed, and the line says how to fix it. Here, the AWS SDKs that native Lambda needs are not installed, and `pogi lambda-sdks` installs them.
 
 ```text title="Output"
-  ✓ server at http://localhost:7644 0.2.0
+  ✓ server at http://localhost:7644 0.3.0
   ✓ python3 for Python Lambdas: Python 3.9.6
   ✓ node for Node.js Lambdas: v24.15.0
   ✗ AWS SDKs for native Lambdas in ~/.pogi/lambda — run `pogi lambda-sdks` (CDK custom resources need them)
@@ -179,7 +179,7 @@ pogi's core doesn't need Docker. S3, SQS, SNS, DynamoDB, Lambda in Python and No
 Blob, Queue and Table Storage use ports 10000, 10001 and 10002, the same as Azurite (Microsoft's storage emulator). If another program holds them, pogi still starts and prints `Ready.`, but those three services are off. With `--headless`, the banner names each port it could not open:
 
 ```text title="Output"
-pogi 0.2.0  ·  355 services  ·  data ~/.pogi
+pogi 0.3.0  ·  355 services  ·  data ~/.pogi
   endpoint  http://127.0.0.1:7644
   console   http://127.0.0.1:7644/_pogi/
   env       eval "$(pogi env)"
@@ -196,7 +196,7 @@ pogi status
 ```
 
 ```text title="Output (trimmed)"
-pogi 0.2.0 at http://localhost:7644 · up 7s · region us-east-1 · persistence false · iam off
+pogi 0.3.0 at http://localhost:7644 · up 7s · region us-east-1 · persistence false · iam off
 ! azblob: port 10000 is in use, so this is off — listen tcp 127.0.0.1:10000: bind: address already in use
 ! azqueue: port 10001 is in use, so this is off — listen tcp 127.0.0.1:10001: bind: address already in use
 ! aztable: port 10002 is in use, so this is off — listen tcp 127.0.0.1:10002: bind: address already in use

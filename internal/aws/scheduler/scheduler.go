@@ -616,13 +616,13 @@ func (s *Service) callSDK(scheduleArn, target, input string) error {
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := core.Table{Name: "Schedules", Columns: []string{"Name", "Group", "Expression", "State", "Target", "Next run"}}
+	t := core.Table{Name: "Schedules", Columns: []string{"Name", "Group", "Expression", "State", "Target", "Next run", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Schedules) {
 		e, run := s.st.Schedules[k], ""
 		if !e.Next.IsZero() {
 			run = e.Next.UTC().Format(time.RFC3339)
 		}
-		t.Rows = append(t.Rows, []string{e.Name, e.GroupName, e.ScheduleExpression, e.State, e.Target.Arn, run})
+		t.Rows = append(t.Rows, []string{e.Name, e.GroupName, e.ScheduleExpression, e.State, e.Target.Arn, run, strings.Split(k, "/")[0]})
 	}
 	return []core.Table{t}
 }

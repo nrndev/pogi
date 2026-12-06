@@ -1337,25 +1337,25 @@ func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	region := func(k string) string { return strings.Split(k, "/")[1] }
-	envs := core.Table{Name: "Compute environments", Columns: []string{"Name", "Region", "Type", "State", "Status"}}
+	envs := core.Table{Name: "Compute environments", Columns: []string{"Name", "Region", "Type", "State", "Status", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Envs) {
 		e := s.st.Envs[k]
-		envs.Rows = append(envs.Rows, []string{e.Name, region(k), e.Type, e.State, e.Status})
+		envs.Rows = append(envs.Rows, []string{e.Name, region(k), e.Type, e.State, e.Status, strings.Split(k, "/")[0]})
 	}
-	queues := core.Table{Name: "Job queues", Columns: []string{"Name", "Region", "Priority", "State", "Status"}}
+	queues := core.Table{Name: "Job queues", Columns: []string{"Name", "Region", "Priority", "State", "Status", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Queues) {
 		q := s.st.Queues[k]
-		queues.Rows = append(queues.Rows, []string{q.Name, region(k), strconv.Itoa(q.Priority), q.State, q.Status})
+		queues.Rows = append(queues.Rows, []string{q.Name, region(k), strconv.Itoa(q.Priority), q.State, q.Status, strings.Split(k, "/")[0]})
 	}
-	defs := core.Table{Name: "Job definitions", Columns: []string{"Definition", "Region", "Type", "Status"}}
+	defs := core.Table{Name: "Job definitions", Columns: []string{"Definition", "Region", "Type", "Status", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Defs) {
 		d := s.st.Defs[k]
-		defs.Rows = append(defs.Rows, []string{d.Name + ":" + strconv.Itoa(d.Revision), region(k), d.Type, d.Status})
+		defs.Rows = append(defs.Rows, []string{d.Name + ":" + strconv.Itoa(d.Revision), region(k), d.Type, d.Status, strings.Split(k, "/")[0]})
 	}
-	jobs := core.Table{Name: "Jobs", Columns: []string{"Job", "Name", "Region", "Status", "Reason"}}
+	jobs := core.Table{Name: "Jobs", Columns: []string{"Job", "Name", "Region", "Status", "Reason", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Jobs) {
 		j := s.st.Jobs[k]
-		jobs.Rows = append(jobs.Rows, []string{j.ID, j.Name, region(k), j.Status, j.Reason})
+		jobs.Rows = append(jobs.Rows, []string{j.ID, j.Name, region(k), j.Status, j.Reason, strings.Split(k, "/")[0]})
 	}
 	return []core.Table{envs, queues, defs, jobs}
 }

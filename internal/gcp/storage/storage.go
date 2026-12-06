@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"google.golang.org/grpc/status"
 	"hash/crc32"
 	"io"
 	"mime"
@@ -402,14 +403,17 @@ func (s *Service) insertBucket(w http.ResponseWriter, r *http.Request) error {
 		return badRequest("Invalid bucket name: '%s'", m.Name)
 	}
 	now := time.Now().UTC()
-	b := &Bucket{Name: m.Name, Project: r.URL.Query().Get("project"), Location: "US", StorageClass: "STANDARD", Created: now, Updated: now,
+	b := &Bucket{Name: m.Name, Project: or(r.URL.Query().Get("project"), core.DefaultProject), Location: "US", StorageClass: "STANDARD", Created: now, Updated: now,
 		Metageneration: 1, Objects: map[string][]*Object{}}
 	if err := applyBucket(b, body); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.st.Buckets[b.Name] != nil {
+	if old := s.st.Buckets[b.Name]; old != nil {
+		if or(old.Project, core.DefaultProject) != b.Project {
+			return core.Errorf(409, "conflict", "The requested bucket name is not available. The bucket namespace is shared by all users of the system. Please select a different name and try again.")
+		}
 		return core.Errorf(409, "conflict", "Your previous request to create the named bucket succeeded and you already own it.")
 	}
 	s.st.Buckets[b.Name] = b
@@ -424,7 +428,7 @@ func (s *Service) listBuckets(w http.ResponseWriter, r *http.Request) error {
 	items := []any{}
 	for _, name := range core.SortedKeys(s.st.Buckets) {
 		b := s.st.Buckets[name]
-		if (q.Get("project") == "" || b.Project == "" || b.Project == q.Get("project")) && strings.HasPrefix(name, q.Get("prefix")) && name > q.Get("pageToken") {
+		if or(b.Project, core.DefaultProject) == or(q.Get("project"), core.DefaultProject) && strings.HasPrefix(name, q.Get("prefix")) && name > q.Get("pageToken") {
 			items = append(items, b.resource(r.Host))
 		}
 	}
@@ -510,7 +514,11 @@ func (s *Service) iam(w http.ResponseWriter, r *http.Request, name string, test 
 	case test:
 		writeJSON(w, 200, map[string]any{"kind": "storage#testIamPermissionsResponse", "permissions": r.URL.Query()["permissions"]})
 	case r.Method == http.MethodPut:
-		b.IAM = json.RawMessage(core.Body(r))
+		body := core.Body(r)
+		if err := checkPolicyJSON(body); err != nil {
+			return core.Errorf(400, "invalid", "%s", status.Convert(err).Message())
+		}
+		b.IAM = json.RawMessage(body)
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(b.IAM)
 	default:

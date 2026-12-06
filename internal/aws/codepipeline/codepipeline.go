@@ -842,19 +842,19 @@ func (s *Service) listTags(c *core.Ctx, in *struct{ ResourceArn string }) (any, 
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pipes := core.Table{Name: "Pipelines", Columns: []string{"Name", "Version", "Type", "Stages"}}
+	pipes := core.Table{Name: "Pipelines", Columns: []string{"Name", "Version", "Type", "Stages", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Pipelines) {
 		p := s.st.Pipelines[k]
 		var stages []string
 		for _, st := range p.decl().Stages {
 			stages = append(stages, st.Name)
 		}
-		pipes.Rows = append(pipes.Rows, []string{str(p.Decl["name"]), strconv.Itoa(p.version()), str(p.Decl["pipelineType"]), strings.Join(stages, " → ")})
+		pipes.Rows = append(pipes.Rows, []string{str(p.Decl["name"]), strconv.Itoa(p.version()), str(p.Decl["pipelineType"]), strings.Join(stages, " → "), strings.Split(k, "/")[0]})
 	}
-	execs := core.Table{Name: "Executions", Columns: []string{"ID", "Pipeline", "Status", "Started"}}
+	execs := core.Table{Name: "Executions", Columns: []string{"ID", "Pipeline", "Status", "Started", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Executions) {
 		e := s.st.Executions[k]
-		execs.Rows = append(execs.Rows, []string{e.ID, e.Pipeline, e.Status, e.Started.Format(time.RFC3339)})
+		execs.Rows = append(execs.Rows, []string{e.ID, e.Pipeline, e.Status, e.Started.Format(time.RFC3339), strings.Split(k, "/")[0]})
 	}
 	return []core.Table{pipes, execs}
 }

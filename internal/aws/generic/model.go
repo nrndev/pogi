@@ -91,6 +91,7 @@ type shape struct {
 	TimestampFormat string          `json:"timestampFormat"`
 	Exception       bool            `json:"exception"`
 	Document        bool            `json:"document"` // a free-form JSON value (members is empty)
+	Union           bool            `json:"union"`    // a structure with exactly one member set
 	Error           *struct {
 		Code           string `json:"code"`
 		HTTPStatusCode int    `json:"httpStatusCode"`

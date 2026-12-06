@@ -1,6 +1,6 @@
 ---
 title: Run events and workflows
-description: Route events, run state machines and workflows, and queue timed tasks with EventBridge, Step Functions, Cloud Tasks, Cloud Scheduler, Workflows and Event Grid against pogi.
+description: Route events and run workflows and timed tasks with EventBridge, Step Functions, Cloud Tasks, Cloud Scheduler, Workflows and Event Grid.
 ---
 
 # Run events and workflows

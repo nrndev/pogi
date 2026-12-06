@@ -171,6 +171,7 @@ func (s *Service) listRules(c *core.Ctx, r *http.Request) (any, error) {
 
 // message is a published message as the rules see it.
 type message struct {
+	account       string // the account that published it
 	topic, client string
 	payload       []byte
 	doc           any // the payload as JSON, or undef
@@ -179,7 +180,8 @@ type message struct {
 
 // rules runs the topic rules on a message: those enabled whose topic filter
 // matches and whose WHERE clause holds run their actions in the background.
-// ponytail: one broker for every account and region, so every account's rules see every message.
+// A rule runs only on messages published in its own account.
+// ponytail: one broker for every region, so a rule sees its account's messages from every region.
 func (s *Service) rules(m *message) {
 	type hit struct {
 		account, region string
@@ -196,6 +198,9 @@ func (s *Service) rules(m *message) {
 		}
 		if !rule.RuleDisabled && q != nil && matches(q.from, m.topic) {
 			p := strings.SplitN(k, "/", 3)
+			if p[0] != m.account {
+				continue
+			}
 			hits = append(hits, hit{p[0], p[1], rule, q})
 		}
 	}
@@ -317,7 +322,7 @@ func (s *Service) do(account, region, kind string, raw json.RawMessage, m *messa
 		return h.Call(account, region, "Firehose_20150804", "PutRecord", map[string]any{"DeliveryStreamName": p.DeliveryStreamName,
 			"Record": map[string]any{"Data": slices.Concat(out, []byte(p.Separator))}}, nil)
 	case "republish":
-		return s.mq.Publish(sub(p.Topic), out, false, byte(min(p.Qos, 1)))
+		return s.pub(account, sub(p.Topic), out, false, byte(min(p.Qos, 1)))
 	case "stepFunctions":
 		return h.Call(account, region, "AWSStepFunctions", "StartExecution", map[string]string{"input": string(out),
 			"stateMachineArn": core.ARN("states", region, account, "stateMachine:"+p.StateMachineName), "name": p.ExecutionNamePrefix + core.UUID()}, nil)

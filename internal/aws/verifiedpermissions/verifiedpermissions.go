@@ -1131,15 +1131,15 @@ func (s *Service) tags(c *core.Ctx, in *struct {
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := core.Table{Name: "Policy stores", Columns: []string{"Policy store", "Description", "Validation", "Policies", "Templates", "Identity sources", "Region"}}
-	pt := core.Table{Name: "Policies", Columns: []string{"Policy", "Policy store", "Type", "Effect", "Principal", "Resource"}}
+	st := core.Table{Name: "Policy stores", Columns: []string{"Policy store", "Description", "Validation", "Policies", "Templates", "Identity sources", "Region", "Account"}}
+	pt := core.Table{Name: "Policies", Columns: []string{"Policy", "Policy store", "Type", "Effect", "Principal", "Resource", "Account"}}
 	for _, id := range core.SortedKeys(s.st.Stores) {
 		x := s.st.Stores[id]
 		st.Rows = append(st.Rows, []string{id, x.Description, x.ValidationSettings.Mode, strconv.Itoa(len(x.Policies)),
-			strconv.Itoa(len(x.Templates)), strconv.Itoa(len(x.Sources)), x.Region})
+			strconv.Itoa(len(x.Templates)), strconv.Itoa(len(x.Sources)), x.Region, x.Account})
 		for _, pid := range core.SortedKeys(x.Policies) {
 			p := x.Policies[pid]
-			pt.Rows = append(pt.Rows, []string{pid, id, p.PolicyType, p.Effect, string(p.Principal.uid().MarshalCedar()), string(p.Resource.uid().MarshalCedar())})
+			pt.Rows = append(pt.Rows, []string{pid, id, p.PolicyType, p.Effect, string(p.Principal.uid().MarshalCedar()), string(p.Resource.uid().MarshalCedar()), x.Account})
 		}
 	}
 	return []core.Table{st, pt}

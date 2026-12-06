@@ -36,5 +36,9 @@ test('the pill shows the picked cloud with its project and location', async ({ p
   await page.goto('/_pogi/');
   await page.locator('#scopeBtn').click();
   await page.getByRole('tab', { name: 'GCP' }).click();
+  await expect(page.locator('#scopeBtn')).toContainText('Google Cloud · pogi · us-central1'); // starts at the default region
+  await page.locator('#scopeBtn').click();
+  await page.locator('#sc-location').selectOption('*');
+  await page.getByRole('button', { name: 'Apply' }).click();
   await expect(page.locator('#scopeBtn')).toContainText('Google Cloud · pogi · all locations');
 });

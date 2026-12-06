@@ -28,6 +28,7 @@ import (
 
 // Service is Microsoft Graph.
 type Service struct {
+	h  *core.Hub
 	mu sync.Mutex
 	st state
 }
@@ -47,8 +48,8 @@ var collections = []string{"applications", "servicePrincipals", "users", "groups
 var odataType = map[string]string{"applications": "#microsoft.graph.application", "servicePrincipals": "#microsoft.graph.servicePrincipal",
 	"users": "#microsoft.graph.user", "groups": "#microsoft.graph.group"}
 
-func New(*core.Hub) *Service {
-	s := &Service{}
+func New(h *core.Hub) *Service {
+	s := &Service{h: h}
 	s.Reset()
 	return s
 }
@@ -107,6 +108,27 @@ func (s *Service) findUser(name string) (string, map[string]any) {
 		}
 	}
 	return "", nil
+}
+
+// GroupsOf are the object IDs of every group the object (a user or a service principal) is in, directly or
+// through groups nested in groups, in the order they were found. A cycle of groups is followed once.
+func (s *Service) GroupsOf(oid string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.groupsOf(oid)
+}
+
+func (s *Service) groupsOf(oid string) []string {
+	var out []string
+	for todo := []string{oid}; len(todo) > 0; todo = todo[1:] {
+		for id, g := range s.st.Objects["groups"] {
+			if !slices.Contains(out, id) && slices.ContainsFunc(anySlice(g["_members"]), func(m any) bool { return strings.EqualFold(str(m), todo[0]) }) {
+				out = append(out, id)
+				todo = append(todo, id)
+			}
+		}
+	}
+	return out
 }
 
 // ---- requests ----
@@ -299,6 +321,9 @@ func (s *Service) collection(k *call, coll, key, keyVal string, rest []string, m
 		case http.MethodPatch:
 			return s.update(k, coll, oid, obj)
 		case http.MethodDelete:
+			if firstParty(obj) {
+				return 0, nil, apiError(http.StatusForbidden, "Authorization_RequestDenied", "Insufficient privileges to complete the operation: '%s' is a Microsoft first-party application and cannot be deleted.", str(obj["displayName"]))
+			}
 			s.remove(coll, oid)
 			return http.StatusNoContent, nil, nil
 		}
@@ -439,9 +464,7 @@ func (s *Service) create(k *call, coll string) (int, any, error) {
 		if err := required(in, "Application", "displayName"); err != nil {
 			return 0, nil, err
 		}
-		defaults(doc, map[string]any{"appId": core.UUID(), "signInAudience": "AzureADMyOrg", "identifierUris": []any{}, "passwordCredentials": []any{},
-			"keyCredentials": []any{}, "requiredResourceAccess": []any{}, "tags": []any{}, "web": map[string]any{"redirectUris": []any{}},
-			"publisherDomain": "pogi.onmicrosoft.com", "appRoles": []any{}, "api": map[string]any{"oauth2PermissionScopes": []any{}}, "_owners": []any{}})
+		defaults(doc, appDefaults())
 	case "servicePrincipals":
 		if err := required(in, "ServicePrincipal", "appId"); err != nil {
 			return 0, nil, err
@@ -449,9 +472,7 @@ func (s *Service) create(k *call, coll string) (int, any, error) {
 		if oid, _ := s.resolve("servicePrincipals", "appId", str(in["appId"]), ""); oid != "" {
 			return 0, nil, badRequest("A service principal with the appId '%s' already exists.", in["appId"])
 		}
-		defaults(doc, map[string]any{"accountEnabled": true, "servicePrincipalType": "Application", "tags": []any{}, "passwordCredentials": []any{},
-			"keyCredentials": []any{}, "replyUrls": []any{}, "appRoles": []any{}, "oauth2PermissionScopes": []any{},
-			"appOwnerOrganizationId": arm.TenantID, "signInAudience": "AzureADMyOrg", "_owners": []any{}})
+		defaults(doc, spDefaults())
 		if _, app := s.resolve("applications", "appId", str(in["appId"]), ""); app != nil { // an app registration, as in the portal
 			doc["displayName"], doc["appDisplayName"] = app["displayName"], app["displayName"]
 			doc["servicePrincipalNames"] = append([]any{app["appId"]}, anySlice(app["identifierUris"])...)
@@ -486,6 +507,19 @@ func (s *Service) create(k *call, coll string) (int, any, error) {
 	}
 	s.st.Objects[coll][id] = doc
 	return http.StatusCreated, s.render(k, coll, id, nil), nil
+}
+
+// appDefaults and spDefaults are the members a new app registration and service principal start with.
+func appDefaults() map[string]any {
+	return map[string]any{"appId": core.UUID(), "signInAudience": "AzureADMyOrg", "identifierUris": []any{}, "passwordCredentials": []any{},
+		"keyCredentials": []any{}, "requiredResourceAccess": []any{}, "tags": []any{}, "web": map[string]any{"redirectUris": []any{}},
+		"publisherDomain": "pogi.onmicrosoft.com", "appRoles": []any{}, "api": map[string]any{"oauth2PermissionScopes": []any{}}, "_owners": []any{}}
+}
+
+func spDefaults() map[string]any {
+	return map[string]any{"accountEnabled": true, "servicePrincipalType": "Application", "tags": []any{}, "passwordCredentials": []any{},
+		"keyCredentials": []any{}, "replyUrls": []any{}, "appRoles": []any{}, "oauth2PermissionScopes": []any{},
+		"appOwnerOrganizationId": arm.TenantID, "signInAudience": "AzureADMyOrg", "_owners": []any{}}
 }
 
 func defaults(doc, d map[string]any) {
@@ -547,6 +581,12 @@ func (s *Service) addPassword(k *call, id string, obj map[string]any) (int, any,
 		return 0, nil, err
 	}
 	pc, _ := in["passwordCredential"].(map[string]any)
+	return http.StatusOK, s.mintPassword(id, obj, pc), nil
+}
+
+// mintPassword gives an app or service principal a new client secret and returns the credential with its
+// secretText, the only time it is shown. pc may set displayName, startDateTime and endDateTime. Lock held.
+func (s *Service) mintPassword(id string, obj, pc map[string]any, fixed ...string) map[string]any {
 	cred := map[string]any{"customKeyIdentifier": nil, "displayName": nil, "keyId": core.UUID(), "startDateTime": now(),
 		"endDateTime": time.Now().UTC().AddDate(0, 6, 0).Format("2006-01-02T15:04:05Z")}
 	for _, f := range []string{"displayName", "startDateTime", "endDateTime"} {
@@ -555,7 +595,10 @@ func (s *Service) addPassword(k *call, id string, obj map[string]any) (int, any,
 		}
 	}
 	secret := core.RandString(3, core.AlphaNum) + "8Q~" + core.RandString(31, core.AlphaNum+"-_.~")
-	cred["hint"] = secret[:3]
+	if len(fixed) > 0 {
+		secret = fixed[0] // pogi.yaml's own
+	}
+	cred["hint"] = secret[:min(3, len(secret))]
 	s.st.Secrets[id+"/"+str(cred["keyId"])] = secret
 	shown := map[string]any{}
 	for f, v := range cred {
@@ -564,7 +607,7 @@ func (s *Service) addPassword(k *call, id string, obj map[string]any) (int, any,
 	cred["secretText"] = nil // stored without it
 	obj["passwordCredentials"] = append(anySlice(obj["passwordCredentials"]), cred)
 	shown["secretText"] = secret
-	return http.StatusOK, shown, nil
+	return shown
 }
 
 func (s *Service) removePassword(k *call, id string, obj map[string]any) (int, any, error) {
@@ -619,6 +662,10 @@ func (s *Service) refs(k *call, coll, id string, obj map[string]any, rest []stri
 		if slices.Contains(refs, any(target)) {
 			return 0, nil, badRequest("One or more added object references already exist for the following modified properties: '%s'.", rest[0])
 		}
+		// a group cannot hold itself, or a group that holds it
+		if c, _ := s.find(target); coll == "groups" && rest[0] == "members" && c == "groups" && (target == id || slices.Contains(s.groupsOf(id), target)) {
+			return 0, nil, badRequest("A group cannot be a member of itself, or of a group that is a member of it: adding '%s' would make a cycle.", target)
+		}
 		obj[field] = append(refs, target)
 		return http.StatusNoContent, nil, nil
 	case m == http.MethodDelete && len(rest) == 3 && rest[2] == "$ref":
@@ -643,6 +690,12 @@ func (s *Service) Reset() {
 	s.seed()
 }
 
+// microsoftTenant owns the first-party applications that seed adds.
+const microsoftTenant = "f8cdef31-a31e-4b4a-93e4-5f571e91255a"
+
+// firstParty says whether an object is one of Microsoft's own applications, which pogi seeds and keeps.
+func firstParty(o map[string]any) bool { return str(o["appOwnerOrganizationId"]) == microsoftTenant }
+
 // seed adds the first-party service principals that role and permission
 // lookups name.
 func (s *Service) seed() {
@@ -666,7 +719,7 @@ func (s *Service) seed() {
 		id := core.UUID()
 		doc := map[string]any{"id": id, "appId": appID, "servicePrincipalType": "Application", "accountEnabled": true, "appRoles": []any{},
 			"oauth2PermissionScopes": []any{}, "servicePrincipalNames": []any{appID}, "passwordCredentials": []any{}, "keyCredentials": []any{},
-			"tags": []any{}, "createdDateTime": now(), "deletedDateTime": nil, "appOwnerOrganizationId": "f8cdef31-a31e-4b4a-93e4-5f571e91255a",
+			"tags": []any{}, "createdDateTime": now(), "deletedDateTime": nil, "appOwnerOrganizationId": microsoftTenant,
 			"signInAudience": "AzureADMultipleOrgs", "_owners": []any{}}
 		defaults(doc, f)
 		doc["appDisplayName"] = doc["displayName"]
@@ -742,6 +795,97 @@ func (s *Service) Inspect(table, id string) any {
 		if f != "_password" {
 			out[f] = v
 		}
+	}
+	return out
+}
+
+// Credentials makes the credentials of a subscription, or of one service principal, for pogi's account center.
+// as is "" for the subscription (the variables that name it and the tenant), or sp:APPID for a new client secret
+// of that app (the tenant's, not the subscription's: an Entra app is not kept in a subscription), with the
+// variables that carry it. A new secret is logged as a console write in the subscription.
+func (s *Service) Credentials(a core.Account, as string) (core.Credentials, error) {
+	az := []string{"AZURE_SUBSCRIPTION_ID=" + a.ID, "AZURE_TENANT_ID=" + arm.TenantID}
+	tf := []string{"ARM_SUBSCRIPTION_ID=" + a.ID, "ARM_TENANT_ID=" + arm.TenantID}
+	var note string
+	if as != "" {
+		app, ok := strings.CutPrefix(as, "sp:")
+		if !ok || app == "" {
+			return core.Credentials{}, core.Errorf(400, "BadRequest", "as must be empty (the subscription) or sp:APPID")
+		}
+		start := time.Now()
+		secret, err := s.newSecret(app)
+		s.h.LogConsole(a.ID, "graph", "addPassword", "servicePrincipals/"+app, time.Since(start), err)
+		if err != nil {
+			return core.Credentials{}, err
+		}
+		az = append(az, "AZURE_CLIENT_ID="+app, "AZURE_CLIENT_SECRET="+secret)
+		tf = append(tf, "ARM_CLIENT_ID="+app, "ARM_CLIENT_SECRET="+secret)
+		note = "This is a new client secret for the app. An Entra app belongs to the tenant, so it works in every subscription."
+	}
+	return core.Credentials{Env: map[string][]string{"az": az, "terraform": tf}, Note: note}, nil
+}
+
+// newSecret adds a client secret to the app registration (or, with none, the service principal) of an app id.
+func (s *Service) newSecret(appID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, coll := range []string{"applications", "servicePrincipals"} {
+		for id, o := range s.st.Objects[coll] {
+			if strings.EqualFold(str(o["appId"]), appID) {
+				return str(s.mintPassword(id, o, nil)["secretText"]), nil
+			}
+		}
+	}
+	return "", core.Errorf(404, "Request_ResourceNotFound", "No app or service principal has the client id %s.", appID)
+}
+
+// ImportApp makes an app registration and its service principal with a fixed client secret (pogi.yaml identities).
+// One that exists keeps what it has; the secret is added if it does not accept it yet.
+func (s *Service) ImportApp(name, appID, secret string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	oid, app := s.resolve("applications", "appId", appID, "")
+	if app == nil {
+		oid = core.UUID()
+		app = map[string]any{"id": oid, "createdDateTime": now(), "deletedDateTime": nil, "displayName": name}
+		defaults(app, appDefaults())
+		app["appId"] = appID
+		s.st.Objects["applications"][oid] = app
+		spID := core.UUID()
+		sp := map[string]any{"id": spID, "createdDateTime": now(), "deletedDateTime": nil, "displayName": name, "appDisplayName": name}
+		defaults(sp, spDefaults())
+		sp["appId"], sp["servicePrincipalNames"] = appID, []any{appID}
+		s.st.Objects["servicePrincipals"][spID] = sp
+	}
+	for _, pc := range list(app["passwordCredentials"]) {
+		if s.st.Secrets[oid+"/"+str(pc["keyId"])] == secret {
+			return nil
+		}
+	}
+	s.mintPassword(oid, app, nil, secret)
+	return nil
+}
+
+// Identity is a user, group or service principal of the directory.
+type Identity struct {
+	OID, Kind, Name string
+	Created         time.Time // zero when the object has no createdDateTime
+	FirstParty      bool      // one of Microsoft's own applications: it cannot be deleted
+}
+
+// Identities are the users, groups and service principals, sorted by kind and name. Applications are not
+// identities: their service principal is.
+func (s *Service) Identities() []Identity {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Identity
+	for _, c := range []struct{ coll, kind, field string }{{"users", "user", "userPrincipalName"}, {"groups", "group", "displayName"}, {"servicePrincipals", "servicePrincipal", "displayName"}} {
+		start := len(out)
+		for id, o := range s.st.Objects[c.coll] {
+			created, _ := time.Parse(time.RFC3339, str(o["createdDateTime"]))
+			out = append(out, Identity{id, c.kind, str(o[c.field]), created, firstParty(o)})
+		}
+		slices.SortFunc(out[start:], func(a, b Identity) int { return strings.Compare(a.Name+a.OID, b.Name+b.OID) })
 	}
 	return out
 }

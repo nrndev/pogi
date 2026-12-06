@@ -2,10 +2,13 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"net/mail"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -115,6 +118,16 @@ func (f *File) check(root *yaml.Node) error {
 	if f.Version != 0 && f.Version != 1 {
 		bad("version", "%d is not supported (use 1)", f.Version)
 	}
+	if v := f.Server.GCPRegion; v != "" && !slices.Contains(GCPRegions, v) {
+		bad("server.gcpRegion", "%q is not a Google Cloud region pogi serves (%s)", v, strings.Join(GCPRegions, ", "))
+	}
+	if v := f.Server.AzureLocation; v != "" && !slices.ContainsFunc(AzureLocations, func(l [2]string) bool { return l[0] == v }) {
+		var names []string
+		for _, l := range AzureLocations {
+			names = append(names, l[0])
+		}
+		bad("server.azureLocation", "%q is not an Azure location pogi serves (%s)", v, strings.Join(names, ", "))
+	}
 	if p := f.Server.Port; p < 0 || p > 65535 {
 		bad("server.port", "%d is not a port", p)
 	}
@@ -185,10 +198,128 @@ func (f *File) check(root *yaml.Node) error {
 			bad(at, "accessKey needs a secretKey")
 		}
 	}
+	f.checkAccounts(bad)
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "\n"))
 	}
 	return nil
+}
+
+var (
+	awsAccountID = regexp.MustCompile(`^[0-9]{12}$`)
+	projectID    = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+	guid         = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
+
+// StableGUID is the GUID of a configured Azure subscription or app that names no id: made from the name, so
+// the same name gives the same id at every start (a name is hashed into a version 5 UUID).
+func StableGUID(kind, name string) string {
+	h := sha1.Sum([]byte("pogi " + kind + ": " + name))
+	h[6], h[8] = h[6]&0x0f|0x50, h[8]&0x3f|0x80
+	x := hex.EncodeToString(h[:16])
+	return x[:8] + "-" + x[8:12] + "-" + x[12:16] + "-" + x[16:20] + "-" + x[20:]
+}
+
+// checkAccounts checks the accounts: and the Google and Azure identities.
+func (f *File) checkAccounts(bad func(at, format string, a ...any)) {
+	mode := func(at, m string) {
+		if m != "" && !slices.Contains([]string{"off", "soft", "strict", "default"}, m) {
+			bad(at+".iam", "%q is not one of off, soft, strict, default", m)
+		}
+	}
+	seen := map[string]bool{}
+	dup := func(at, kind, key string) {
+		if seen[kind+key] {
+			bad(at, "%s %q is defined twice", kind, key)
+		}
+		seen[kind+key] = true
+	}
+	for i, a := range f.Accounts.AWS {
+		at := "accounts.aws." + strconv.Itoa(i)
+		switch {
+		case a.ID == "":
+			bad(at, "missing id (the 12-digit account id)")
+		case !awsAccountID.MatchString(a.ID):
+			bad(at+".id", "%q is not a 12-digit AWS account id", a.ID)
+		default:
+			dup(at+".id", "aws account", a.ID)
+		}
+		mode(at, a.IAM)
+	}
+	for i, a := range f.Accounts.GCP {
+		at := "accounts.gcp." + strconv.Itoa(i)
+		switch {
+		case a.ID == "":
+			bad(at, "missing id (the project id)")
+		case a.ID != "pogi" && !projectID.MatchString(a.ID): // pogi's own default project is shorter than a real id may be
+			bad(at+".id", "%q is not a project id: 6-30 lower-case letters, digits and hyphens, starting with a letter", a.ID)
+		default:
+			dup(at+".id", "gcp project", a.ID)
+		}
+		mode(at, a.IAM)
+	}
+	for i, a := range f.Accounts.Azure {
+		at := "accounts.azure." + strconv.Itoa(i)
+		switch {
+		case a.Name == "":
+			bad(at, "missing name")
+		case a.ID != "" && !guid.MatchString(a.ID):
+			bad(at+".id", "%q is not a subscription id (a GUID)", a.ID)
+		default:
+			id := strings.ToLower(a.ID)
+			if id == "" {
+				id = StableGUID("subscription", a.Name)
+			}
+			dup(at, "azure subscription", id)
+		}
+		mode(at, a.IAM)
+	}
+	for i, s := range f.Identities.GCP.ServiceAccounts {
+		at := "identities.gcp.serviceAccounts." + strconv.Itoa(i)
+		project := s.Project
+		if project == "" {
+			project = "pogi"
+		}
+		switch {
+		case s.Name == "":
+			bad(at, "missing name")
+		case !projectID.MatchString(s.Name):
+			bad(at+".name", "%q is not a service account id: 6-30 lower-case letters, digits and hyphens, starting with a letter", s.Name)
+		case project != "pogi" && !projectID.MatchString(project):
+			bad(at+".project", "%q is not a project id", project)
+		default:
+			dup(at, "service account", s.Name+"@"+project)
+		}
+	}
+	for i, u := range f.Identities.GCP.Users {
+		at := "identities.gcp.users." + strconv.Itoa(i)
+		a, err := mail.ParseAddress(u)
+		switch {
+		case err != nil || a.Address != u || a.Name != "":
+			bad(at, "%q is not an email address such as alice@example.com", u)
+		case strings.HasSuffix(strings.ToLower(u), ".gserviceaccount.com"):
+			bad(at, "%q is a service account's email: list it under serviceAccounts", u)
+		default:
+			dup(at, "user", strings.ToLower(u))
+		}
+	}
+	for i, s := range f.Identities.Azure.ServicePrincipals {
+		at := "identities.azure.servicePrincipals." + strconv.Itoa(i)
+		switch {
+		case s.Name == "":
+			bad(at, "missing name")
+		case s.AppID != "" && !guid.MatchString(s.AppID):
+			bad(at+".appId", "%q is not a client id (a GUID)", s.AppID)
+		case s.Secret == "":
+			bad(at, "missing secret (use ${VAR} to keep it out of the file)")
+		default:
+			id := strings.ToLower(s.AppID)
+			if id == "" {
+				id = StableGUID("app", s.Name)
+			}
+			dup(at, "service principal", id)
+		}
+	}
 }
 
 // CheckRelay checks an email relay URL, smtp://[user:pass@]host[:port]; empty is none.

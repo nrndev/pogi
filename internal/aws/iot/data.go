@@ -104,19 +104,30 @@ func (h *hook) OnConnectAuthenticate(*mqtt.Client, packets.Packet) bool { return
 func (h *hook) OnACLCheck(*mqtt.Client, string, bool) bool { return true }
 
 func (h *hook) OnPublished(cl *mqtt.Client, pk packets.Packet) {
-	client := cl.ID
 	if cl.Net.Inline {
-		client = "" // the HTTP API, the shadows and republish
+		return // the HTTP API, the shadows and republish: pub runs these, in their own account
 	}
-	h.s.published(client, pk.TopicName, bytes.Clone(pk.Payload))
+	// ponytail: an MQTT client carries no account, so its messages count as the default account's.
+	h.s.published(core.DefaultAccount, cl.ID, pk.TopicName, bytes.Clone(pk.Payload))
 }
 
-// published runs a message through the shadow service and the topic rules.
-func (s *Service) published(client, topic string, payload []byte) {
-	if thing, name, op, ok := shadowTopic(topic); ok {
-		s.shadowRequest(thing, name, op, payload)
+// pub publishes a message made by account (the HTTP API, a shadow or a rule) and runs it through the shadows and
+// the topic rules of that account.
+// ponytail: one broker for every account, so a subscriber in any account still hears the topic.
+func (s *Service) pub(account, topic string, payload []byte, retain bool, qos byte) error {
+	if err := s.mq.Publish(topic, payload, retain, qos); err != nil {
+		return err
 	}
-	m := &message{topic: topic, client: client, payload: payload, doc: undef, at: time.Now()}
+	s.published(account, "", topic, bytes.Clone(payload))
+	return nil
+}
+
+// published runs a message through the shadow service and the topic rules of account.
+func (s *Service) published(account, client, topic string, payload []byte) {
+	if thing, name, op, ok := shadowTopic(topic); ok {
+		s.shadowRequest(account, thing, name, op, payload)
+	}
+	m := &message{account: account, topic: topic, client: client, payload: payload, doc: undef, at: time.Now()}
 	var doc any
 	if json.Unmarshal(payload, &doc) == nil {
 		m.doc = doc
@@ -201,7 +212,7 @@ func (d *Data) publish(c *core.Ctx, r *http.Request) (any, error) {
 	if topic == "" || strings.ContainsAny(topic, "+#") || qos < 0 || qos > 1 {
 		return nil, invalid("Invalid topic %q or qos %q.", topic, q.Get("qos"))
 	}
-	return nil, d.s.mq.Publish(topic, core.Body(r), q.Get("retain") == "true", byte(qos))
+	return nil, d.s.pub(c.Account, topic, core.Body(r), q.Get("retain") == "true", byte(qos))
 }
 
 func (d *Data) getRetained(c *core.Ctx, r *http.Request) (any, error) {
@@ -288,6 +299,9 @@ func shadowTopic(topic string) (thing, name, op string, ok bool) {
 	return thing, name, op, op == "update" || op == "get" || op == "delete"
 }
 
+// shadowKey is the key of a shadow in the state: account/thing/name ("" is the classic shadow).
+func shadowKey(account, thing, name string) string { return account + "/" + thing + "/" + name }
+
 // shadowPrefix is the topic prefix of a shadow's messages.
 func shadowPrefix(thing, name string) string {
 	if name == "" {
@@ -298,7 +312,7 @@ func shadowPrefix(thing, name string) string {
 
 // shadowRequest answers a shadow request published to the broker on its
 // /accepted or /rejected topic.
-func (s *Service) shadowRequest(thing, name, op string, payload []byte) {
+func (s *Service) shadowRequest(account, thing, name, op string, payload []byte) {
 	var req struct {
 		ClientToken string `json:"clientToken"`
 	}
@@ -307,11 +321,11 @@ func (s *Service) shadowRequest(thing, name, op string, payload []byte) {
 	var err error
 	switch op {
 	case "update":
-		_, err = s.updateShadow(thing, name, payload)
+		_, err = s.updateShadow(account, thing, name, payload)
 	case "get":
-		out, err = s.shadowDoc(thing, name, req.ClientToken)
+		out, err = s.shadowDoc(account, thing, name, req.ClientToken)
 	case "delete":
-		_, err = s.removeShadow(thing, name, req.ClientToken)
+		_, err = s.removeShadow(account, thing, name, req.ClientToken)
 	}
 	var e *shadowErr
 	switch {
@@ -321,16 +335,16 @@ func (s *Service) shadowRequest(thing, name, op string, payload []byte) {
 			rej["clientToken"] = req.ClientToken
 		}
 		b, _ := json.Marshal(rej)
-		s.mq.Publish(shadowPrefix(thing, name)+op+"/rejected", b, false, 0)
+		s.pub(account, shadowPrefix(thing, name)+op+"/rejected", b, false, 0)
 	case op == "get":
-		s.mq.Publish(shadowPrefix(thing, name)+"get/accepted", out, false, 0)
+		s.pub(account, shadowPrefix(thing, name)+"get/accepted", out, false, 0)
 	}
 }
 
-func (s *Service) shadowDoc(thing, name, token string) ([]byte, error) {
+func (s *Service) shadowDoc(account, thing, name, token string) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sh := s.st.Shadows[thing+"/"+name]
+	sh := s.st.Shadows[shadowKey(account, thing, name)]
 	if sh == nil {
 		return nil, &shadowErr{404, "No shadow exists with name: '" + strings.TrimSuffix(thing+"~"+name, "~") + "'"}
 	}
@@ -343,7 +357,7 @@ func (s *Service) shadowDoc(thing, name, token string) ([]byte, error) {
 
 // updateShadow applies an update document and publishes its accepted, delta
 // and documents messages; it returns the accepted document.
-func (s *Service) updateShadow(thing, name string, payload []byte) ([]byte, error) {
+func (s *Service) updateShadow(account, thing, name string, payload []byte) ([]byte, error) {
 	var req map[string]any
 	if json.Unmarshal(payload, &req) != nil {
 		return nil, &shadowErr{400, "Payload contains invalid json"}
@@ -361,7 +375,7 @@ func (s *Service) updateShadow(thing, name string, payload []byte) ([]byte, erro
 	now := time.Now().Unix()
 
 	s.mu.Lock()
-	sh := s.st.Shadows[thing+"/"+name]
+	sh := s.st.Shadows[shadowKey(account, thing, name)]
 	previous := []byte("null")
 	if sh == nil {
 		sh = &Shadow{State: map[string]map[string]any{}, Metadata: map[string]map[string]any{}}
@@ -387,7 +401,7 @@ func (s *Service) updateShadow(thing, name string, payload []byte) ([]byte, erro
 		merge(sh.State[section], sh.Metadata[section], upd, now)
 	}
 	sh.Version, sh.Timestamp = sh.Version+1, now
-	s.st.Shadows[thing+"/"+name] = sh
+	s.st.Shadows[shadowKey(account, thing, name)] = sh
 	msg := func(m map[string]any) []byte {
 		if token != "" {
 			m["clientToken"] = token
@@ -411,11 +425,11 @@ func (s *Service) updateShadow(thing, name string, payload []byte) ([]byte, erro
 	s.mu.Unlock()
 
 	prefix := shadowPrefix(thing, name) + "update/"
-	s.mq.Publish(prefix+"accepted", accepted, false, 0)
+	s.pub(account, prefix+"accepted", accepted, false, 0)
 	if deltaMsg != nil {
-		s.mq.Publish(prefix+"delta", deltaMsg, false, 0)
+		s.pub(account, prefix+"delta", deltaMsg, false, 0)
 	}
-	s.mq.Publish(prefix+"documents", documents, false, 0)
+	s.pub(account, prefix+"documents", documents, false, 0)
 	return accepted, nil
 }
 
@@ -480,10 +494,10 @@ func delta(desired, reported map[string]any) map[string]any {
 }
 
 // removeShadow deletes a shadow and publishes /delete/accepted.
-func (s *Service) removeShadow(thing, name, token string) ([]byte, error) {
+func (s *Service) removeShadow(account, thing, name, token string) ([]byte, error) {
 	s.mu.Lock()
-	sh := s.st.Shadows[thing+"/"+name]
-	delete(s.st.Shadows, thing+"/"+name)
+	sh := s.st.Shadows[shadowKey(account, thing, name)]
+	delete(s.st.Shadows, shadowKey(account, thing, name))
 	s.mu.Unlock()
 	if sh == nil {
 		return nil, &shadowErr{404, "No shadow exists with name: '" + strings.TrimSuffix(thing+"~"+name, "~") + "'"}
@@ -493,22 +507,22 @@ func (s *Service) removeShadow(thing, name, token string) ([]byte, error) {
 		out["clientToken"] = token
 	}
 	b, _ := json.Marshal(out)
-	s.mq.Publish(shadowPrefix(thing, name)+"delete/accepted", b, false, 0)
+	s.pub(account, shadowPrefix(thing, name)+"delete/accepted", b, false, 0)
 	return b, nil
 }
 
 func (d *Data) getShadow(c *core.Ctx, r *http.Request) (any, error) {
-	b, err := d.s.shadowDoc(r.PathValue("thing"), r.URL.Query().Get("name"), "")
+	b, err := d.s.shadowDoc(c.Account, r.PathValue("thing"), r.URL.Query().Get("name"), "")
 	return json.RawMessage(b), api(err)
 }
 
 func (d *Data) updateShadow(c *core.Ctx, r *http.Request) (any, error) {
-	b, err := d.s.updateShadow(r.PathValue("thing"), r.URL.Query().Get("name"), core.Body(r))
+	b, err := d.s.updateShadow(c.Account, r.PathValue("thing"), r.URL.Query().Get("name"), core.Body(r))
 	return json.RawMessage(b), api(err)
 }
 
 func (d *Data) deleteShadow(c *core.Ctx, r *http.Request) (any, error) {
-	b, err := d.s.removeShadow(r.PathValue("thing"), r.URL.Query().Get("name"), "")
+	b, err := d.s.removeShadow(c.Account, r.PathValue("thing"), r.URL.Query().Get("name"), "")
 	return json.RawMessage(b), api(err)
 }
 
@@ -517,7 +531,7 @@ func (d *Data) listShadows(c *core.Ctx, r *http.Request) (any, error) {
 	var names []string
 	d.s.mu.Lock()
 	for k := range d.s.st.Shadows {
-		if name, ok := strings.CutPrefix(k, thing+"/"); ok && name != "" {
+		if name, ok := strings.CutPrefix(k, shadowKey(c.Account, thing, "")); ok && name != "" {
 			names = append(names, name)
 		}
 	}

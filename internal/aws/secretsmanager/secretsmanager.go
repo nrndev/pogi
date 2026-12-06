@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nrndev/pogi/internal/aws/iam"
 	"github.com/nrndev/pogi/internal/core"
 )
 
@@ -923,7 +924,7 @@ func randN(n int) int {
 
 func validPolicy(p string) error {
 	var doc map[string]any
-	if json.Unmarshal([]byte(p), &doc) != nil {
+	if json.Unmarshal([]byte(p), &doc) != nil || iam.CheckResourcePolicy(p) != nil {
 		return core.Errorf(400, "MalformedPolicyDocumentException", "This resource policy contains an unsupported or malformed syntax.")
 	}
 	return nil
@@ -1115,4 +1116,16 @@ func (s *Service) Inspect(table, id string) any {
 		}
 	}
 	return nil
+}
+
+// ResourcePolicy is the resource policy of the secret with this ARN, for IAM enforcement. exists is false
+// for a secret pogi does not have.
+func (s *Service) ResourcePolicy(arn string) (doc string, exists bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sec, err := s.find(&core.Ctx{}, arn, false)
+	if err != nil {
+		return "", false
+	}
+	return sec.Policy, true
 }

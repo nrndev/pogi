@@ -1,6 +1,6 @@
 ---
 title: CLI
-description: Every pogi command and flag.
+description: Reference for every pogi command and flag, from pogi start to pogi chaos, pogi cost and pogi snapshot.
 ---
 
 # CLI
@@ -15,6 +15,7 @@ Client commands (`status`, `ls`, `logs` and so on) find pogi at `http://localhos
 | [`pogi status`](#pogi-status-show-status), [`pogi services`](#pogi-services-list-services), [`pogi wait`](#pogi-wait-wait-until-pogi-is-ready) | Look inside a running pogi. |
 | [`pogi ls`](#pogi-ls-list-resources), [`pogi logs`](#pogi-logs-show-recent-calls) | List resources, show calls. |
 | [`pogi env`](#pogi-env-print-sdk-environment-variables), [`pogi aws`](#pogi-aws-run-the-aws-cli-against-pogi) | Connect your tools. |
+| [`pogi accounts`](#pogi-accounts-list-create-and-close-accounts) | List, make, rename and close AWS accounts, Google Cloud projects and Azure subscriptions. |
 | [`pogi tf`](#pogi-tf-print-a-terraform-provider-block), [`pogi tf diagram`](#pogi-tf-diagram-draw-a-terraform-folder), [`pogi kubeconfig gke`](#pogi-kubeconfig-gke-print-a-gke-kubeconfig) | Connect Terraform and Kubernetes tools. |
 | [`pogi cost`](#pogi-cost-estimate-a-terraform-bill) | Price a Terraform folder or plan, or list machine sizes. |
 | [`pogi reset`](#pogi-reset-reset-state) | Delete state. |
@@ -36,11 +37,11 @@ Add `-h` to the end of any command, or run `pogi help <command>`, to see what it
 
 Every command exits with `0` when it worked, `1` on an error, and `2` on a usage error: a flag it does not have, a bad flag value, an argument it does not take, or a missing one. Errors go to standard error.
 
-`status`, `services`, `ls`, `snapshot ls` and `chaos ls` print JSON with `--json`, and `logs --json` prints one JSON object per call. A client command gives up after 2 minutes if pogi does not answer.
+`status`, `services`, `ls`, `snapshot ls`, `chaos ls` and `accounts ls` print JSON with `--json`, and `logs --json` prints one JSON object per call. A client command gives up after 2 minutes if pogi does not answer.
 
 Bold text and the redrawn progress line of `pogi pull` appear only in a terminal, and not when `NO_COLOR` is set or `TERM=dumb`.
 
-Some commands have a second name: `up` and `run` for `start`, `terraform` for `tf`, `resources` for `ls`, and `snapshots` and `snap` for `snapshot`.
+Some commands have a second name: `up` and `run` for `start`, `account` for `accounts`, `terraform` for `tf`, `resources` for `ls`, and `snapshots` and `snap` for `snapshot`.
 
 ## pogi start: run the server
 
@@ -64,7 +65,7 @@ pogi start --headless --port 7644
 ```
 
 ```text title="Output"
-pogi 0.2.0  ·  355 services  ·  data /home/me/.pogi
+pogi 0.3.0  ·  355 services  ·  data /home/me/.pogi
   endpoint  http://127.0.0.1:7644
   console   http://127.0.0.1:7644/_pogi/
   env       eval "$(pogi env)"
@@ -104,7 +105,7 @@ pogi status
 ```
 
 ```text title="Output"
-pogi 0.2.0 at http://localhost:7644 · up 7s · region us-east-1 · persistence false · iam off
+pogi 0.3.0 at http://localhost:7644 · up 7s · region us-east-1 · persistence false · iam off
 
 CLOUD  SERVICE                    RESOURCES  REQUESTS
 aws    s3                         0          0
@@ -188,7 +189,13 @@ Prints the environment variables that point SDKs and CLIs at pogi. See [Connect 
 | `--shell` | string | `sh` | `sh` (or `bash`, `zsh`), `fish`, `pwsh` (or `powershell`) or `dotenv`. Any other value is an error. |
 | `--hostname` | string | none | Endpoint host name, such as `aws.localhost`. SDKs then use S3 virtual-host style. |
 | `--region` | string | `us-east-1` | AWS region. |
+| `--gcp-region` | string | the running pogi's (`us-central1`) | Google Cloud region. `pogi env` asks the pogi it points at, and uses `us-central1` when none answers. |
+| `--azure-location` | string | the running pogi's (`eastus`) | Azure location, found the same way. |
+| `--account` | string | none | An AWS account id, a Google Cloud project or an Azure subscription. Adds the lines that sign in to it, after the others, so they win. |
+| `--as` | string | none | With `--account`, one of its identities: `user:NAME` or `role:NAME` (AWS), `sa:EMAIL` (Google Cloud) or `sp:APPID` (Azure). |
 | `--endpoint` | string | `http://localhost:7644` | Where pogi runs. |
+
+`pogi env` also sets `CLOUDSDK_COMPUTE_REGION`, `CLOUDSDK_COMPUTE_ZONE` (the region's `-a` zone) and `AZURE_DEFAULTS_LOCATION`.
 
 ```bash
 pogi env
@@ -203,6 +210,126 @@ export AWS_DEFAULT_REGION="us-east-1"
 ```
 
 To load the settings into your shell, run `eval "$(pogi env)"`.
+
+With `--account`, the last lines are the account's own. For an AWS account that is its root key:
+
+```bash
+pogi env --account 333333333333 | tail -2
+```
+
+```text title="Output"
+export AWS_ACCESS_KEY_ID="333333333333"
+export AWS_SECRET_ACCESS_KEY="test"
+```
+
+- `--as` without `--account` stops with `env: --as needs --account`.
+- A role gets temporary credentials. `pogi env` prints their expiry on stderr, so `eval "$(pogi env …)"` still reads only the lines.
+- A Google service account gets a key file in the data folder. gcloud prefers an access token to a key file, so `pogi env` leaves out its own token variables when it adds one.
+- A new key, session or secret is a write, logged in Activity as a console call. An identity that does not exist, or a closed account, stops with the message of the [REST API](rest-api.md#get-credentials-for-an-account).
+
+## pogi accounts: list, create and close accounts
+
+`pogi accounts <command>`
+
+Lists, makes, renames and closes AWS accounts, Google Cloud projects and Azure subscriptions, and gives each its own IAM mode. With no command it lists them. See [Use several accounts](../how-to/use-several-accounts.md#manage-accounts-with-pogi-accounts).
+
+| Command | What it does |
+|---|---|
+| `pogi accounts ls` | Lists every account, or those of `--cloud aws`, `gcp` or `azure` (`--json`: as JSON). A row that was only used says "in use, not created". |
+| `pogi accounts create <aws\|gcp\|azure> <name>` | Makes an account and prints `created <cloud> <id> (<name>)`. |
+| `pogi accounts set <id>` | Renames it (`--name`) or sets its IAM mode (`--iam`). |
+| `pogi accounts rm <id>` | Closes it, as the real cloud does. |
+| `pogi accounts reopen <id>` | Reopens a Google project or an Azure subscription. |
+
+| Flag | Command | Meaning |
+|---|---|---|
+| `--cloud` | `ls` | Only this cloud. |
+| `--json` | `ls` | Print JSON, as the [REST API](rest-api.md#list-accounts) answers. |
+| `--id` | `create` | The 12-digit AWS account id, the Google project id or the Azure subscription GUID. Default: pogi makes one. |
+| `--email` | `create` | AWS only. Default: made from the name. |
+| `--name` | `set` | The new name. |
+| `--iam` | `create`, `set` | `off`, `soft`, `strict`, or `default` for the global mode. |
+| `--endpoint` | all | Where pogi runs. Default `http://localhost:7644`. |
+
+```bash
+pogi accounts create aws qa --id 333333333333
+pogi accounts set 333333333333 --iam strict
+pogi accounts ls --cloud azure
+```
+
+```text title="Output"
+created aws 333333333333 (qa)
+There was no organization, so pogi made one first, with 000000000000 as its management account.
+aws 333333333333: name "qa", IAM strict (strict)
+CLOUD  ID                                    NAME  STATUS  IAM            
+azure  00000000-0000-0000-0000-000000000000  pogi  active  default (off)  
+```
+
+- An AWS account is made by Organizations. With no organization, pogi makes one first, with `000000000000` as its management account, and says so.
+- A name or id that is taken, a bad id, an unknown account and an unknown mode print the API's message and exit with 1.
+- A flag that does not belong to the command stops with `accounts <command>: --<flag> does not work with it`, and exits with 2.
+- `pogi accounts rm` on the default account, project or subscription, or an organization's management account, is refused.
+- `pogi accounts reopen` on an AWS account is refused: AWS has no reopen. A `pogi reset` clears it.
+
+## pogi iam: see and test IAM on every cloud
+
+`pogi iam <command>`
+
+Shows the IAM mode, who exists and what each holds, answers "may X do Y?", reads the would-deny log and prints the policy pogi generated from what an identity really called. It calls the [IAM REST API](rest-api.md#iam), so they say the same things.
+
+| Command | What it does |
+|---|---|
+| `pogi iam mode [off\|soft\|strict]` | With a mode, sets the default. Without one, prints the default and the accounts that have their own. |
+| `pogi iam ls` | Lists identities. |
+| `pogi iam access <identity>` | Lists the policies, bindings or role assignments the identity holds. |
+| `pogi iam simulate <identity> <action> [resource]` | Prints `allowed` or `denied`, the reason, and `by:` the statement, binding or assignment that decided. |
+| `pogi iam decisions` | Prints the allow and would-deny log, newest first. |
+| `pogi iam policy <identity>` | Prints the generated policy. With `--attach`, attaches it instead. |
+
+| Flag | Command | Meaning |
+|---|---|---|
+| `--cloud` | all but `mode` | `aws`, `gcp` or `azure`. Needed by `access`, `simulate` and `policy`. |
+| `--account` | all but `mode` | The AWS account, Google project or Azure subscription. Default: the cloud's default account. |
+| `--context` | `simulate` | `key=value`. AWS: a condition key. Google Cloud: `time=RFC3339`. Azure: `data=true`. Repeat it for more. |
+| `--limit` | `decisions` | How many, 1 to 1000. Default 50. |
+| `--format` | `policy` | AWS `json` or `terraform`; Google Cloud `gcloud` or `terraform`; Azure `json` or `cli`. |
+| `--custom` | `policy` | Google Cloud: one custom role with exactly the permissions. |
+| `--attach` | `policy` | Attach the policy to the identity. |
+| `--json` | all | Print JSON, as the REST API answers. |
+| `--endpoint` | all | Where pogi runs. Default `http://localhost:7644`. |
+
+The identity is an AWS ARN, a Google Cloud `user:EMAIL` or `serviceAccount:EMAIL`, or an Azure object ID.
+
+```bash
+pogi iam simulate arn:aws:iam::000000000000:user/alice sqs:SendMessage --cloud aws
+pogi iam simulate arn:aws:iam::000000000000:user/alice sqs:DeleteQueue --cloud aws
+pogi iam simulate user:alice@example.com pubsub.topics.get projects/pogi/topics/orders --cloud gcp
+```
+
+```text title="Output"
+allowed: the request is allowed
+by: statement `AllowSend` of the inline policy `send`
+denied: no identity-based policy allows the sqs:DeleteQueue action
+allowed: the request is allowed
+by: the binding of role `roles/pubsub.viewer` to user:alice@example.com on projects/pogi, with the condition `request.time < timestamp("2099-01-01T00:00:00Z")`
+```
+
+```bash
+pogi iam access arn:aws:iam::000000000000:user/alice --cloud aws
+pogi iam decisions --cloud gcp --account pogi --limit 2
+```
+
+```text title="Output"
+KIND    NAME  SCOPE  VIA  CONDITION  
+inline  send                         
+ID  CLOUD  ACCOUNT  SERVICE  OP           DECISION                                                                                        
+8   gcp    pogi     pubsub   DeleteTopic  deny pubsub.topics.delete: user:alice@example.com has no role that grants pubsub.topics.delete  
+7   gcp    pogi     pubsub   ListTopics   allow pubsub.topics.list                                                                        
+```
+
+- A bad cloud, account, identity, mode or `limit`, and a missing action, print the API's message and exit with 1.
+- A flag that does not belong to the command stops with `iam <command>: --<flag> does not work with it`, and exits with 2.
+- `simulate` never changes state and never writes to the decision log.
 
 ## pogi aws: run the AWS CLI against pogi
 
@@ -225,7 +352,7 @@ Prints a Terraform provider block for AWS, Google Cloud or Azure.
 | Flag | Type | Default | Meaning |
 |---|---|---|---|
 | `--cloud` | string | `aws` | `aws`, `gcp` or `azure`. |
-| `--region` | string | `us-east-1` | Region. The default is `us-central1` with `--cloud gcp`. |
+| `--region` | string | `us-east-1` | Region. With `--cloud gcp` the default is the running pogi's `--gcp-region` (`us-central1`). |
 | `--project` | string | `pogi` | Google Cloud project. |
 | `--metadata-host` | string | `host.docker.internal` | The `metadata_host` of `azurerm`, as `host:port`. The port is the endpoint's port. |
 | `--endpoint` | string | `http://localhost:7644` | Where pogi runs. |
@@ -531,7 +658,7 @@ Checks the server, Python and Node.js for Lambda, the AWS SDKs for native Lambda
 | `--endpoint` | string | `http://localhost:7644` | Where pogi runs. |
 
 ```text title="Output"
-  ✓ server at http://localhost:7644 0.2.0
+  ✓ server at http://localhost:7644 0.3.0
   ✓ python3 for Python Lambdas: Python 3.9.6
   ✓ node for Node.js Lambdas: v25.9.0
   ✗ AWS SDKs for native Lambdas in ~/.pogi/lambda — run `pogi lambda-sdks` (CDK custom resources need them)
@@ -582,9 +709,13 @@ There is no cloud-API passthrough. Agents make calls with the usual SDKs and CLI
 | `--print-config` | bool | off | Print the setup for Claude Code, Cursor and Codex. |
 | `--endpoint` | string | `http://localhost:7644` | Where pogi runs. |
 
-The tools: `status`, `connection_info`, `list_resources`, `inspect_resource`, `request_log`, `get_request`, `iam_decisions`, `peek_queue`, `inbox`, `function_logs`, `invoke_function`, `deploy_stack`, `stack_status`, `delete_stack`, `seed`, `reset`, `snapshot_list`, `snapshot_save`, `snapshot_load`, `chaos_list`, `chaos_add`, `chaos_clear`, `estimate_terraform_cost` and `list_sizes`.
+The tools: `status`, `connection_info`, `list_resources`, `inspect_resource`, `request_log`, `get_request`, `iam_decisions`, `iam_mode`, `iam_simulate`, `iam_policy`, `peek_queue`, `inbox`, `function_logs`, `invoke_function`, `deploy_stack`, `stack_status`, `delete_stack`, `seed`, `reset`, `snapshot_list`, `snapshot_save`, `snapshot_load`, `chaos_list`, `chaos_add`, `chaos_clear`, `estimate_terraform_cost` and `list_sizes`.
 
 - `estimate_terraform_cost` takes `path` (a Terraform folder or a `plan.json` on the machine pogi runs on), and optionally `var_files` and `usage_file`. It returns the same JSON as `pogi cost --format json`.
+- `iam_decisions` takes `limit` and `account` (an AWS account, Google project or Azure subscription), and answers newest first.
+- `iam_mode` takes nothing. It gives the default IAM mode and each account's.
+- `iam_simulate` takes `cloud`, `identity`, `action`, and optionally `account`, `resource` and `context`. It answers as [`POST /_pogi/api/iam/simulate`](rest-api.md#simulate-a-call) does and changes nothing.
+- `iam_policy` takes `cloud`, `identity`, and optionally `account`, `format` and `custom`. It gives the generated policy and cannot attach it: an agent that wants that runs `pogi iam policy --attach`.
 - `list_sizes` takes `resource_type`, and optionally `region`, `os`, `min_vcpu` and `min_memory_gb`. It returns the sizes, cheapest first.
 
 When pogi accepts connections from other machines (`--allow-external`) and doesn't run in a container, `estimate_terraform_cost` refuses to read files, because anyone who can reach the port could read files on that machine. It says to run `pogi cost <path>` in a terminal instead. Inside Docker it works on folders you mounted into the container, such as `docker run -v ./infra:/srv/infra …` with the path `/srv/infra`.

@@ -32,6 +32,7 @@ type Service struct {
 
 type state struct {
 	Accounts map[string]*Account `json:"accounts"`
+	Recorded []Principal         `json:"recorded,omitempty"` // the recorder, filled in only while saving
 }
 
 // Account is the IAM state of one AWS account. Entities are keyed by
@@ -320,7 +321,9 @@ func (s *Service) Reset() {
 func (s *Service) Save() ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return json.Marshal(s.st)
+	st := s.st
+	st.Recorded = s.rec.dump()
+	return json.Marshal(st)
 }
 
 // Load restores state and re-registers the persisted access keys with the hub.
@@ -334,6 +337,8 @@ func (s *Service) Load(b []byte) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.rec.restore(st.Recorded)
+	st.Recorded = nil
 	s.st = st
 	for id, a := range st.Accounts {
 		for _, u := range a.Users {
@@ -615,6 +620,32 @@ func (s *Service) ImportAccessKey(account, user, akid, secret string) error {
 	}
 	s.register(account, u)
 	return nil
+}
+
+// UserKey is an access key of a user, for the account center: the user's first active key, or a new one when
+// it has none (made says so). The user must exist in the account.
+func (s *Service) UserKey(account, user string) (akid, secret string, made bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.st.Accounts[account]
+	if a == nil {
+		return "", "", false, core.Errorf(404, "NoSuchEntity", "The user with name %s cannot be found in account %s.", user, account)
+	}
+	u, err := get(a.Users, "user", user)
+	if err != nil {
+		return "", "", false, err
+	}
+	if i := slices.IndexFunc(u.Keys, func(k AccessKey) bool { return k.Status == "Active" }); i >= 0 {
+		return u.Keys[i].AccessKeyId, u.Keys[i].SecretAccessKey, false, nil
+	}
+	if len(u.Keys) >= 2 {
+		return "", "", false, core.Errorf(409, "LimitExceeded", "User %s has two access keys and neither is active: activate or delete one first.", user)
+	}
+	k := AccessKey{AccessKeyId: "AKIA" + core.RandString(16, core.UpperNum), Status: "Active",
+		SecretAccessKey: core.RandString(40, core.AlphaNum), CreateDate: now()}
+	u.Keys = append(u.Keys, k)
+	s.register(account, u)
+	return k.AccessKeyId, k.SecretAccessKey, true, nil
 }
 
 func (s *Service) listAccessKeys(c *core.Ctx, in *struct {
@@ -937,6 +968,19 @@ func (s *Service) RoleExists(account, name string) bool {
 	defer s.mu.Unlock()
 	a := s.st.Accounts[account]
 	return a != nil && a.Roles[lower(name)] != nil
+}
+
+// RoleTrust is a role's trust policy document and its maximum session duration in seconds. STS checks
+// both when the role is assumed. ok is false when the account has no such role.
+func (s *Service) RoleTrust(account, name string) (trust string, maxSession int, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.st.Accounts[account]
+	if a == nil || a.Roles[lower(name)] == nil {
+		return "", 0, false
+	}
+	r := a.Roles[lower(name)]
+	return r.AssumeRolePolicyDocument, r.MaxSessionDuration, true
 }
 
 func (s *Service) getRole(c *core.Ctx, in *struct{ RoleName string }) (any, error) {

@@ -1562,24 +1562,24 @@ func (s *Service) untagResource(c *core.Ctx, r *http.Request) (any, error) {
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	apps := core.Table{Name: "Applications", Columns: []string{"Id", "Name", "Region", "Environments", "Profiles"}}
-	envs := core.Table{Name: "Environments", Columns: []string{"Id", "Application", "Name", "State", "Monitors"}}
-	profs := core.Table{Name: "Configuration profiles", Columns: []string{"Id", "Application", "Name", "Type", "Location", "Versions"}}
-	deps := core.Table{Name: "Deployments", Columns: []string{"Deployment", "Profile", "Version", "Strategy", "State", "Started"}}
+	apps := core.Table{Name: "Applications", Columns: []string{"Id", "Name", "Region", "Environments", "Profiles", "Account"}}
+	envs := core.Table{Name: "Environments", Columns: []string{"Id", "Application", "Name", "State", "Monitors", "Account"}}
+	profs := core.Table{Name: "Configuration profiles", Columns: []string{"Id", "Application", "Name", "Type", "Location", "Versions", "Account"}}
+	deps := core.Table{Name: "Deployments", Columns: []string{"Deployment", "Profile", "Version", "Strategy", "State", "Started", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Apps) {
-		a := s.st.Apps[k]
-		apps.Rows = append(apps.Rows, []string{a.Id, a.Name, strings.Split(k, "/")[1], strconv.Itoa(len(a.Envs)), strconv.Itoa(len(a.Profiles))})
+		a, acct := s.st.Apps[k], strings.Split(k, "/")[0]
+		apps.Rows = append(apps.Rows, []string{a.Id, a.Name, strings.Split(k, "/")[1], strconv.Itoa(len(a.Envs)), strconv.Itoa(len(a.Profiles)), acct})
 		for _, id := range core.SortedKeys(a.Envs) {
 			e := a.Envs[id]
-			envs.Rows = append(envs.Rows, []string{e.Id, a.Name, e.Name, e.State, strconv.Itoa(len(e.Monitors))})
+			envs.Rows = append(envs.Rows, []string{e.Id, a.Name, e.Name, e.State, strconv.Itoa(len(e.Monitors)), acct})
 			for _, d := range slices.Backward(e.Deployments) {
 				deps.Rows = append(deps.Rows, []string{a.Id + "/" + e.Id + "/" + strconv.Itoa(d.DeploymentNumber), d.ConfigurationName,
-					d.ConfigurationVersion, d.DeploymentStrategyId, d.State, d.StartedAt.Format(time.DateTime)})
+					d.ConfigurationVersion, d.DeploymentStrategyId, d.State, d.StartedAt.Format(time.DateTime), acct})
 			}
 		}
 		for _, id := range core.SortedKeys(a.Profiles) {
 			p := a.Profiles[id]
-			profs.Rows = append(profs.Rows, []string{p.Id, a.Name, p.Name, p.Type, p.LocationUri, strconv.Itoa(len(p.Versions))})
+			profs.Rows = append(profs.Rows, []string{p.Id, a.Name, p.Name, p.Type, p.LocationUri, strconv.Itoa(len(p.Versions)), acct})
 		}
 	}
 	return []core.Table{apps, envs, profs, deps}

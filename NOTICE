@@ -42,3 +42,9 @@ internal/azure/generic/specs.json.gz keeps, for the resource types listed in int
 only what the Azure engine needs from the pinned commit named in scripts/azure-specs.sh: API versions, which
 operations are long-running, read-only and required property names, and name rules. No descriptions or
 schemas are copied.
+
+Icons
+
+The icon files in internal/web/icons/ (the AWS, Azure and Google Cloud folders) are not covered by the MIT
+license in LICENSE. They belong to Amazon Web Services, Microsoft and Google, and their own terms apply.
+See internal/web/icons/NOTICE.

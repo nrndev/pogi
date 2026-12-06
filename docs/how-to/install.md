@@ -1,6 +1,6 @@
 ---
 title: Install pogi
-description: Install pogi v0.2.0 on macOS, Linux or Windows, or run it with Docker.
+description: Install pogi v0.3.0 on macOS, Linux or Windows, or run it with Docker.
 ---
 
 # Install pogi
@@ -17,14 +17,14 @@ brew install nrndev/tap/pogi
 
 ```bash tab="Linux (.deb)"
 # On Arm, use arm64 in place of amd64.
-curl -LO https://github.com/nrndev/pogi/releases/download/v0.2.0/pogi_0.2.0_linux_amd64.deb
-sudo apt install ./pogi_0.2.0_linux_amd64.deb
+curl -LO https://github.com/nrndev/pogi/releases/download/v0.3.0/pogi_0.3.0_linux_amd64.deb
+sudo apt install ./pogi_0.3.0_linux_amd64.deb
 ```
 
 ```bash tab="Linux (.rpm)"
 # On Arm, use arm64 in place of amd64.
-curl -LO https://github.com/nrndev/pogi/releases/download/v0.2.0/pogi_0.2.0_linux_amd64.rpm
-sudo dnf install ./pogi_0.2.0_linux_amd64.rpm
+curl -LO https://github.com/nrndev/pogi/releases/download/v0.3.0/pogi_0.3.0_linux_amd64.rpm
+sudo dnf install ./pogi_0.3.0_linux_amd64.rpm
 ```
 
 ```powershell tab="Windows (Scoop)"
@@ -47,9 +47,11 @@ docker run --rm -p 127.0.0.1:7644:7644 -p 127.0.0.1:10000-10002:10000-10002 ghcr
 
 ### Or download a binary
 
-1. Download the archive for your system from the [releases page](https://github.com/nrndev/pogi/releases). Builds exist for Linux, macOS and Windows, on Intel (amd64) and Arm (arm64). Windows gets a `.zip`. The others get a `.tar.gz`, and Linux also gets `.deb` and `.rpm` packages. Names look like `pogi_0.2.0_windows_amd64.zip`.
+1. Download the archive for your system from the [releases page](https://github.com/nrndev/pogi/releases). Builds exist for Linux, macOS and Windows, on Intel (amd64) and Arm (arm64). Windows gets a `.zip`. The others get a `.tar.gz`, and Linux also gets `.deb` and `.rpm` packages. Names look like `pogi_0.3.0_windows_amd64.zip`.
 2. Check the file against `checksums.txt`, which lists the SHA-256 sum of each file.
 3. Unpack it and put `pogi` (or `pogi.exe`) somewhere on your `PATH`. Until then, run it from its folder as `.\pogi.exe start`.
+
+The macOS binary is not notarized by Apple (Apple's check for downloaded software), so macOS blocks a downloaded file. In the folder, run `xattr -d com.apple.quarantine pogi` to clear that. Homebrew does this for you.
 
 ### Check that a download is genuine
 
@@ -66,18 +68,18 @@ GitHub's release job signs every release, with no long-lived keys. You can check
 - With the GitHub CLI, check the archive's build provenance directly:
 
   ```bash
-  gh attestation verify pogi_0.2.0_linux_amd64.tar.gz -R nrndev/pogi
+  gh attestation verify pogi_0.3.0_linux_amd64.tar.gz -R nrndev/pogi
   ```
 
 - With [slsa-verifier](https://github.com/slsa-framework/slsa-verifier), check the archive against the release's SLSA provenance
   (a signed record of how and from what source it was built). Download `pogi.intoto.jsonl` from the release too:
 
   ```bash
-  slsa-verifier verify-artifact pogi_0.2.0_linux_amd64.tar.gz --provenance-path pogi.intoto.jsonl \
-    --source-uri github.com/nrndev/pogi --source-tag v0.2.0
+  slsa-verifier verify-artifact pogi_0.3.0_linux_amd64.tar.gz --provenance-path pogi.intoto.jsonl \
+    --source-uri github.com/nrndev/pogi --source-tag v0.3.0
   ```
 
-The Docker image is signed the same way: `cosign verify ghcr.io/nrndev/pogi:0.2.0` with the same two certificate flags.
+The Docker image is signed the same way: `cosign verify ghcr.io/nrndev/pogi:0.3.0` with the same two certificate flags.
 
 ## 2. Check that it works
 
@@ -86,7 +88,7 @@ pogi version
 ```
 
 ```text title="Output"
-pogi 0.2.0
+pogi 0.3.0
 ```
 
 ## 3. Start it
@@ -115,7 +117,7 @@ All of these are optional.
 | Need | When |
 |---|---|
 | Docker | Services that run real software: RDS, ECS, Cloud SQL and Azure SQL. Docker, or any engine with the Docker API: Podman, Colima or OrbStack. [Coverage](../reference/coverage.md) says which services need it. On an Arm Mac (Apple Silicon), an image with no Arm build, such as the Azure Functions host, runs as amd64 under emulation. It works but starts slower. |
-| Python 3 and Node.js | pogi runs Python and Node.js Lambda functions natively, so these runtimes must be on your machine. `pogi doctor` checks. |
+| Python 3 and Node.js | Lambda functions in Python and Node.js run natively when these runtimes are installed. Without them, pogi runs the function in Docker. `pogi doctor` checks for them. |
 | Trusting pogi's certificate | Some services use HTTPS on the main port, such as Azure Key Vault and Cosmos DB. Run `pogi cert` once to see how to trust pogi's own certificate authority (CA). |
 | AWS SDKs for native Lambda | The CDK's custom resources need them. Run `pogi lambda-sdks` once. |
 

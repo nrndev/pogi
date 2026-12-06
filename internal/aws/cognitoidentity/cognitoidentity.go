@@ -1010,12 +1010,16 @@ func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pools := core.Table{Name: "Identity pools", Columns: []string{"Id", "Name", "Account", "Unauthenticated", "Identities"}}
-	ids := core.Table{Name: "Identities", Columns: []string{"Id", "Pool", "Logins"}}
+	ids := core.Table{Name: "Identities", Columns: []string{"Id", "Pool", "Logins", "Account"}}
 	count := map[string]int{}
 	for _, k := range core.SortedKeys(s.st.Identities) {
 		x := s.st.Identities[k]
 		count[x.Pool]++
-		ids.Rows = append(ids.Rows, []string{x.Id, x.Pool, strings.Join(x.shape().Logins, ", ")})
+		acct := ""
+		if p := s.st.Pools[x.Pool]; p != nil {
+			acct = p.Account
+		}
+		ids.Rows = append(ids.Rows, []string{x.Id, x.Pool, strings.Join(x.shape().Logins, ", "), acct})
 	}
 	for _, k := range core.SortedKeys(s.st.Pools) {
 		p := s.st.Pools[k]

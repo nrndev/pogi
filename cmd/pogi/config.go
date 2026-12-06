@@ -19,7 +19,7 @@ import (
 )
 
 // defaults are the server settings nothing else sets.
-var defaults = pogi.Config{Port: 7644, Host: "127.0.0.1", Region: core.DefaultRegion, Lambda: "auto", IAM: "off", SMTPPort: 2525}
+var defaults = pogi.Config{Port: 7644, Host: "127.0.0.1", Region: core.DefaultRegion, GCPRegion: core.DefaultGCPRegion, AzureLoc: core.DefaultAzureLocation, Lambda: "auto", IAM: "off", SMTPPort: 2525}
 
 // serverFlags defines pogi start's settings. applyEnvDefaults presets them
 // from the environment and the command line overrides that, so apply copies
@@ -32,6 +32,8 @@ func serverFlags(fs *flag.FlagSet) (apply func(*pogi.Config)) {
 	storage := fs.String("storage", "", "state storage: memory | hybrid | persistent | wal (default memory)")
 	dataDir := fs.String("data-dir", "", "state, snapshots and init hooks (default ~/.pogi)")
 	region := fs.String("region", defaults.Region, "default AWS region")
+	gcpRegion := fs.String("gcp-region", defaults.GCPRegion, "default Google Cloud region")
+	azureLocation := fs.String("azure-location", defaults.AzureLoc, "default Azure location")
 	lambda := fs.String("lambda", defaults.Lambda, "Lambda executor: auto | native | docker")
 	iam := fs.String("iam", defaults.IAM, "IAM enforcement: off | soft | strict")
 	sigs := fs.Bool("validate-signatures", false, "reject requests whose SigV4 signature is wrong")
@@ -64,6 +66,10 @@ func serverFlags(fs *flag.FlagSet) (apply func(*pogi.Config)) {
 				cfg.DataDir = *dataDir
 			case "region":
 				cfg.Region = *region
+			case "gcp-region":
+				cfg.GCPRegion = *gcpRegion
+			case "azure-location":
+				cfg.AzureLoc = *azureLocation
 			case "lambda":
 				cfg.Lambda = *lambda
 			case "iam":
@@ -109,6 +115,8 @@ func loadConfig(path string, apply func(*pogi.Config)) (pogi.Config, error) {
 	cfg.Port = cmp.Or(cfg.Port, defaults.Port)
 	cfg.Host = cmp.Or(cfg.Host, defaults.Host)
 	cfg.Region = cmp.Or(cfg.Region, defaults.Region)
+	cfg.GCPRegion = cmp.Or(cfg.GCPRegion, defaults.GCPRegion)
+	cfg.AzureLoc = cmp.Or(cfg.AzureLoc, defaults.AzureLoc)
 	cfg.Lambda = cmp.Or(cfg.Lambda, defaults.Lambda)
 	cfg.IAM = cmp.Or(cfg.IAM, defaults.IAM)
 	cfg.SMTPPort = cmp.Or(cfg.SMTPPort, defaults.SMTPPort)
@@ -192,7 +200,7 @@ func asFile(cfg pogi.Config) config.File {
 		f = *cfg.File // chaos, identities, resources and stacks come only from the file
 	}
 	f.Version = 1
-	f.Server = config.Server{Port: cfg.Port, Host: cfg.Host, Region: cfg.Region, Hostname: cfg.Hostname,
+	f.Server = config.Server{Port: cfg.Port, Host: cfg.Host, Region: cfg.Region, GCPRegion: cfg.GCPRegion, AzureLocation: cfg.AzureLoc, Hostname: cfg.Hostname,
 		TLS: config.TLS{Cert: cfg.TLSCert, Key: cfg.TLSKey}, CORS: config.CORS{Origins: cfg.CORSOrigins, Headers: cfg.CORSHeaders},
 		AllowExternal: cfg.AllowExternal, MaxUploadMB: cfg.MaxUploadMB}
 	f.Services = config.Services{}
@@ -309,6 +317,8 @@ server:
   port: 7644
   host: 127.0.0.1            # anything but loopback needs allowExternal: true
   region: us-east-1          # the partition follows the region (cn-*, us-gov-*)
+  # gcpRegion: us-central1   # default Google Cloud region
+  # azureLocation: eastus    # default Azure location
   # hostname: localhost      # aws.localhost: virtual-host style URLs everywhere
   # tls: {cert: ./certs/pogi.pem, key: ./certs/pogi-key.pem}   # default: pogi's local CA
   # cors: {origins: ["http://localhost:3000"], headers: []}    # extra browser origins

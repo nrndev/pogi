@@ -48,11 +48,18 @@ type Service struct {
 	mu sync.Mutex
 	st state
 	rk *rsa.PrivateKey
+	// Sidecar keeps more state in this service's file: the RBAC recorder, which entra cannot import.
+	Sidecar interface {
+		Save() ([]byte, error)
+		Load([]byte) error
+		Reset()
+	}
 }
 
 type state struct {
-	Key        []byte                    `json:"key,omitempty"` // PKCS#8 DER of the signing key
-	Identities map[string]map[string]any `json:"identities"`    // lower-cased resource ID -> user-assigned identity
+	Key        []byte                    `json:"key,omitempty"`     // PKCS#8 DER of the signing key
+	Identities map[string]map[string]any `json:"identities"`        // lower-cased resource ID -> user-assigned identity
+	Sidecar    json.RawMessage           `json:"sidecar,omitempty"` // the Sidecar's state, filled in only while saving
 }
 
 // New creates the service and registers the user-assigned identity type with the Resource Manager.
@@ -233,13 +240,24 @@ func (s *Service) Reset() {
 	s.mu.Lock()
 	s.st = state{Identities: map[string]map[string]any{}}
 	s.mu.Unlock() // the signing key stays: it is not data
+	if s.Sidecar != nil {
+		s.Sidecar.Reset()
+	}
 }
 
 func (s *Service) Save() ([]byte, error) {
 	s.signer() // so that a restart keeps tokens valid
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return json.Marshal(s.st)
+	st := s.st
+	if s.Sidecar != nil {
+		b, err := s.Sidecar.Save()
+		if err != nil {
+			return nil, err
+		}
+		st.Sidecar = b
+	}
+	return json.Marshal(st)
 }
 
 func (s *Service) Load(b []byte) error {
@@ -250,9 +268,17 @@ func (s *Service) Load(b []byte) error {
 	if st.Identities == nil {
 		st.Identities = map[string]map[string]any{}
 	}
+	side := st.Sidecar
+	st.Sidecar = nil
 	s.mu.Lock()
 	s.st, s.rk = st, nil
 	s.mu.Unlock()
+	if s.Sidecar != nil {
+		if len(side) == 0 {
+			side = []byte("null")
+		}
+		return s.Sidecar.Load(side)
+	}
 	return nil
 }
 

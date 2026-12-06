@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"io"
 	"math/big"
 	"net/http"
@@ -326,12 +327,16 @@ func TestServiceFilterNamesARunningService(t *testing.T) {
 	h := NewHub(Config{DataDir: t.TempDir()}, nil)
 	h.Register(echo{})
 	for path, want := range map[string]int{
-		"/_pogi/api/resources":                200,
-		"/_pogi/api/resources?service=echo":   200,
-		"/_pogi/api/resources?service=nosuch": 404,
-		"/_pogi/api/requests?service=":        200,
-		"/_pogi/api/requests?service=echo":    200,
-		"/_pogi/api/requests?service=nosuch":  404,
+		"/_pogi/api/resources":                      200,
+		"/_pogi/api/resources?service=echo":         200,
+		"/_pogi/api/resources?service=nosuch":       404,
+		"/_pogi/api/requests?service=":              200,
+		"/_pogi/api/requests?service=echo":          200,
+		"/_pogi/api/requests?service=nosuch":        404,
+		"/_pogi/api/requests?account=111111111111":  200,
+		"/_pogi/api/resources?account=111111111111": 200,
+		"/_pogi/api/requests?account=abc":           400,
+		"/_pogi/api/resources?account=12":           400,
 	} {
 		if w := serve(h, "GET", path, nil); w.Code != want {
 			t.Errorf("%s = %d %s, want %d", path, w.Code, w.Body, want)
@@ -371,5 +376,33 @@ func TestChaosRuleChecked(t *testing.T) {
 	}
 	if n := len(h.Chaos.List()); n != 2 {
 		t.Errorf("%d rules stored, want the 2 good ones", n)
+	}
+}
+
+func TestInAccount(t *testing.T) {
+	tb := []Table{{Columns: []string{"Name", "Account"}, Rows: [][]string{{"a", "111111111111"}, {"b", "222222222222"}}},
+		{Columns: []string{"Id"}, Rows: [][]string{{"arn:aws:sqs:us-east-1:222222222222:q"}, {"222222222222/us-east-1/x"}, {"no-account"}}}}
+	got := inAccount(tb, "222222222222")
+	if len(got[0].Rows) != 1 || got[0].Rows[0][0] != "b" || len(got[1].Rows) != 2 {
+		t.Errorf("inAccount = %v", got)
+	}
+	if len(tb[0].Rows) != 2 {
+		t.Error("the input changed")
+	}
+}
+
+// ?account= cuts the log before ?limit= keeps the newest, so a busy account does not hide a quiet one.
+func TestRequestsAccountThenLimit(t *testing.T) {
+	h := NewHub(Config{DataDir: t.TempDir()}, nil)
+	h.Register(echo{})
+	h.Requests.Add(Entry{Cloud: AWS, Service: "echo", Account: "111111111111"})
+	for range 3 {
+		h.Requests.Add(Entry{Cloud: AWS, Service: "echo", Account: "222222222222"})
+	}
+	w := serve(h, "GET", "/_pogi/api/requests?account=111111111111&limit=2", nil)
+	var got []Entry
+	json.Unmarshal(w.Body.Bytes(), &got)
+	if len(got) != 1 || got[0].Account != "111111111111" {
+		t.Errorf("got %s", w.Body)
 	}
 }

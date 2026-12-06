@@ -27,11 +27,13 @@ type Service struct {
 }
 
 type state struct {
-	Rest     map[string]*restAPI   `json:"rest"`     // v1 REST APIs by id
-	HTTP     map[string]*httpAPI   `json:"http"`     // v2 HTTP and WebSocket APIs by id
-	Keys     map[string]*ApiKey    `json:"keys"`     // API keys by id
-	Plans    map[string]*UsagePlan `json:"plans"`    // usage plans by id
-	PlanKeys map[string][]string   `json:"planKeys"` // usage plan id → API key ids
+	Rest      map[string]*restAPI   `json:"rest"`      // v1 REST APIs by id
+	HTTP      map[string]*httpAPI   `json:"http"`      // v2 HTTP and WebSocket APIs by id
+	Keys      map[string]*ApiKey    `json:"keys"`      // API keys by id
+	Plans     map[string]*UsagePlan `json:"plans"`     // usage plans by id
+	PlanKeys  map[string][]string   `json:"planKeys"`  // usage plan id → API key ids
+	KeyOwner  map[string]string     `json:"keyOwner"`  // API key id → account
+	PlanOwner map[string]string     `json:"planOwner"` // usage plan id → account
 
 	Domains     map[string]*domain     `json:"domains"`     // v1 custom domain names by name
 	HTTPDomains map[string]*httpDomain `json:"httpDomains"` // v2 custom domain names by name
@@ -39,7 +41,7 @@ type state struct {
 
 func newState() state {
 	return state{Rest: map[string]*restAPI{}, HTTP: map[string]*httpAPI{}, Keys: map[string]*ApiKey{},
-		Plans: map[string]*UsagePlan{}, PlanKeys: map[string][]string{},
+		Plans: map[string]*UsagePlan{}, PlanKeys: map[string][]string{}, KeyOwner: map[string]string{}, PlanOwner: map[string]string{},
 		Domains: map[string]*domain{}, HTTPDomains: map[string]*httpDomain{}}
 }
 
@@ -161,6 +163,15 @@ func badRequest(format string, a ...any) error {
 func newID() string { return core.RandString(10, "abcdefghijklmnopqrstuvwxyz0123456789") }
 
 // find returns m[id] or a NotFoundException naming what.
+// owned finds id in m when it belongs to account. State saved before 0.3.0 has no owner: those entries belong to the
+// default account.
+func owned[T any](m map[string]*T, owner map[string]string, account, id, what string) (*T, error) {
+	if a, ok := owner[id]; !ok && account != core.DefaultAccount || ok && a != account {
+		return nil, notFound("Invalid %s identifier specified", what)
+	}
+	return find(m, id, what)
+}
+
 func find[T any](m map[string]*T, id, what string) (*T, error) {
 	if v := m[id]; v != nil {
 		return v, nil
@@ -385,7 +396,7 @@ func coerce(t reflect.Type, s string) any {
 }
 
 // tagged finds the tags of a v1 or v2 resource ARN; lock held.
-func (s *Service) tagged(arn string) (*map[string]string, error) {
+func (s *Service) tagged(account, arn string) (*map[string]string, error) {
 	_, _, _, res, _ := core.ParseARN(arn)
 	p := strings.Split(strings.Trim(res, "/"), "/")
 	if len(p) >= 2 {
@@ -409,11 +420,11 @@ func (s *Service) tagged(arn string) (*map[string]string, error) {
 				return &d.Tags, nil
 			}
 		case "apikeys":
-			if k := s.st.Keys[p[1]]; k != nil {
+			if k, _ := owned(s.st.Keys, s.st.KeyOwner, account, p[1], ""); k != nil {
 				return &k.Tags, nil
 			}
 		case "usageplans":
-			if u := s.st.Plans[p[1]]; u != nil {
+			if u, _ := owned(s.st.Plans, s.st.PlanOwner, account, p[1], ""); u != nil {
 				return &u.Tags, nil
 			}
 		}
@@ -431,7 +442,7 @@ func (s *Service) tagRoutes(prefix, tagMethod string, tagged int) {
 		if err := decode(r, &in); err != nil {
 			return 0, nil, err
 		}
-		tags, err := s.tagged(r.PathValue("arn"))
+		tags, err := s.tagged(c.Account, r.PathValue("arn"))
 		if err != nil {
 			return 0, nil, err
 		}
@@ -447,7 +458,7 @@ func (s *Service) tagRoutes(prefix, tagMethod string, tagged int) {
 		return tagged, map[string]any{}, nil
 	})
 	s.route("DELETE "+prefix+"/{arn...}", "UntagResource", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		tags, err := s.tagged(r.PathValue("arn"))
+		tags, err := s.tagged(c.Account, r.PathValue("arn"))
 		if err != nil {
 			return 0, nil, err
 		}
@@ -457,7 +468,7 @@ func (s *Service) tagRoutes(prefix, tagMethod string, tagged int) {
 		return http.StatusNoContent, nil, nil
 	})
 	s.route("GET "+prefix+"/{arn...}", "GetTags", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		tags, err := s.tagged(r.PathValue("arn"))
+		tags, err := s.tagged(c.Account, r.PathValue("arn"))
 		if err != nil {
 			return 0, nil, err
 		}
@@ -498,10 +509,10 @@ func (s *Service) Resources() []core.Table {
 		}
 		rest.Rows = append(rest.Rows, []string{id, a.Name, a.Region, a.Account, strings.Join(stages, ", "), url})
 	}
-	apis := core.Table{Name: "HTTP APIs", Columns: []string{"Id", "Name", "Protocol", "Routes", "Endpoint"}}
+	apis := core.Table{Name: "HTTP APIs", Columns: []string{"Id", "Name", "Protocol", "Routes", "Endpoint", "Account"}}
 	for _, id := range core.SortedKeys(s.st.HTTP) {
 		a := s.st.HTTP[id]
-		apis.Rows = append(apis.Rows, []string{id, a.Name, a.ProtocolType, strconv.Itoa(len(a.Routes)), a.url(s.host())})
+		apis.Rows = append(apis.Rows, []string{id, a.Name, a.ProtocolType, strconv.Itoa(len(a.Routes)), a.url(s.host()), a.Account})
 	}
 	return []core.Table{rest, apis}
 }
@@ -529,6 +540,9 @@ func (s *Service) TaggedResources(account, region string) map[string]map[string]
 	defer s.mu.Unlock()
 	out := map[string]map[string]string{}
 	for id, k := range s.st.Keys {
+		if _, err := owned(s.st.Keys, s.st.KeyOwner, account, id, ""); err != nil {
+			continue
+		}
 		out[core.ARN("apigateway", region, "", "/apikeys/"+id)] = maps.Clone(k.Tags)
 	}
 	return out

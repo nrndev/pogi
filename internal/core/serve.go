@@ -127,6 +127,13 @@ func Env(endpoint, region string, storage ...string) []string {
 	), GcloudEnv(endpoint)...)
 }
 
+// LocationEnv sets the default Google Cloud region and zone and the default Azure location, so
+// gcloud and az need no --zone, --region or --location. The zone is <region>-a, which pogi lists.
+func LocationEnv(gcpRegion, azureLocation string) []string {
+	return []string{"CLOUDSDK_COMPUTE_REGION=" + gcpRegion, "CLOUDSDK_COMPUTE_ZONE=" + gcpRegion + "-a",
+		"AZURE_DEFAULTS_LOCATION=" + azureLocation}
+}
+
 // DefaultProject is the Google Cloud project `pogi env` names for gcloud; pogi
 // serves any project, and seeds without one use it too.
 const DefaultProject = "pogi"

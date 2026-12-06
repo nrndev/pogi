@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/nrndev/pogi/internal/aws/iam"
 	"github.com/nrndev/pogi/internal/core"
 )
 
@@ -519,6 +520,8 @@ func (s *Service) createKey(c *core.Ctx, in *struct {
 		return nil, errorf("UnsupportedOperationException", "pogi does not support multi-Region keys.")
 	case in.Policy != "" && !json.Valid([]byte(in.Policy)):
 		return nil, errorf("MalformedPolicyDocumentException", "The key policy is not valid JSON.")
+	case in.Policy != "" && iam.CheckResourcePolicy(in.Policy) != nil:
+		return nil, errorf("MalformedPolicyDocumentException", "%v", iam.CheckResourcePolicy(in.Policy))
 	}
 	k, err := newKey(c.Account, c.Region, keySpec, usage) // outside the lock: RSA generation is slow
 	if err != nil {
@@ -663,6 +666,9 @@ func (s *Service) keyPolicy(c *core.Ctx, in *struct{ KeyId, PolicyName, Policy s
 	}
 	if !json.Valid([]byte(in.Policy)) {
 		return nil, errorf("MalformedPolicyDocumentException", "The key policy is not valid JSON.")
+	}
+	if err := iam.CheckResourcePolicy(in.Policy); err != nil {
+		return nil, errorf("MalformedPolicyDocumentException", "%v", err)
 	}
 	k.Policy = in.Policy
 	return nil, nil
@@ -1185,4 +1191,16 @@ func (s *Service) Inspect(table, id string) any {
 		}
 	}
 	return nil
+}
+
+// ResourcePolicy is the key policy of the key with this ARN, for IAM enforcement. exists is false for a
+// key pogi does not have.
+func (s *Service) ResourcePolicy(arn string) (doc string, exists bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k, err := s.key(&core.Ctx{}, arn)
+	if err != nil {
+		return "", false
+	}
+	return k.Policy, true
 }

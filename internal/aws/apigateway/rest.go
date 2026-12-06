@@ -607,7 +607,7 @@ func crud1[T any](s *Service, path, name string, of func(*restAPI) map[string]*T
 	}))
 }
 
-// keyRoutes serves API keys and usage plans; they are not scoped by account.
+// keyRoutes serves API keys and usage plans. Each belongs to the account that made it.
 func (s *Service) keyRoutes() {
 	s.route("POST /apikeys", "CreateApiKey", func(r *http.Request, c *core.Ctx) (int, any, error) {
 		var in struct {
@@ -621,7 +621,7 @@ func (s *Service) keyRoutes() {
 		now := core.Time(time.Now())
 		k := &ApiKey{ID: newID(), Name: in.Name, Description: in.Description, CustomerID: in.CustomerID, Enabled: in.Enabled,
 			Value: cmp.Or(in.Value, core.RandString(40, core.AlphaNum)), Tags: in.Tags, CreatedDate: now, LastUpdatedDate: now}
-		s.st.Keys[k.ID] = k
+		s.st.Keys[k.ID], s.st.KeyOwner[k.ID] = k, c.Account
 		return http.StatusCreated, k, nil
 	})
 	// withValue hides the key value unless the caller asked for it.
@@ -635,19 +635,22 @@ func (s *Service) keyRoutes() {
 	s.route("GET /apikeys", "GetApiKeys", func(r *http.Request, c *core.Ctx) (int, any, error) {
 		list := []*ApiKey{}
 		for _, id := range core.SortedKeys(s.st.Keys) {
+			if _, err := owned(s.st.Keys, s.st.KeyOwner, c.Account, id, ""); err != nil {
+				continue
+			}
 			list = append(list, withValue(s.st.Keys[id], r.URL.Query().Get("includeValues") == "true"))
 		}
 		return 200, map[string]any{"item": list}, nil
 	})
 	s.route("GET /apikeys/{id}", "GetApiKey", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		k, err := find(s.st.Keys, r.PathValue("id"), "API Key")
+		k, err := owned(s.st.Keys, s.st.KeyOwner, c.Account, r.PathValue("id"), "API Key")
 		if err != nil {
 			return 0, nil, err
 		}
 		return 200, withValue(k, r.URL.Query().Get("includeValue") == "true"), nil
 	})
 	s.route("PATCH /apikeys/{id}", "UpdateApiKey", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		k, err := find(s.st.Keys, r.PathValue("id"), "API Key")
+		k, err := owned(s.st.Keys, s.st.KeyOwner, c.Account, r.PathValue("id"), "API Key")
 		if err != nil {
 			return 0, nil, err
 		}
@@ -659,10 +662,11 @@ func (s *Service) keyRoutes() {
 	})
 	s.route("DELETE /apikeys/{id}", "DeleteApiKey", func(r *http.Request, c *core.Ctx) (int, any, error) {
 		id := r.PathValue("id")
-		if _, err := find(s.st.Keys, id, "API Key"); err != nil {
+		if _, err := owned(s.st.Keys, s.st.KeyOwner, c.Account, id, "API Key"); err != nil {
 			return 0, nil, err
 		}
 		delete(s.st.Keys, id)
+		delete(s.st.KeyOwner, id)
 		for p, keys := range s.st.PlanKeys {
 			s.st.PlanKeys[p] = slices.DeleteFunc(keys, func(k string) bool { return k == id })
 		}
@@ -675,28 +679,35 @@ func (s *Service) keyRoutes() {
 			return 0, nil, err
 		}
 		p.ID = newID()
-		s.st.Plans[p.ID] = p
+		s.st.Plans[p.ID], s.st.PlanOwner[p.ID] = p, c.Account
 		return http.StatusCreated, p, nil
 	})
 	s.route("GET /usageplans", "GetUsagePlans", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		return 200, items(s.st.Plans, "item"), nil
+		mine := map[string]*UsagePlan{}
+		for id, p := range s.st.Plans {
+			if _, err := owned(s.st.Plans, s.st.PlanOwner, c.Account, id, ""); err == nil {
+				mine[id] = p
+			}
+		}
+		return 200, items(mine, "item"), nil
 	})
 	s.route("GET /usageplans/{id}", "GetUsagePlan", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		p, err := find(s.st.Plans, r.PathValue("id"), "Usage Plan")
+		p, err := owned(s.st.Plans, s.st.PlanOwner, c.Account, r.PathValue("id"), "Usage Plan")
 		return 200, p, err
 	})
 	s.route("PATCH /usageplans/{id}", "UpdateUsagePlan", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		p, err := find(s.st.Plans, r.PathValue("id"), "Usage Plan")
+		p, err := owned(s.st.Plans, s.st.PlanOwner, c.Account, r.PathValue("id"), "Usage Plan")
 		if err != nil {
 			return 0, nil, err
 		}
 		return 200, p, patch(r, p)
 	})
 	s.route("DELETE /usageplans/{id}", "DeleteUsagePlan", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		if _, err := find(s.st.Plans, r.PathValue("id"), "Usage Plan"); err != nil {
+		if _, err := owned(s.st.Plans, s.st.PlanOwner, c.Account, r.PathValue("id"), "Usage Plan"); err != nil {
 			return 0, nil, err
 		}
 		delete(s.st.Plans, r.PathValue("id"))
+		delete(s.st.PlanOwner, r.PathValue("id"))
 		delete(s.st.PlanKeys, r.PathValue("id"))
 		return http.StatusAccepted, nil, nil
 	})
@@ -708,11 +719,11 @@ func (s *Service) keyRoutes() {
 		if err := decode(r, &in); err != nil {
 			return 0, nil, err
 		}
-		p, err := find(s.st.Plans, r.PathValue("id"), "Usage Plan")
+		p, err := owned(s.st.Plans, s.st.PlanOwner, c.Account, r.PathValue("id"), "Usage Plan")
 		if err != nil {
 			return 0, nil, err
 		}
-		k, err := find(s.st.Keys, in.KeyID, "API Key")
+		k, err := owned(s.st.Keys, s.st.KeyOwner, c.Account, in.KeyID, "API Key")
 		if err != nil {
 			return 0, nil, err
 		}
@@ -723,7 +734,7 @@ func (s *Service) keyRoutes() {
 		return http.StatusCreated, planKey(k), nil
 	})
 	s.route("GET /usageplans/{id}/keys", "GetUsagePlanKeys", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		if _, err := find(s.st.Plans, r.PathValue("id"), "Usage Plan"); err != nil {
+		if _, err := owned(s.st.Plans, s.st.PlanOwner, c.Account, r.PathValue("id"), "Usage Plan"); err != nil {
 			return 0, nil, err
 		}
 		list := []any{}
@@ -733,12 +744,18 @@ func (s *Service) keyRoutes() {
 		return 200, map[string]any{"item": list}, nil
 	})
 	s.route("GET /usageplans/{id}/keys/{key}", "GetUsagePlanKey", func(r *http.Request, c *core.Ctx) (int, any, error) {
+		if _, err := owned(s.st.Plans, s.st.PlanOwner, c.Account, r.PathValue("id"), "Usage Plan"); err != nil {
+			return 0, nil, err
+		}
 		if !slices.Contains(s.st.PlanKeys[r.PathValue("id")], r.PathValue("key")) {
 			return 0, nil, notFound("Invalid Usage Plan Key identifier specified")
 		}
 		return 200, planKey(s.st.Keys[r.PathValue("key")]), nil
 	})
 	s.route("DELETE /usageplans/{id}/keys/{key}", "DeleteUsagePlanKey", func(r *http.Request, c *core.Ctx) (int, any, error) {
+		if _, err := owned(s.st.Plans, s.st.PlanOwner, c.Account, r.PathValue("id"), "Usage Plan"); err != nil {
+			return 0, nil, err
+		}
 		keys := s.st.PlanKeys[r.PathValue("id")]
 		if !slices.Contains(keys, r.PathValue("key")) {
 			return 0, nil, notFound("Invalid Usage Plan Key identifier specified")

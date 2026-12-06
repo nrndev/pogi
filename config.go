@@ -27,7 +27,7 @@ func LoadConfig(path string) (Config, error) {
 func ConfigFromFile(f *config.File) Config {
 	s := f.Server
 	cfg := Config{
-		Port: s.Port, Host: s.Host, Region: s.Region, Hostname: s.Hostname, TLSCert: s.TLS.Cert, TLSKey: s.TLS.Key,
+		Port: s.Port, Host: s.Host, Region: s.Region, GCPRegion: s.GCPRegion, AzureLoc: s.AzureLocation, Hostname: s.Hostname, TLSCert: s.TLS.Cert, TLSKey: s.TLS.Key,
 		CORSOrigins: s.CORS.Origins, CORSHeaders: s.CORS.Headers, AllowExternal: s.AllowExternal, MaxUploadMB: s.MaxUploadMB,
 		Storage: f.Storage.Mode, DataDir: f.Storage.Dir, FlushInterval: f.Storage.FlushInterval, StorageModes: f.Storage.Services,
 		IAM: f.IAM.Mode, ValidateSigs: f.IAM.ValidateSignatures, Lambda: f.Lambda.Executor, WarmPool: f.Lambda.WarmPool, LambdaInit: f.Lambda.InitTimeout,

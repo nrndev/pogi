@@ -1352,16 +1352,16 @@ func (s *Service) TaggedResources(account, region string) map[string]map[string]
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	mt := core.Table{Name: "Metrics", Columns: []string{"Namespace", "Name", "Dimensions", "Points"}}
+	mt := core.Table{Name: "Metrics", Columns: []string{"Namespace", "Name", "Dimensions", "Points", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Metrics) {
 		m := s.st.Metrics[k]
 		var dims []string
 		for _, d := range m.Dimensions {
 			dims = append(dims, d.Name+"="+d.Value)
 		}
-		mt.Rows = append(mt.Rows, []string{m.Namespace, m.Name, strings.Join(dims, ","), strconv.Itoa(len(m.Points))})
+		mt.Rows = append(mt.Rows, []string{m.Namespace, m.Name, strings.Join(dims, ","), strconv.Itoa(len(m.Points)), strings.Split(k, "/")[0]})
 	}
-	at := core.Table{Name: "Alarms", Columns: []string{"Name", "State", "Metric", "Threshold"}}
+	at := core.Table{Name: "Alarms", Columns: []string{"Name", "State", "Metric", "Threshold", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Alarms) {
 		a := s.st.Alarms[k]
 		metric, thr := a.Namespace+" "+a.MetricName, ""
@@ -1374,7 +1374,7 @@ func (s *Service) Resources() []core.Table {
 		if a.Threshold != nil {
 			thr = a.ComparisonOperator + " " + strconv.FormatFloat(*a.Threshold, 'g', -1, 64)
 		}
-		at.Rows = append(at.Rows, []string{a.AlarmName, a.StateValue, metric, thr})
+		at.Rows = append(at.Rows, []string{a.AlarmName, a.StateValue, metric, thr, strings.Split(k, "/")[0]})
 	}
 	return []core.Table{mt, at}
 }

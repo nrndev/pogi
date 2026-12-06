@@ -123,7 +123,7 @@ func (ui *UI) overview(w http.ResponseWriter, r *http.Request) {
 	d.Quick = ui.quickActs(d.Cloud)
 	if d.FirstRun {
 		d.Endpoint, d.Region = "http://"+r.Host, ui.hub.Cfg.Region
-		d.Env = core.Env(d.Endpoint, d.Region)
+		d.Env = append(core.Env(d.Endpoint, d.Region), core.LocationEnv(ui.hub.Cfg.GCPRegion, ui.hub.Cfg.AzureLoc)...)
 		pins := pinned(r)
 		for _, n := range []string{"s3", "sqs", "dynamodb", "lambda", "pubsub", "gcs", "run", "servicebus", "cosmos", "keyvault"} {
 			if s := ui.hub.Service(n); s != nil {
@@ -262,8 +262,9 @@ func (ui *UI) requests(w http.ResponseWriter, r *http.Request) {
 		q.Show = "errors"
 	}
 	entries := ui.hub.Requests.Query(0, 0, q.Service, q.Q, q.Show == "errors")
+	sc := ui.scope(r)
 	entries = slices.DeleteFunc(entries, func(e core.Entry) bool {
-		return q.Cloud != "" && e.Cloud != q.Cloud || q.Show == "chaos" && !e.Chaos || q.Show == "iam" && !strings.HasPrefix(e.IAM, "deny")
+		return e.Cloud == core.AWS && sc.Account != all && e.Account != sc.Account || q.Cloud != "" && e.Cloud != q.Cloud || q.Show == "chaos" && !e.Chaos || q.Show == "iam" && !strings.HasPrefix(e.IAM, "deny")
 	})
 	slices.Reverse(entries)
 	total := 0

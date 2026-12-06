@@ -1270,7 +1270,7 @@ func (s *Service) alarm(account, region string, names []string) string {
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	apps := core.Table{Name: "Applications", Columns: []string{"Name", "Platform", "Groups"}}
+	apps := core.Table{Name: "Applications", Columns: []string{"Name", "Platform", "Groups", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Apps) {
 		a := s.st.Apps[k]
 		n := 0
@@ -1279,12 +1279,12 @@ func (s *Service) Resources() []core.Table {
 				n++
 			}
 		}
-		apps.Rows = append(apps.Rows, []string{a.ApplicationName, a.ComputePlatform, fmt.Sprint(n)})
+		apps.Rows = append(apps.Rows, []string{a.ApplicationName, a.ComputePlatform, fmt.Sprint(n), strings.Split(k, "/")[0]})
 	}
-	deps := core.Table{Name: "Deployments", Columns: []string{"ID", "Application", "Group", "Config", "Status"}}
+	deps := core.Table{Name: "Deployments", Columns: []string{"ID", "Application", "Group", "Config", "Status", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Deployments) {
 		d := s.st.Deployments[k]
-		deps.Rows = append(deps.Rows, []string{d.DeploymentID, d.ApplicationName, d.DeploymentGroupName, d.DeploymentConfigName, d.Status})
+		deps.Rows = append(deps.Rows, []string{d.DeploymentID, d.ApplicationName, d.DeploymentGroupName, d.DeploymentConfigName, d.Status, strings.Split(k, "/")[0]})
 	}
 	return []core.Table{apps, deps}
 }

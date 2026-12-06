@@ -1,6 +1,7 @@
 package generic
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"flag"
@@ -125,7 +126,16 @@ type driver struct {
 	typ  *rtype
 	know map[string]any // identifiers of the created resource, by member name
 	res  *Resource      // the created resource
+	key  string         // the access key the calls are signed with: a 12-digit key acts as that account
 }
+
+// sharesAcrossAccounts are services whose resources are visible to other accounts on purpose, as on AWS.
+var sharesAcrossAccounts = map[string]string{
+	"ram": "a resource share is seen by the accounts it is shared with (ram.go ramShare)",
+	"sso": "IAM Identity Center belongs to the organization, not to one member account (sso.go)",
+}
+
+const accountA, accountB = "111111111111", "222222222222"
 
 // elsewhere are services whose resources live in other services, so a
 // one-service walk can't create them; their own tests cover them.
@@ -158,7 +168,7 @@ func coverService(t *testing.T, name string) covRow {
 		return row
 	}
 	row.typ = typ.name
-	d := &driver{m: m, url: base, svc: svc, typ: typ}
+	d := &driver{m: m, url: base, svc: svc, typ: typ, key: accountA}
 	switch row.reason = d.run(); {
 	case row.reason == "":
 		row.result = "pass"
@@ -233,6 +243,22 @@ func (d *driver) run() string {
 	if list != nil {
 		if why := listed(true); why != "" {
 			return why
+		}
+		// isolation: another account's list does not show it
+		if _, shared := sharesAcrossAccounts[d.svc.meta.Name]; !shared {
+			d.key = accountB
+			status, body, err := d.send(list, d.input(list))
+			d.key = accountA
+			if err != nil {
+				return err.Error()
+			}
+			if status/100 == 2 { // a not-found answer is fine too
+				for _, id := range ids {
+					if strings.Contains(body, id) {
+						return fmt.Sprintf("%s as account B shows account A's resource (%s)", list.Name, id)
+					}
+				}
+			}
 		}
 	}
 	if _, why := d.call(del); why != "" {
@@ -507,7 +533,7 @@ func (d *driver) request(op *operation, in map[string]any) (*http.Request, error
 	if signing == "" {
 		signing = md.EndpointPrefix
 	}
-	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/"+signing+"/aws4_request, SignedHeaders=host, Signature=0")
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+cmp.Or(d.key, "test")+"/20260101/us-east-1/"+signing+"/aws4_request, SignedHeaders=host, Signature=0")
 	return req, nil
 }
 

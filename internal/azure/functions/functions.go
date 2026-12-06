@@ -584,10 +584,10 @@ const table = "Function apps"
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := core.Table{Name: table, Columns: []string{"Name", "Runtime", "Code", "Host"}}
+	t := core.Table{Name: table, Columns: []string{"Name", "Runtime", "Code", "Host", "Location"}}
 	for _, k := range core.SortedKeys(s.st.Apps) {
 		a := s.st.Apps[k]
-		t.Rows = append(t.Rows, []string{a.Name, a.Runtime, cmpOr(a.Path, "(none)"), s.state(k)})
+		t.Rows = append(t.Rows, []string{a.Name, a.Runtime, cmpOr(a.Path, "(none)"), s.state(k), s.st.ARM.LocationOf("Microsoft.Web/sites", a.Name)})
 	}
 	return []core.Table{t}
 }

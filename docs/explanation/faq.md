@@ -1,6 +1,6 @@
 ---
 title: FAQ
-description: Short answers to common questions about pogi.
+description: Short answers about cost, Docker, Windows, ports, data, Terraform and how pogi differs from LocalStack.
 ---
 
 # FAQ
@@ -46,11 +46,11 @@ Start pogi with `--persist`, or save a named [snapshot](../how-to/save-and-load-
 
 ## How is pogi different from LocalStack?
 
-pogi covers AWS, Google Cloud and Azure in one program, and needs no account. See the [comparison table](../reference/compared.md). To move over, follow [Migrate from LocalStack](../how-to/migrate-from-localstack.md).
+pogi covers AWS, Google Cloud and Azure in one program, and needs no account. To move over, follow [Migrate from LocalStack](../how-to/migrate-from-localstack.md).
 
 ## Which services does it cover?
 
-<!-- count:total -->355 services: 144 AWS (90 with real behavior, 54 Thin), 108 Google Cloud (25 with real behavior, 83 Thin) and 103 Azure (30 with real behavior, 73 Thin)<!-- /count -->. A Thin service keeps your resources and reads them back, but nothing runs behind them. The [coverage page](../reference/coverage.md) lists them all.
+pogi covers <!-- count:total -->355 services: 144 AWS (90 with real behavior, 54 Thin), 108 Google Cloud (25 with real behavior, 83 Thin) and 103 Azure (30 with real behavior, 73 Thin)<!-- /count -->. A Thin service keeps your resources and reads them back, but nothing runs behind them. The [coverage page](../reference/coverage.md) lists them all.
 
 ## Does it work with Terraform and the CDK?
 

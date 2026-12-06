@@ -270,7 +270,7 @@ func (s *Service) Load(b []byte) error {
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := core.Table{Name: "Registries", Columns: []string{"Name", "Login server", "SKU", "Images"}}
+	t := core.Table{Name: "Registries", Columns: []string{"Name", "Login server", "SKU", "Images", "Location"}}
 	for _, k := range core.SortedKeys(s.st.ARM) {
 		r := s.st.ARM[k]
 		sku, _ := r["sku"].(map[string]any)
@@ -278,7 +278,7 @@ func (s *Service) Resources() []core.Table {
 		if reg := core.Registry(s.hub); reg != nil {
 			n = len(reg.Images(armres.Str(r, "name")))
 		}
-		t.Rows = append(t.Rows, []string{armres.Str(r, "name"), s.loginServer(&core.Ctx{Hub: s.hub}, armres.Str(r, "name")), armres.Str(sku, "name"), strconv.Itoa(n)})
+		t.Rows = append(t.Rows, []string{armres.Str(r, "name"), s.loginServer(&core.Ctx{Hub: s.hub}, armres.Str(r, "name")), armres.Str(sku, "name"), strconv.Itoa(n), armres.Str(r, "location")})
 	}
 	return []core.Table{t}
 }

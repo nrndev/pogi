@@ -113,13 +113,13 @@ func init() {
 	}
 
 	Override("account", "PutAccountName", func(c *Call) (map[string]any, error) {
-		put("AccountName", accTarget(c), map[string]any{"name": c.In["AccountName"]})(c)
+		c.Hub().SetAccountName(accTarget(c), str(c.In["AccountName"])) // the hub keeps it: Organizations shows the same name
 		return map[string]any{}, nil
 	})
 	Override("account", "GetAccountInformation", func(c *Call) (map[string]any, error) {
-		name := "pogi"
-		if r := c.Svc.find("AccountName", accTarget(c)); r != nil {
-			name = str(r.Data["name"])
+		name := c.Hub().AccountName(accTarget(c))
+		if name == "" {
+			name = "pogi"
 		}
 		return map[string]any{"AccountId": accTarget(c), "AccountName": name, "AccountState": "ACTIVE", "AccountCreatedDate": "2020-01-01T00:00:00Z"}, nil
 	})

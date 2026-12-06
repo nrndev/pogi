@@ -26,6 +26,19 @@ pogi's own endpoints do not show up in Activity.
 | [`GET /_pogi/api/snapshots/{name}`](#download-a-snapshot) | Get the snapshot file. |
 | [`PUT /_pogi/api/snapshots/{name}`](#import-a-snapshot) | Store a snapshot file under a name. |
 | [`DELETE /_pogi/api/snapshots/{name}`](#delete-a-snapshot) | Remove a snapshot. |
+| [`GET /_pogi/api/accounts`](#list-accounts) | AWS accounts, Google Cloud projects and Azure subscriptions. |
+| [`POST /_pogi/api/accounts`](#create-an-account) | Make an account, project or subscription. |
+| [`PATCH /_pogi/api/accounts/{id}`](#rename-an-account-or-set-its-iam-mode) | Rename it, or give it its own IAM mode. |
+| [`DELETE /_pogi/api/accounts/{id}`](#close-an-account) | Close it. |
+| [`POST /_pogi/api/accounts/{id}/reopen`](#reopen-an-account) | Reopen a Google project or an Azure subscription. |
+| [`GET /_pogi/api/accounts/{id}/env`](#get-credentials-for-an-account) | The lines that sign tools in to an account, or one of its identities. |
+| [`GET`, `PUT /_pogi/api/iam`](#get-or-set-the-iam-mode) | The IAM mode, by default and for each account. |
+| [`GET /_pogi/api/iam/identities`](#list-identities) | Users, roles, groups, service accounts and service principals. |
+| [`GET /_pogi/api/iam/access`](#get-what-an-identity-holds) | The policies, bindings or role assignments of one identity. |
+| [`POST /_pogi/api/iam/simulate`](#simulate-a-call) | May this identity do this? With the statement that decided. |
+| [`GET /_pogi/api/iam/decisions`](#list-iam-decisions) | The allow and would-deny log of an account. |
+| [`GET /_pogi/api/iam/policy`](#get-the-generated-policy) | The least-privilege policy pogi made from what an identity called. |
+| [`POST /_pogi/api/iam/policy/attach`](#attach-the-generated-policy) | Attach it. |
 | [`GET /_pogi/api/chaos`](#list-chaos-rules) | Active chaos rules. |
 | [`POST /_pogi/api/chaos`](#add-a-chaos-rule) | Add a rule. |
 | [`DELETE /_pogi/api/chaos/{id}`](#remove-a-chaos-rule) | Remove one rule. |
@@ -59,7 +72,7 @@ curl localhost:7644/_pogi/api/info
 
 ```json title="Response"
 {
- "version": "0.2.0",
+ "version": "0.3.0",
  "started": "2026-10-13T23:41:35.879922+05:30",
  "uptime": 15,
  "region": "us-east-1",
@@ -117,6 +130,7 @@ Returns the recent calls, oldest first, without headers and bodies. pogi keeps t
 | `service` | string | any | Only this service id (the name `pogi services` prints), such as `s3`. A service that is not running, or no service by that name, returns `404` with `{"error":"no enabled service \"x\" (pogi services lists them)"}`. |
 | `q` | string | none | Only calls whose service, operation, path or error contains this text, ignoring case. |
 | `errors` | any value | off | Only calls with a status of 400 or above. |
+| `account` | 12 digits | any | Only AWS calls made in this account. Anything else returns `400` with `{"error":"account must be a 12-digit AWS account id"}`. |
 | `wait` | seconds | 0 | Wait for a call newer than `after` before responding, at most 60. Use it to follow the log. |
 
 ```bash
@@ -193,6 +207,7 @@ Returns the resource tables of every service. `pogi ls` calls it.
 | Query | Type | Default | Meaning |
 |---|---|---|---|
 | `service` | string | all | Only this service id. A service that is not running, or no service by that name, returns `404` with `{"error":"no enabled service \"x\" (pogi services lists them)"}`. |
+| `account` | 12 digits | all | Only the rows of AWS services that belong to this account. A row that names no account is left out. Google Cloud and Azure rows are not cut. Anything else returns `400`. |
 
 ```bash
 curl "localhost:7644/_pogi/api/resources?service=s3"
@@ -335,6 +350,323 @@ curl -X DELETE localhost:7644/_pogi/api/snapshots/copy
 ```json title="Response"
 {"snapshot":"copy"}
 ```
+
+## Accounts
+
+An account is an AWS account (12 digits), a Google Cloud project or an Azure subscription (a GUID). The id says which: 12 digits is AWS, a GUID is Azure, anything else is a Google project. Each call answers with the account's row, and an error with `{"error":"…"}`.
+
+A row has these fields:
+
+| Field | Meaning |
+|---|---|
+| `cloud` | `aws`, `gcp` or `azure`. |
+| `id` | The account id, project id or subscription id. |
+| `name` | The name. Empty for an account that was only used. |
+| `email` | AWS only: the email of the account. |
+| `status` | `active` or `closed`. |
+| `created` | `true` when the account was made in pogi (an Organizations account, a project or an alias). `false` means it was only named in a request, such as a 12-digit key. |
+| `protected` | `true` for the default account, project and subscription, and for an organization's management account. They cannot be closed. |
+| `iam` | The account's own IAM mode (`off`, `soft` or `strict`), or `default`. |
+| `iamMode` | The mode that applies to its requests: its own, or the global one. |
+
+### List accounts
+
+`GET /_pogi/api/accounts`
+
+Lists the accounts of every cloud, or of one with `?cloud=aws`, `gcp` or `azure`, in id order. `iam` at the top is the global IAM mode.
+
+```bash
+curl "localhost:7644/_pogi/api/accounts?cloud=gcp"
+```
+
+```json title="Response"
+{"accounts":[{"cloud":"gcp","id":"pogi","name":"pogi","status":"active","created":true,"protected":true,"iam":"default","iamMode":"off"},{"cloud":"gcp","id":"shop-backend","name":"Shop Backend","status":"active","created":true,"protected":false,"iam":"default","iamMode":"off"}],"iam":"off"}
+```
+
+- Any other `cloud` returns `400`.
+
+### Create an account
+
+`POST /_pogi/api/accounts`
+
+Makes an account in the cloud's own service, with that service's rules: AWS Organizations `CreateAccount`, Resource Manager's create for a project, and a `Microsoft.Subscription` alias for a subscription.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `cloud` | string | required | `aws`, `gcp` or `azure`. |
+| `name` | string | required | The name, up to 100 characters. |
+| `id` | string | made by pogi | The 12-digit account id, the project id or the subscription GUID. |
+| `email` | string | made from the name | AWS only. |
+| `iam` | string | none | The account's IAM mode: `off`, `soft`, `strict` or `default`. |
+
+```bash
+curl -X POST -d '{"cloud":"aws","name":"dev","id":"111111111111"}' localhost:7644/_pogi/api/accounts
+```
+
+```json title="Response"
+{"cloud":"aws","id":"111111111111","name":"dev","email":"dev@example.com","status":"active","created":true,"protected":false,"iam":"default","iamMode":"off","note":"There was no organization, so pogi made one first, with 000000000000 as its management account."}
+```
+
+It returns `201`. With no organization, an AWS create makes one first, with `000000000000` as its management account, and says so in `note`.
+
+- A bad id, an unknown field or an unknown `iam` returns `400`.
+- An id that is already created, or a name another account of the cloud has (compared without case), returns `409`.
+- Two creates of one name at once: one succeeds and the other gets `409`.
+
+### Rename an account or set its IAM mode
+
+`PATCH /_pogi/api/accounts/{id}`
+
+Send `name`, `iam` or both. A rename goes through the cloud's own API: `PutAccountName` for AWS (Organizations shows the same name), `UpdateProject` for a project and the `rename` action for a subscription. `iam` gives the account its own mode, or `default` goes back to the global one. The setting is kept with `--persist` and in snapshots.
+
+```bash
+curl -X PATCH -d '{"name":"development","iam":"strict"}' localhost:7644/_pogi/api/accounts/111111111111
+```
+
+```json title="Response"
+{"cloud":"aws","id":"111111111111","name":"development","email":"dev@example.com","status":"active","created":true,"protected":false,"iam":"strict","iamMode":"strict"}
+```
+
+- An id that is in no list returns `404`. An account is listed once something has made it or used it.
+- Neither `name` nor `iam`, an empty name or an unknown mode returns `400`.
+- A rename of a project or subscription that was only used, not created, returns `409`.
+
+### Close an account
+
+`DELETE /_pogi/api/accounts/{id}`
+
+Closes the account as the real cloud does, and answers with its row, now `closed`:
+
+| Cloud | What happens | Calls to it |
+|---|---|---|
+| AWS | `CloseAccount`: the account is `SUSPENDED`. | Refused with `AccountProblem` (403). |
+| Google Cloud | `DeleteProject`: the project is `DELETE_REQUESTED`. | Refused with `PERMISSION_DENIED` (403). Resource Manager still answers, so the project can be undeleted. |
+| Azure | The `cancel` action: the subscription is `Disabled`. | Writes are refused with `ReadOnlyDisabledSubscription` (409). Reads still work. |
+
+The account's resources stay until a reset. A closed account stays in the list with the status `closed`.
+
+```bash
+curl -X DELETE localhost:7644/_pogi/api/accounts/111111111111
+```
+
+```json title="Response"
+{"cloud":"aws","id":"111111111111","name":"development","email":"dev@example.com","status":"closed","created":true,"protected":false,"iam":"strict","iamMode":"strict"}
+```
+
+- The default account, project and subscription, and an organization's management account, return `409`.
+- An account that was only used, not created, returns `409`. There is nothing to close.
+- An id that is in no list returns `404`. An AWS account that is already closed returns `400`.
+
+### Reopen an account
+
+`POST /_pogi/api/accounts/{id}/reopen`
+
+Brings a closed Google project (`UndeleteProject`) or Azure subscription (the `enable` action) back, and answers with its row.
+
+```bash
+curl -X POST localhost:7644/_pogi/api/accounts/111111111111/reopen
+```
+
+```json title="Response"
+{"error":"AWS cannot reopen a closed account (there is no such API). A pogi reset clears it."}
+```
+
+AWS has no reopen, so for an AWS account this returns `409`, as above. An account that is not closed also returns `409`.
+
+### Get credentials for an account
+
+`GET /_pogi/api/accounts/{id}/env`
+
+Returns the lines that sign tools in to the account, or with `?as=` to one of its identities. The lines are `KEY=value` for four tools: `aws`, `gcloud`, `az` and `terraform`. A tool with nothing to set has an empty list.
+
+| Cloud | `as` | What you get |
+|---|---|---|
+| AWS | none | The account's root: its id as the access key. |
+| AWS | `user:NAME` | One of the user's access keys. The user gets one if it has none. |
+| AWS | `role:NAME` | Temporary credentials from `AssumeRole`, with `expires` set (one hour). |
+| Google Cloud | none | The project: `CLOUDSDK_CORE_PROJECT`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_PROJECT`. |
+| Google Cloud | `sa:EMAIL` | A key file for the service account, written to the data folder, and the variables that point at it and at pogi's token endpoint. |
+| Azure | none | The subscription and tenant: `AZURE_SUBSCRIPTION_ID`, `ARM_SUBSCRIPTION_ID`, `ARM_TENANT_ID`. |
+| Azure | `sp:APPID` | A new client secret for the app, with `ARM_CLIENT_ID` and `ARM_CLIENT_SECRET`. |
+
+A key, session or secret made here is a write. It shows in Activity as a console call, in the account.
+
+```bash
+curl localhost:7644/_pogi/api/accounts/shop-backend/env
+```
+
+```json title="Response"
+{"cloud":"gcp","account":"shop-backend","as":"","env":{"aws":[],"az":[],"gcloud":["CLOUDSDK_CORE_PROJECT=shop-backend","GOOGLE_CLOUD_PROJECT=shop-backend"],"terraform":["GOOGLE_PROJECT=shop-backend","GOOGLE_CLOUD_PROJECT=shop-backend"]}}
+```
+
+The answer can also have `expires` (a time) and `note`.
+
+- An identity that does not exist, or one in another account, returns `404`. A bad `as` returns `400`.
+- A closed account returns `409`.
+
+## IAM
+
+One API for IAM (who may do what) on all three clouds. It answers the same questions for each: what is the mode, who exists, what does each hold, may X do Y on Z, what was denied, and what is the smallest policy that would have allowed what X really did. Errors are `{"error":"…"}`, and a `400` names the field that was wrong.
+
+Three words come up in every call:
+
+- `cloud` is `aws`, `gcp` or `azure`.
+- `account` is the AWS account, Google Cloud project or Azure subscription. When a call is about one identity and you leave `account` out, pogi uses the cloud's default one (`000000000000`, `pogi` or the all-zero subscription).
+- `identity` is an AWS user, role or group **ARN**; a Google Cloud `user:EMAIL` or `serviceAccount:EMAIL` (the bare email works too); or an Azure object ID (the name works too).
+
+A closed account still answers every call here. Simulate never changes anything and never writes to the decision log or the recorder.
+
+### Get or set the IAM mode
+
+`GET /_pogi/api/iam`
+
+Gives the default mode and each account's row. `iam` is the account's own mode (`off`, `soft`, `strict` or `default`) and `iamMode` the one that applies to it.
+
+```bash
+curl localhost:7644/_pogi/api/iam
+```
+
+```json title="Response"
+{"accounts":[{"cloud":"aws","id":"000000000000","name":"pogi","status":"active","iam":"default","iamMode":"soft"},{"cloud":"aws","id":"444444444444","name":"","status":"active","iam":"default","iamMode":"soft"},{"cloud":"gcp","id":"pogi","name":"pogi","status":"active","iam":"default","iamMode":"soft"},{"cloud":"azure","id":"00000000-0000-0000-0000-000000000000","name":"pogi","status":"active","iam":"default","iamMode":"soft"}],"mode":"soft"}
+```
+
+`PUT /_pogi/api/iam` with `{"mode":"strict"}` sets the default, as the console's switch does. An unknown mode returns `400`. Give one account its own mode with [`PATCH /_pogi/api/accounts/{id}`](#rename-an-account-or-set-its-iam-mode).
+
+### List identities
+
+`GET /_pogi/api/iam/identities?cloud=&account=`
+
+Both filters are optional. pogi creates identities through the clouds' own APIs and `pogi.yaml`, so this call only reads.
+
+| Cloud | Kinds | `id` |
+|---|---|---|
+| AWS | `user`, `role`, `group` | The ARN. |
+| Google Cloud | `serviceAccount`, `user` | `serviceAccount:EMAIL` or `user:EMAIL`. |
+| Azure | `user`, `group`, `servicePrincipal`, `managedIdentity` | The object ID. |
+
+Google users and Azure directory objects are in no single account, so their `account` is empty and they appear in every account's list. An AWS user, a service account and a managed identity belong to one account.
+
+```bash
+curl "localhost:7644/_pogi/api/iam/identities?cloud=aws&account=444444444444"
+```
+
+```json title="Response"
+{"identities":[{"cloud":"aws","account":"444444444444","kind":"user","id":"arn:aws:iam::444444444444:user/alice","name":"alice"}]}
+```
+
+- An unknown `cloud` or `account` returns `400`.
+
+### Get what an identity holds
+
+`GET /_pogi/api/iam/access?cloud=&account=&identity=`
+
+`cloud` and `identity` are required. `grants` is a list. Each grant has a `kind` and a `name`, and `scope`, `via` and `condition` when they apply:
+
+| Cloud | `kind` | `name` | Also |
+|---|---|---|---|
+| AWS | `managed`, `inline` or `boundary` | The policy. | `via` is the group a user has it through. `id` is a managed policy's ARN. |
+| Google Cloud | `binding` | The role. | `scope` is the resource whose policy holds it, `condition` the binding's condition. Only the project's own policy is read: a binding on one topic or bucket shows up in a simulation, not here. |
+| Azure | `assignment` | The role. | `scope` is where it was assigned. `via` is the object ID of the group it came through. Only assignments in the account's subscription, or above it, are listed. |
+
+```bash
+curl "localhost:7644/_pogi/api/iam/access?cloud=gcp&identity=user:alice@example.com"
+```
+
+```json title="Response"
+{"account":"pogi","cloud":"gcp","grants":[{"kind":"binding","name":"roles/pubsub.viewer","scope":"projects/pogi","condition":"request.time \u003c timestamp(\"2099-01-01T00:00:00Z\")"}],"identity":"user:alice@example.com","name":"alice@example.com"}
+```
+
+- A missing `cloud` or `identity`, or an identity the account does not have, returns `400`.
+
+### Simulate a call
+
+`POST /_pogi/api/iam/simulate`
+
+Asks the check that strict mode uses (not a copy of it) whether an identity may do an action on a resource.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `cloud` | string | Required. |
+| `account` | string | Default: the cloud's default account. |
+| `identity` | string | Required. |
+| `action` | string | Required. AWS: `sqs:SendMessage`. Google Cloud: a permission such as `pubsub.topics.publish`. Azure: an action such as `Microsoft.Storage/storageAccounts/read`. |
+| `resource` | string | AWS: an ARN, optional. Google Cloud: `projects/PROJECT/topics/NAME`, in the account's project. Azure: a resource ID in the account's subscription. |
+| `context` | object | Strings by name, at most 20. AWS: condition keys such as `aws:SourceIp`. Google Cloud: only `time`, as RFC 3339. Azure: only `data`, `true` for a data action. |
+
+The answer has `decision` (`allowed` or `denied`), `reason`, and `by`, which names what decided. `by` is empty for a deny. An AWS deny also has `kind`, `explicitDeny` or `implicitDeny`. An Azure answer has `via`, the object ID of the group, when the assignment came through one.
+
+```bash
+curl -X POST -d '{"cloud":"aws","identity":"arn:aws:iam::000000000000:user/alice","action":"sqs:SendMessage","resource":"*"}' localhost:7644/_pogi/api/iam/simulate
+```
+
+```json title="Response"
+{"account":"000000000000","action":"sqs:SendMessage","by":"statement `AllowSend` of the inline policy `send`","cloud":"aws","decision":"allowed","identity":"arn:aws:iam::000000000000:user/alice","reason":"the request is allowed","resource":"*"}
+```
+
+For the other clouds, `by` reads like this:
+
+- Google Cloud: ``the binding of role `roles/pubsub.viewer` to user:alice@example.com on projects/pogi, with the condition `request.time < …` ``
+- Azure: ``the assignment of role `Reader` at /subscriptions/…/resourceGroups/rg1``, and `, through group <id>` when it came through a group.
+
+- A missing `action`, an unknown identity, a resource outside the account, an unknown `context` key or a body with a field this call does not take returns `400`.
+- Google Cloud refuses a permission pogi does not check, because a real call for it is allowed and not checked. Azure refuses a scope that is not a resource ID.
+
+### List IAM decisions
+
+`GET /_pogi/api/iam/decisions?cloud=&account=&limit=`
+
+The allow and deny decisions of the request log, newest first. The log keeps the last 1000 requests and only records a decision in an account whose mode is `soft` or `strict`. In soft mode a `deny` is only logged: the call went through. `limit` is 1 to 1000 (default 50).
+
+```bash
+curl "localhost:7644/_pogi/api/iam/decisions?cloud=gcp&account=pogi&limit=2"
+```
+
+```json title="Response"
+{"decisions":[{"id":8,"time":"2026-12-04T15:44:19.60873+05:30","cloud":"gcp","account":"pogi","service":"pubsub","op":"DeleteTopic","principal":"user:alice@example.com","status":200,"decision":"deny","detail":"deny pubsub.topics.delete: user:alice@example.com has no role that grants pubsub.topics.delete"},{"id":7,"time":"2026-12-04T15:44:18.985289+05:30","cloud":"gcp","account":"pogi","service":"pubsub","op":"ListTopics","principal":"user:alice@example.com","status":200,"decision":"allow","detail":"allow pubsub.topics.list"}],"mode":"soft"}
+```
+
+- A `limit` that is not a number from 1 to 1000, or an unknown `cloud` or `account`, returns `400`.
+- `account` is the account the decision was for: the project of a Google call and the subscription of an Azure call, not the AWS account every request carries.
+
+### Get the generated policy
+
+`GET /_pogi/api/iam/policy?cloud=&account=&identity=&format=&custom=`
+
+pogi records the actions each identity calls in every mode, and turns them into the smallest policy that allows them. `policy` is the document as text.
+
+| Cloud | `format` | `policy` |
+|---|---|---|
+| AWS | `json` (default), `terraform` | An IAM policy. |
+| Google Cloud | `gcloud` (default), `terraform` | The role bindings. `custom=true` makes one custom role with exactly the permissions. `uncovered` lists permissions no predefined role carries. |
+| Azure | `json` (default), `cli` | A custom role definition. |
+
+```bash
+curl "localhost:7644/_pogi/api/iam/policy?cloud=gcp&identity=user:alice@example.com"
+```
+
+```json title="Response"
+{"account":"pogi","cloud":"gcp","format":"gcloud","identity":"user:alice@example.com","policy":"gcloud projects add-iam-policy-binding pogi --member=user:alice@example.com --role=roles/pubsub.viewer\ngcloud pubsub topics add-iam-policy-binding orders --project=pogi --member=user:alice@example.com --role=roles/pubsub.editor\n","uncovered":null}
+```
+
+- AWS and Azure answers also give `calls` (how many requests were recorded) and `wouldDeny` (how many distinct calls strict mode would refuse).
+- An identity with nothing recorded returns `404`. An unknown `format`, or `custom` outside Google Cloud, returns `400`.
+- The recorder keeps up to 100 identities per cloud. It is saved with `--persist` and in snapshots, and a reset clears it.
+
+### Attach the generated policy
+
+`POST /_pogi/api/iam/policy/attach`
+
+Does what the console's Attach does: it makes the policy real through the cloud's own API, so the identity may then do what it did. Send `cloud`, `identity`, and optionally `account` and (Google Cloud) `custom`. The answer has the `attachment` the cloud made.
+
+- AWS: a customer managed policy `pogi-<name>` that is attached to the identity, with a new version when it already exists.
+- Google Cloud: the bindings, through each service's `setIamPolicy` (or one custom role).
+- Azure: a custom role, and a role assignment for the identity.
+
+```bash
+curl -X POST -d '{"cloud":"aws","identity":"arn:aws:iam::000000000000:user/alice"}' localhost:7644/_pogi/api/iam/policy/attach
+```
+
+- An identity with nothing recorded, or an attach the cloud refuses, returns `409` with the reason.
 
 ## Chaos
 
@@ -521,7 +853,7 @@ curl localhost:7644/_localstack/health
 ```
 
 ```json title="Response (trimmed)"
-{"edition":"community","services":{"accessanalyzer":"running","account":"running","acm":"running", …},"version":"pogi-0.2.0"}
+{"edition":"community","services":{"accessanalyzer":"running","account":"running","acm":"running", …},"version":"pogi-0.3.0"}
 ```
 
 ### Get LocalStack info
@@ -535,7 +867,7 @@ curl localhost:7644/_localstack/info
 ```
 
 ```json title="Response"
-{"edition":"community","is_docker":false,"is_license_activated":false,"machine_id":"pogi","server_time_utc":"2026-10-13T18:11:51Z","session_id":"pogi","system":"darwin","uptime":15,"version":"pogi-0.2.0"}
+{"edition":"community","is_docker":false,"is_license_activated":false,"machine_id":"pogi","server_time_utc":"2026-10-13T18:11:51Z","session_id":"pogi","system":"darwin","uptime":15,"version":"pogi-0.3.0"}
 ```
 
 ### Get init hook status

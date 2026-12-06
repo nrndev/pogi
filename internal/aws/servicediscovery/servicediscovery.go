@@ -1039,23 +1039,25 @@ func page[T any](items []T, key func(T) string, token string, max int) ([]T, str
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	nss := core.Table{Name: "Namespaces", Columns: []string{"Id", "Name", "Type", "Hosted zone", "Services"}}
-	svcs := core.Table{Name: "Services", Columns: []string{"Id", "Name", "Namespace", "Type", "Instances"}}
-	insts := core.Table{Name: "Instances", Columns: []string{"Id", "Service", "Health", "Attributes"}}
+	nss := core.Table{Name: "Namespaces", Columns: []string{"Id", "Name", "Type", "Hosted zone", "Services", "Account"}}
+	svcs := core.Table{Name: "Services", Columns: []string{"Id", "Name", "Namespace", "Type", "Instances", "Account"}}
+	insts := core.Table{Name: "Instances", Columns: []string{"Id", "Service", "Health", "Attributes", "Account"}}
 	for _, id := range core.SortedKeys(s.st.Namespaces) {
 		ns, zone := s.count(s.st.Namespaces[id]), ""
 		if ns.Properties.DnsProperties != nil {
 			zone = ns.Properties.DnsProperties.HostedZoneId
 		}
-		nss.Rows = append(nss.Rows, []string{ns.Id, ns.Name, ns.Type, zone, strconv.Itoa(ns.ServiceCount)})
+		_, _, account, _, _ := core.ParseARN(ns.Arn)
+		nss.Rows = append(nss.Rows, []string{ns.Id, ns.Name, ns.Type, zone, strconv.Itoa(ns.ServiceCount), account})
 	}
 	for _, id := range core.SortedKeys(s.st.Services) {
 		sv := s.counted(s.st.Services[id])
-		svcs.Rows = append(svcs.Rows, []string{sv.Id, sv.Name, sv.NamespaceId, sv.Type, strconv.Itoa(sv.InstanceCount)})
+		_, _, account, _, _ := core.ParseARN(sv.Arn)
+		svcs.Rows = append(svcs.Rows, []string{sv.Id, sv.Name, sv.NamespaceId, sv.Type, strconv.Itoa(sv.InstanceCount), account})
 		for _, iid := range core.SortedKeys(s.st.Instances[id]) {
 			x := s.st.Instances[id][iid]
 			b, _ := json.Marshal(x.Attributes)
-			insts.Rows = append(insts.Rows, []string{x.Id, sv.Name, health(&sv, x), string(b)})
+			insts.Rows = append(insts.Rows, []string{x.Id, sv.Name, health(&sv, x), string(b), account})
 		}
 	}
 	return []core.Table{nss, svcs, insts}

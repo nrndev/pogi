@@ -70,6 +70,7 @@ func TestAKSCreate(t *testing.T) {
 		t.Fatalf("status %d: %s", status, body)
 	}
 	want(t, h.Get("HX-Trigger"), "Cluster aks1 created", "Resource group newrg did not exist")
+	c.post("/_pogi/scope", url.Values{"azlocation": {"*"}, "back": {"/_pogi/"}}) // the filter starts at eastus
 	want(t, c.get("/_pogi/resources/azaks"), "aks1", "newrg", "westeurope")
 
 	form.Set("name", "aks2") // the group exists now

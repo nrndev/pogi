@@ -186,7 +186,7 @@ cloud credentials here.
 - **MCP tools** (server 'pogi' at {ep}/_pogi/mcp, or 'pogi mcp' over stdio). Make cloud calls with
   the SDK or CLI, and use the tools to look inside pogi and control it:
   - a call failed: 'request_log' with 'errors_only', then 'get_request' for headers and bodies;
-    'iam_decisions' when access is denied;
+    'iam_decisions', 'iam_simulate' and 'iam_policy' when access is denied;
   - state and messages: 'status', 'list_resources', 'inspect_resource', 'peek_queue' (SQS, without
     consuming), 'inbox' (SES email, SNS SMS and email), 'connection_info';
   - control: 'reset', 'snapshot_save' / 'snapshot_load' / 'snapshot_list', 'chaos_add' / 'chaos_list' /

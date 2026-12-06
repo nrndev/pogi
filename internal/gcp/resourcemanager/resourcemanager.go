@@ -101,6 +101,7 @@ func (s *Service) Reset() {
 	s.st = state{Projects: map[string]*project{}}
 	s.defaultProject()
 	s.mu.Unlock()
+	s.syncClosed()
 }
 
 // defaultProject makes the project that pogi's tools name (core.DefaultProject) exist, as every other
@@ -131,6 +132,7 @@ func (s *Service) Load(b []byte) error {
 	s.st = st
 	s.defaultProject()
 	s.mu.Unlock()
+	s.syncClosed()
 	return nil
 }
 
@@ -302,16 +304,30 @@ func (s *Service) MoveProject(_ context.Context, req *pb.MoveProjectRequest) (*l
 // setDeleted requests deletion (a project stays visible in DELETE_REQUESTED) or undoes it.
 func (s *Service) setDeleted(name string, deleted bool) (*project, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	p, err := s.find(name)
-	if err != nil {
-		return nil, err
-	}
-	if p.Deleted != deleted {
+	if err == nil && p.Deleted != deleted {
 		p.Deleted, p.DeleteTime = deleted, time.Now()
 		p.touch()
 	}
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	s.syncClosed()
 	return p, nil
+}
+
+// syncClosed tells the hub which projects are pending deletion, so it refuses their calls.
+func (s *Service) syncClosed() {
+	var ids []string
+	s.mu.Lock()
+	for id, p := range s.st.Projects {
+		if p.Deleted {
+			ids = append(ids, id)
+		}
+	}
+	s.mu.Unlock()
+	s.hub.SetClosed(core.GCP, ids)
 }
 
 func (s *Service) DeleteProject(_ context.Context, req *pb.DeleteProjectRequest) (*longrunningpb.Operation, error) {
@@ -615,4 +631,65 @@ func (s *Service) Inspect(table, id string) any {
 		return nil
 	}
 	return map[string]any{"project": p.proto(), "policy": p.policy()}
+}
+
+// Accounts lists the projects, for the account center. The default project cannot be closed.
+func (s *Service) Accounts() []core.Account {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []core.Account
+	for _, id := range core.SortedKeys(s.st.Projects) {
+		p := s.st.Projects[id]
+		status := "active"
+		if p.Deleted {
+			status = "closed"
+		}
+		out = append(out, core.Account{ID: p.ID, Name: p.DisplayName, Status: status, Created: true, Protected: p.ID == core.DefaultProject})
+	}
+	return out
+}
+
+// CreateAccount makes a project for the account center, with CreateProject's rules. With no id the name gives one.
+func (s *Service) CreateAccount(in core.NewAccount) (core.Account, error) {
+	id := in.ID
+	if id == "" {
+		id = strings.Trim(regexp.MustCompile(`[^a-z0-9]+`).ReplaceAllString(strings.ToLower(in.Name), "-"), "-")
+		if id == "" || id[0] < 'a' || id[0] > 'z' {
+			id = "p-" + id
+		}
+		if len(id) < 6 {
+			id += "-" + core.RandHex(3)
+		}
+		id = strings.TrimRight(id[:min(len(id), 30)], "-")
+	}
+	p, err := s.create(id, in.Name, "", nil)
+	if err != nil {
+		return core.Account{}, err
+	}
+	return core.Account{Cloud: core.GCP, ID: p.ID, Name: p.DisplayName, Status: "active", Created: true}, nil
+}
+
+// RenameAccount changes a project's display name, as UpdateProject does.
+func (s *Service) RenameAccount(id, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, err := s.find(id)
+	if err != nil {
+		return err
+	}
+	p.DisplayName = name
+	p.touch()
+	return nil
+}
+
+// CloseAccount is DeleteProject: the project goes to DELETE_REQUESTED and the hub refuses its calls.
+func (s *Service) CloseAccount(id string) error {
+	_, err := s.setDeleted(id, true)
+	return err
+}
+
+// ReopenAccount is UndeleteProject.
+func (s *Service) ReopenAccount(id string) error {
+	_, err := s.setDeleted(id, false)
+	return err
 }

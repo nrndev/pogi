@@ -102,7 +102,8 @@ func TestMainPortBusyIsPlain(t *testing.T) {
 func TestExtraPortBusyShowsInBanner(t *testing.T) {
 	bin := rtBuildPogi(t)
 	smtp, port := rtBusyPort(t), rtFreePort(t)
-	cmd, out := rtPogiCmd(t, bin, "--port", strconv.Itoa(port), "--smtp-port", strconv.Itoa(smtp))
+	// Azure Storage's fixed ports 10000-10002 are shared by every pogi on the machine; another one may hold them.
+	cmd, out := rtPogiCmd(t, bin, "--port", strconv.Itoa(port), "--smtp-port", strconv.Itoa(smtp), "--services", "-azblob,-azqueue,-aztable")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

@@ -16,7 +16,7 @@ func TestScopeSetCookies(t *testing.T) {
 	c.post("/_pogi/cloud", url.Values{"cloud": {"gcp"}, "back": {"/_pogi/"}})
 	want(t, c.get("/_pogi/"), "Google Cloud · pogi · europe-west1")
 	c.post("/_pogi/scope", url.Values{"reset": {"1"}, "back": {"/_pogi/"}})
-	want(t, c.get("/_pogi/"), "Google Cloud · pogi · all locations") // the filter starts at all; creates still go to us-central1
+	want(t, c.get("/_pogi/"), "Google Cloud · pogi · us-central1") // the filter starts at the default region
 	want(t, c.get("/_pogi/scope/values"), `"location":[{"Value":"*"`, `"Value":"us-central1"`)
 }
 

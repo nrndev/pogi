@@ -168,3 +168,33 @@ func TestSettingsChecked(t *testing.T) {
 		}
 	}
 }
+
+func TestLocationSettings(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("POGI_CONFIG", "")
+	t.Setenv("POGI_GCP_REGION", "europe-west1")
+	t.Setenv("POGI_AZURE_LOCATION", "")
+	os.WriteFile("pogi.yaml", []byte("server: {gcpRegion: us-east1, azureLocation: uksouth}"), 0o644)
+	cfg, err := envConfig("")
+	if err != nil || cfg.GCPRegion != "europe-west1" || cfg.AzureLoc != "uksouth" {
+		t.Fatalf("env > file: %+v %v", cfg, err)
+	}
+	os.Remove("pogi.yaml")
+	if cfg, _ := envConfig(""); cfg.AzureLoc != "eastus" {
+		t.Fatalf("default: %+v", cfg)
+	}
+	t.Setenv("POGI_GCP_REGION", "mars-1")
+	if _, err := envConfig(""); err == nil || !strings.Contains(err.Error(), "mars-1") {
+		t.Fatalf("an unknown region must stop start-up, got %v", err)
+	}
+	t.Setenv("POGI_GCP_REGION", "")
+	t.Setenv("POGI_AZURE_LOCATION", "atlantis")
+	if _, err := envConfig(""); err == nil || !strings.Contains(err.Error(), "atlantis") {
+		t.Fatalf("an unknown location must stop start-up, got %v", err)
+	}
+	os.WriteFile("pogi.yaml", []byte("server: {azureLocation: nowhere}"), 0o644)
+	t.Setenv("POGI_AZURE_LOCATION", "")
+	if _, err := loadConfig("", func(*pogi.Config) {}); err == nil || !strings.HasPrefix(err.Error(), "pogi.yaml:1: ") {
+		t.Fatalf("bad file: %v", err)
+	}
+}

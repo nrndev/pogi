@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // pagingMembers are request members that must not be echoed into the output.
@@ -133,20 +134,57 @@ func (f *filler) obj(sh *shape, idx map[string]any, own bool, depth int) (map[st
 			continue
 		}
 		switch ms := sh.Members[n].sh; ms.Type {
-		case "integer", "long", "float", "double":
-			out[n] = 0.0
-		case "boolean":
-			out[n] = false
-		case "list":
-			out[n] = []any{}
-		case "map":
-			out[n] = map[string]any{}
-		case "structure":
-			sub, _ := f.obj(ms, idx, false, depth+1)
-			out[n] = sub
+		case "string", "timestamp", "blob": // no made-up scalars
+		default:
+			out[n] = f.zero(ms, idx, depth)
 		}
 	}
+	if sh.Union {
+		keepOne(sh, out)
+	}
 	return out, hits
+}
+
+// zero is an empty value of a shape: 0, false, [], {} or "". A structure gets its required members,
+// and a union its first member, since the SDKs reject a union with no member set.
+func (f *filler) zero(sh *shape, idx map[string]any, depth int) any {
+	switch sh.Type {
+	case "integer", "long", "float", "double":
+		return 0.0
+	case "boolean":
+		return false
+	case "list":
+		return []any{}
+	case "map":
+		return map[string]any{}
+	case "structure":
+		sub, _ := f.obj(sh, idx, false, depth+1)
+		if sh.Union && len(sub) == 0 && depth < 8 && len(sh.names) > 0 {
+			sub[sh.names[0]] = f.zero(sh.Members[sh.names[0]].sh, idx, depth+1)
+		}
+		return sub
+	case "timestamp":
+		return time.Unix(0, 0).UTC().Format(timeFmt)
+	case "string":
+		if len(sh.Enum) > 0 {
+			return sh.Enum[0]
+		}
+	}
+	return ""
+}
+
+// keepOne leaves a union with its first member set (by name) and drops the others: stored data can match
+// several members, and the SDKs reject a union with more than one.
+func keepOne(sh *shape, out map[string]any) {
+	kept := false
+	for _, n := range sh.names {
+		if _, ok := out[n]; ok {
+			if kept {
+				delete(out, n)
+			}
+			kept = true
+		}
+	}
 }
 
 var ready = []string{"ACTIVE", "AVAILABLE", "READY", "ENABLED", "CREATED", "COMPLETED", "SUCCEEDED", "IN_SERVICE", "OPERATIONAL", "DEPLOYED", "RUNNING", "ONLINE", "REGISTERED", "ISSUED"}
@@ -291,6 +329,10 @@ func coerce(sh *shape, v any) (any, bool) {
 					out[n] = cv
 				}
 			}
+		}
+		if sh.Union {
+			keepOne(sh, out)
+			return out, len(out) == 1
 		}
 		return out, true
 	case "list":

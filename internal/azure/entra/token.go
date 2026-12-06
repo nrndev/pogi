@@ -239,7 +239,8 @@ func (s *Service) token(w http.ResponseWriter, r *http.Request, c *core.Ctx, tid
 
 // authenticate checks a client credentials request against the directory.
 // Any client and any secret pass, unless the app registration holds secrets
-// (the secret must be one of them) or Config.ValidateSigs is on (the client
+// (the secret must be one of them, in every IAM mode: a wrong secret is a failed
+// sign-in, not an IAM decision) or Config.ValidateSigs is on (the client
 // must be registered, and present a secret or a client assertion).
 // ponytail: client assertions are accepted unverified, the issuer of a federated credential is not checked.
 func (s *Service) authenticate(w http.ResponseWriter, c *core.Ctx, clientID, secret string, assertion bool) (oid string, ok bool) {

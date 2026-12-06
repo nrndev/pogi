@@ -14,18 +14,25 @@ import (
 )
 
 // IAM enforcement (pogi start --iam soft|strict): every AWS request signed by
-// an IAM user or an assumed role is checked against the caller's identity-based
-// policies, its permissions boundary and, in a member account of an
-// organization, its service control policies. Root and the default test
-// credentials are never checked.
+// an IAM user, an assumed role or an account's root key is checked the way AWS
+// does it:
+//   - the caller's identity-based policies, within its permissions boundary and
+//     its session policies (users and roles; root has every right);
+//   - the resource's own policy: an S3 bucket policy, an SQS queue policy, an SNS
+//     topic policy, a KMS key policy, a Lambda function policy, a Secrets Manager
+//     resource policy and, for AssumeRole, the role's trust policy;
+//   - across accounts both sides must allow (resource policy.go);
+//   - in a member account of an organization, its service control policies, root
+//     included.
 //
-// S3 bucket policies are evaluated too (withBucketPolicy), and so are the Deny
-// statements of API Gateway resource policies (ResourcePolicyDenies).
-// ponytail: other resource-based policies, session policies and role trust
-// policies (on AssumeRole) are not evaluated, and SCPs do not restrict a member
-// account's root user as they do on AWS. Resources come from common request
-// parameters, and a request whose resource pogi cannot tell matches any Allow
-// statement.
+// The default test credentials and the root of an account outside the checks'
+// reach (the management account has no SCPs) are not stopped by anything else.
+// The Deny statements of API Gateway resource policies are evaluated too
+// (ResourcePolicyDenies).
+// ponytail: resources come from common request parameters, and a request whose
+// resource pogi cannot tell matches any Allow statement. Resource policies of
+// services other than the ones above (EventBridge buses, ECR and the like) are
+// not evaluated, and cross-account calls to them are not refused.
 
 // scpSource is the organizations service: the SCP documents that govern an
 // account, one list per level from the root down (nil when none apply).
@@ -33,10 +40,43 @@ type scpSource interface {
 	SCPs(account string) [][]string
 }
 
+// actor is who makes a request, without the request itself: enough to decide it.
+type actor struct {
+	hub       *core.Hub
+	principal string   // ARN
+	account   string   // the caller's account
+	region    string   // for the partition of ARNs built here
+	root      bool     // the root user of account: no identity policies apply
+	session   []string // session policies of an assumed role or federated user
+	parent    string   // a federated user acts with the policies of this user
+}
+
+// isAccountID reports whether s is a 12-digit AWS account id.
+func isAccountID(s string) bool { return len(s) == 12 && strings.Trim(s, "0123456789") == "" }
+
+// callerOf describes the caller of a request. ok is false when nothing checks it: unsigned calls and the
+// default test credentials. A 12-digit access key is an account's root and is checked against that
+// account's SCPs and the resource policies of other accounts.
+func callerOf(c *core.Ctx) (who actor, ok bool) {
+	who = actor{hub: c.Hub, principal: c.Principal, account: c.Account, region: c.Region}
+	switch {
+	case c.Principal == "":
+		return who, false
+	case strings.HasSuffix(c.Principal, ":root"):
+		who.root = isAccountID(c.AccessKey)
+		return who, who.root
+	}
+	if id, found := c.Hub.Identity(c.AccessKey); found {
+		who.session, who.parent = id.Session, id.Parent
+	}
+	return who, true
+}
+
 // authorize is the hub's Authorize hook. It runs in every mode: off records the
 // request and allows it.
 func (s *Service) authorize(c *core.Ctx) *core.Error {
-	if c.Principal == "" || strings.HasSuffix(c.Principal, ":root") {
+	who, ok := callerOf(c)
+	if !ok {
 		return nil
 	}
 	action := actionOf(c.Service, c.Op)
@@ -54,13 +94,15 @@ func (s *Service) authorize(c *core.Ctx) *core.Error {
 	}
 	decision, reason := "allowed", ""
 	for _, a := range checks {
-		d, r := s.evaluate(c, a)
-		s.record(principalOf(c), a.action, a.resource, d, r)
+		d, r, _ := s.decideAs(who, a)
+		if !who.root {
+			s.record(principalOf(c), a.action, a.resource, d, r)
+		}
 		if d != "allowed" && decision == "allowed" {
 			decision, reason, action, resource = d, r, a.action, a.resource
 		}
 	}
-	if mode := c.Hub.IAMMode(); mode != "soft" && mode != "strict" {
+	if mode := c.IAMMode(); mode != "soft" && mode != "strict" {
 		return nil // recorded only: the console turns it into a policy
 	}
 	if decision == "allowed" {
@@ -68,6 +110,11 @@ func (s *Service) authorize(c *core.Ctx) *core.Error {
 		return nil
 	}
 	c.IAM = "deny " + action + ": " + reason
+	return denied(c, action, resource, reason)
+}
+
+// denied is AWS's AccessDenied answer in the error shape of the request's protocol.
+func denied(c *core.Ctx, action, resource, reason string) *core.Error {
 	code, status := "AccessDeniedException", 403 // rest-json services answer 403
 	if svc := c.Hub.Service(c.Service); svc != nil {
 		switch svc.Info().Protocol {
@@ -84,36 +131,50 @@ func (s *Service) authorize(c *core.Ctx) *core.Error {
 		c.Principal, action, cmp.Or(resource, "*"), reason)
 }
 
-// evaluate decides one check: the caller's identity policies (within its
-// permissions boundary), then an S3 bucket policy, then the service control
-// policies of its account.
+// evaluate decides one check of a request.
 func (s *Service) evaluate(c *core.Ctx, a access) (string, string) {
-	decision, reason := s.decideFor(c.Principal, a.action, a.resource, a.keys) // identity policies within the boundary
-	decision, reason = withBucketPolicy(c, a, decision, reason)
-	if org, ok := c.Hub.Service("organizations").(scpSource); ok && decision != "explicitDeny" {
-		if d, r := decideSCP(org.SCPs(c.Account), a.action, a.resource, a.keys); d != "allowed" {
-			decision, reason = d, r
+	who, _ := callerOf(c)
+	d, r, _ := s.decideAs(who, a)
+	return d, r
+}
+
+// decideAs decides one access for a caller: the identity policies within the permissions boundary and
+// the session policies, then the resource's policy, then the service control policies of the caller's
+// account. It returns allowed, explicitDeny or implicitDeny, the reason strict mode gives and by, which names the
+// statement and the policy that decided ("" when no statement did: the default deny, or an allow by root).
+func (s *Service) decideAs(who actor, a access) (decision, reason, by string) {
+	decision = "allowed"
+	if p := cmp.Or(who.parent, who.principal); !who.root && !strings.HasSuffix(p, ":root") {
+		decision, reason, by = s.decideFor(p, a.action, a.resource, a.keys)
+		if d, r, b := decide(plain(who.session, "a session policy"), a.action, a.resource, a.keys); decision == "allowed" && len(who.session) > 0 && d != "allowed" {
+			decision, reason, by = d, strings.Replace(r, "identity-based", "session", 1), b
 		}
 	}
-	return decision, reason
+	decision, reason, by = s.withResourcePolicy(who, a, decision, reason, by)
+	if org, ok := who.hub.Service("organizations").(scpSource); ok && decision != "explicitDeny" {
+		if d, r, b := decideSCP(org.SCPs(who.account), a.action, a.resource, a.keys); d != "allowed" {
+			decision, reason, by = d, r, b
+		}
+	}
+	return decision, reason, by
 }
 
 // decideFor is decide over a user's or role's identity policies, then its
 // permissions boundary: the boundary must allow the action too.
-func (s *Service) decideFor(principal, action, resource string, keys map[string]string) (string, string) {
-	decision, reason := decide(s.PoliciesFor(principal), action, resource, keys)
+func (s *Service) decideFor(principal, action, resource string, keys map[string]string) (string, string, string) {
+	decision, reason, by := decide(s.namedPoliciesFor(principal), action, resource, keys)
 	if decision != "allowed" {
-		return decision, reason
+		return decision, reason, by
 	}
 	if doc, ok := s.boundaryFor(principal); ok {
-		switch d, _ := decide([]string{doc}, action, resource, keys); d {
+		switch d, _, b := decide([]namedDoc{{"the permissions boundary", doc}}, action, resource, keys); d {
 		case "explicitDeny":
-			return d, "with an explicit deny in a permissions boundary"
+			return d, "with an explicit deny in a permissions boundary", b
 		case "implicitDeny":
-			return d, "no permissions boundary allows the " + action + " action"
+			return d, "no permissions boundary allows the " + action + " action", ""
 		}
 	}
-	return decision, reason
+	return decision, reason, by
 }
 
 // boundaryFor is the document of the permissions boundary of a user or role
@@ -157,39 +218,62 @@ func (s *Service) boundaryFor(principalArn string) (string, bool) {
 
 // decideSCP applies service control policies: every level from the root down
 // to the account must allow the action, and none may deny it.
-func decideSCP(levels [][]string, action, resource string, keys map[string]string) (string, string) {
+func decideSCP(levels [][]string, action, resource string, keys map[string]string) (string, string, string) {
 	decision, reason := "allowed", ""
 	for _, docs := range levels {
-		switch d, _ := decide(docs, action, resource, keys); d {
+		switch d, _, by := decide(plain(docs, "a service control policy"), action, resource, keys); d {
 		case "explicitDeny":
-			return d, "with an explicit deny in a service control policy"
+			return d, "with an explicit deny in a service control policy", by
 		case "implicitDeny":
 			decision, reason = d, "no service control policy allows the "+action+" action"
 		}
 	}
-	return decision, reason
+	return decision, reason, ""
+}
+
+// namedDoc is a policy document and how to call it in a reason.
+type namedDoc struct{ name, body string }
+
+// plain names every document the same.
+func plain(docs []string, name string) []namedDoc {
+	out := make([]namedDoc, len(docs))
+	for i, d := range docs {
+		out[i] = namedDoc{name, d}
+	}
+	return out
 }
 
 // decide applies IAM's evaluation logic: an explicit Deny wins, then any Allow.
-// It returns allowed, explicitDeny or implicitDeny (the SimulatePolicy words).
-func decide(docs []string, action, resource string, keys map[string]string) (string, string) {
+// It returns allowed, explicitDeny or implicitDeny (the SimulatePolicy words), the reason
+// and by: the statement that decided, such as "statement `AllowB` of the inline policy `p`".
+func decide(docs []namedDoc, action, resource string, keys map[string]string) (decision, reason, by string) {
 	allowed := false
 	for _, d := range docs {
-		for _, st := range statements(d) {
+		for i, st := range statements(d.body) {
 			deny := st["Effect"] == "Deny"
 			if !applies(st, action, resource, keys, deny) {
 				continue
 			}
 			if deny {
-				return "explicitDeny", "with an explicit deny in an identity-based policy"
+				return "explicitDeny", "with an explicit deny in an identity-based policy", statementName(st, i) + " of " + d.name
 			}
-			allowed = allowed || st["Effect"] == "Allow"
+			if st["Effect"] == "Allow" && !allowed {
+				allowed, by = true, statementName(st, i)+" of "+d.name
+			}
 		}
 	}
 	if !allowed {
-		return "implicitDeny", "no identity-based policy allows the " + action + " action"
+		return "implicitDeny", "no identity-based policy allows the " + action + " action", ""
 	}
-	return "allowed", ""
+	return "allowed", "", by
+}
+
+// statementName is "statement `Sid`", or its number when it has no Sid.
+func statementName(st map[string]any, i int) string {
+	if sid, ok := st["Sid"].(string); ok && sid != "" {
+		return "statement `" + sid + "`"
+	}
+	return "statement #" + strconv.Itoa(i+1)
 }
 
 // ResourcePolicyDenies reports whether a resource-based policy (an API
@@ -419,23 +503,37 @@ func parseDate(s string) (time.Time, error) {
 
 // contextKeys are the global condition keys pogi can provide (lower case).
 func contextKeys(c *core.Ctx) map[string]string {
+	k := principalKeys(c.Hub, c.Region, c.Principal, c.Account, c.AccessKey)
+	if c.Service == "sts" { // the keys a trust policy can test
+		p := params(c.Payload())
+		for key, name := range map[string]string{"sts:externalid": "ExternalId", "sts:rolesessionname": "RoleSessionName"} {
+			if p[name] != "" {
+				k[key] = p[name]
+			}
+		}
+	}
+	return k
+}
+
+// principalKeys are the global condition keys of a principal (lower case).
+func principalKeys(hub *core.Hub, region, principal, account, accessKey string) map[string]string {
 	now := time.Now().UTC()
 	k := map[string]string{
-		"aws:principalarn": c.Principal, "aws:principalaccount": c.Account, "aws:requestedregion": c.Region,
+		"aws:principalarn": principal, "aws:principalaccount": account, "aws:requestedregion": region,
 		"aws:securetransport": "false", "aws:sourceip": "127.0.0.1", "aws:viaawsservice": "false",
 		"aws:principalisawsservice": "false", // callers here are IAM principals, never AWS services
 		"aws:currenttime":           now.Format(time.RFC3339), "aws:epochtime": strconv.FormatInt(now.Unix(), 10),
 	}
-	if id, ok := c.Hub.Identity(c.AccessKey); ok {
+	if id, ok := hub.Identity(accessKey); ok {
 		k["aws:userid"] = id.UserID
 	}
-	_, _, account, res, _ := core.ParseARN(c.Principal)
+	_, _, _, res, _ := core.ParseARN(principal)
 	switch kind, rest, _ := strings.Cut(res, "/"); kind {
 	case "user":
 		k["aws:principaltype"], k["aws:username"] = "User", rest[strings.LastIndex(rest, "/")+1:]
 	case "assumed-role":
 		role, _, _ := strings.Cut(rest, "/")
-		k["aws:principaltype"], k["aws:principalarn"] = "AssumedRole", core.GlobalARN("iam", c.Region, account, "role/"+role)
+		k["aws:principaltype"], k["aws:principalarn"] = "AssumedRole", core.GlobalARN("iam", region, account, "role/"+role)
 	}
 	return k
 }
@@ -470,6 +568,16 @@ func actionOf(service, op string) string {
 	return a
 }
 
+// queueARN is the ARN of the queue at url: <host>/<account>/<queue>. The queue's account may not be the caller's.
+func queueARN(c *core.Ctx, url string) string {
+	parts := strings.Split(strings.TrimRight(url, "/"), "/")
+	account := c.Account
+	if n := len(parts); n >= 2 && len(parts[n-2]) == 12 && strings.Trim(parts[n-2], "0123456789") == "" {
+		account = parts[n-2]
+	}
+	return core.ARN("sqs", c.Region, account, parts[len(parts)-1])
+}
+
 // resourceOf derives the request's resource ARN from its parameters ("" when unknown).
 func resourceOf(c *core.Ctx) string {
 	p := params(c.Payload())
@@ -495,7 +603,7 @@ func resourceOf(c *core.Ctx) string {
 		return core.GlobalARN("s3", c.Region, "", bucket+"/"+key)
 	case "sqs":
 		if u := p["QueueUrl"]; u != "" {
-			return arn("sqs", u[strings.LastIndex(u, "/")+1:])
+			return queueARN(c, u)
 		}
 		if n := p["QueueName"]; n != "" {
 			return arn("sqs", n)

@@ -194,9 +194,19 @@ func union(a, b []string) []string {
 	return out
 }
 
-func (s *Service) principal(oid string) (Principal, error) {
+// keep, when given, drops the calls it returns false for, so the role is built from the rest only.
+func (s *Service) principal(oid string, keep ...func(Call) bool) (Principal, error) {
 	for _, p := range Recorded(s.h) {
 		if p.OID == oid {
+			if len(keep) > 0 {
+				p.Actions = slices.DeleteFunc(slices.Clone(p.Actions), func(c Call) bool { return !keep[0](c) })
+				if p.Calls = 0; len(p.Actions) == 0 {
+					break
+				}
+				for _, c := range p.Actions {
+					p.Calls += c.Count
+				}
+			}
 			return p, nil
 		}
 	}
@@ -204,12 +214,12 @@ func (s *Service) principal(oid string) (Principal, error) {
 }
 
 // Preview is the plan of attaching the generated role to the principal.
-func Preview(hub *core.Hub, oid string) (Plan, error) {
+func Preview(hub *core.Hub, oid string, keep ...func(Call) bool) (Plan, error) {
 	s := service(hub)
 	if s == nil || s.arm() == nil {
 		return Plan{}, fmt.Errorf("Azure RBAC is not running")
 	}
-	p, err := s.principal(oid)
+	p, err := s.principal(oid, keep...)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -232,12 +242,12 @@ func roleDefPath(scope, id string) string {
 
 // Attach creates (or updates) the principal's pogi-<name> role definition and assigns it at the
 // narrowest scope covering its calls, through the Resource Manager's own storage.
-func Attach(hub *core.Hub, oid string) (Attachment, error) {
+func Attach(hub *core.Hub, oid string, keep ...func(Call) bool) (Attachment, error) {
 	s := service(hub)
 	if s == nil || s.arm() == nil {
 		return Attachment{}, fmt.Errorf("Azure RBAC is not running")
 	}
-	p, err := s.principal(oid)
+	p, err := s.principal(oid, keep...)
 	if err != nil {
 		return Attachment{}, err
 	}

@@ -48,6 +48,7 @@ type state struct {
 
 // Database holds containers.
 type Database struct {
+	Owner string                `json:"owner,omitempty"` // lower-cased ID of the database account whose ARM call made it; "" for the data plane's own
 	Props map[string]any        `json:"props"`
 	Colls map[string]*Container `json:"colls"`
 }
@@ -586,6 +587,11 @@ func queryPlan(r *http.Request) (int, any, error) {
 
 // ---- databases and containers ----
 
+// ownerHeader carries the database account of an ARM call to the data plane.
+// ponytail: the data plane has one database namespace for every account, as it can't tell accounts apart. A database
+// made through ARM remembers its account, so other accounts' ARM calls neither see it nor take its name.
+const ownerHeader = "x-pogi-account"
+
 func (s *Service) createDB(w http.ResponseWriter, r *http.Request) (int, any, error) {
 	props, err := parseDoc(core.Body(r))
 	if err != nil {
@@ -600,7 +606,7 @@ func (s *Service) createDB(w http.ResponseWriter, r *http.Request) (int, any, er
 	}
 	rid := newRID("", false)
 	props["_colls"], props["_users"] = "colls/", "users/"
-	db := &Database{Props: stamp(props, rid, "dbs/"+rid+"/"), Colls: map[string]*Container{}}
+	db := &Database{Owner: strings.ToLower(r.Header.Get(ownerHeader)), Props: stamp(props, rid, "dbs/"+rid+"/"), Colls: map[string]*Container{}}
 	s.st.DBs[id] = db
 	s.newOffer(r, db.Props, 0)
 	return reply(w, 201, db.Props)

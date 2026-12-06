@@ -33,18 +33,33 @@ type snapshotFile struct {
 // Snapshot serializes the state of every stateful service.
 func (h *Hub) Snapshot() ([]byte, error) {
 	f := snapshotFile{Version: snapshotFormat, Saved: time.Now().UTC(), Pogi: h.Cfg.Version, Services: map[string]json.RawMessage{}}
-	for _, s := range h.services {
-		st, ok := s.(Stateful)
-		if !ok {
-			continue
-		}
-		b, err := st.Save()
+	for _, n := range h.stateful() {
+		b, err := n.svc.Save()
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", s.Info().Name, err)
+			return nil, fmt.Errorf("%s: %w", n.name, err)
 		}
-		f.Services[s.Info().Name] = b
+		f.Services[n.name] = b
 	}
 	return json.Marshal(f)
+}
+
+// namedState is one saved part of pogi: a stateful service, or the hub's own account settings.
+type namedState struct {
+	name string
+	svc  Stateful
+	s    Service // nil for the account settings
+}
+
+// stateful lists what is saved and reset: the stateful services in order, then "accounts", the hub's
+// per-account settings (IAM modes, account names).
+func (h *Hub) stateful() []namedState {
+	var out []namedState
+	for _, s := range h.services {
+		if st, ok := s.(Stateful); ok {
+			out = append(out, namedState{s.Info().Name, st, s})
+		}
+	}
+	return append(out, namedState{"accounts", &h.acct, nil})
 }
 
 // snapshotFormat is the newest snapshot format this pogi reads and writes.
@@ -79,12 +94,8 @@ func (h *Hub) restore(what string, b []byte) error {
 	known := map[string]bool{}
 	var undo []func()
 	defer h.syncAll() // the files and journals on disk no longer match
-	for _, s := range h.services {
-		st, ok := s.(Stateful)
-		if !ok {
-			continue
-		}
-		name := s.Info().Name
+	for _, n := range h.stateful() {
+		st, name := n.svc, n.name
 		known[name] = true
 		raw, ok := f.Services[name]
 		if !ok {
@@ -102,9 +113,9 @@ func (h *Hub) restore(what string, b []byte) error {
 			return fmt.Errorf("%s is not valid: %s — %v", what, name, err)
 		}
 	}
-	for _, s := range h.services {
-		if st, ok := s.(Stateful); ok && f.Services[s.Info().Name] == nil {
-			st.Reset()
+	for _, n := range h.stateful() {
+		if f.Services[n.name] == nil {
+			n.svc.Reset()
 		}
 	}
 	for name := range f.Services {
@@ -120,9 +131,9 @@ func (h *Hub) restore(what string, b []byte) error {
 // Reset clears the named services (all when none given), then runs the
 // OnReset hooks (seeding from pogi.yaml).
 func (h *Hub) Reset(names ...string) {
-	for _, s := range h.services {
-		if st, ok := s.(Stateful); ok && (len(names) == 0 || contains(names, s.Info().Name)) {
-			st.Reset()
+	for _, n := range h.stateful() {
+		if len(names) == 0 || contains(names, n.name) {
+			n.svc.Reset()
 		}
 	}
 	h.mu.RLock()
@@ -331,13 +342,13 @@ func (h *Hub) storageMode(name string) string {
 func (h *Hub) OpenStorage() error {
 	dir := filepath.Join(h.Cfg.DataDir, "state")
 	stores := map[string]*store{}
-	for _, s := range h.services {
-		name, mode := s.Info().Name, h.storageMode(s.Info().Name)
-		svc, ok := s.(Stateful)
-		if !ok || mode == "memory" {
+	for _, n := range h.stateful() {
+		name, svc := n.name, n.svc
+		mode := h.storageMode(name)
+		if mode == "memory" {
 			continue
 		}
-		if _, ok := s.(Journaled); !ok && mode == "wal" {
+		if _, ok := svc.(Journaled); !ok && mode == "wal" {
 			mode = "persistent" // no journal: the whole file is written per change
 		}
 		stores[name] = &store{name: name, mode: mode, svc: svc, path: filepath.Join(dir, name+".json")}

@@ -40,7 +40,7 @@ pogi status | head -1
 The first command prints nothing. The second shows the mode at the end of its line:
 
 ```text title="Output"
-pogi 0.2.0 at http://localhost:7644 · up 57s · region us-east-1 · persistence false · iam soft
+pogi 0.3.0 at http://localhost:7644 · up 57s · region us-east-1 · persistence false · iam soft
 ```
 
 ## 3. Run your code as that user
@@ -102,7 +102,7 @@ curl "http://localhost:7644/_pogi/iam/policy?principal=arn:aws:iam::000000000000
 
 There is one statement for each action. Resources are narrowed to the ARNs your code used (an ARN is the ID AWS gives a resource). Add `&fmt=tf` to the address to get Terraform instead.
 
-The console shows the same. Open **IAM policy**. For each principal (the user or role that makes a call) it lists the actions called, whether strict mode would deny them, and the policy in JSON or Terraform.
+The console shows the same. Open **IAM**, then its **Record and generate** tab. For each principal (the user or role that makes a call) it lists the actions called, whether strict mode would deny them, and the policy in JSON or Terraform.
 
 ![The IAM page in soft mode: three called actions flagged "would deny" and the generated JSON policy.](../images/i1-recorded.jpg)
 
@@ -122,7 +122,7 @@ Don't run the user's calls yet. Strict mode records denied calls too, so a polic
 
 ## 6. Attach the policy
 
-Attaching saves the policy in pogi and links it to the user. In the console, choose **Attach** on the IAM page. pogi shows what the new version adds, and you confirm.
+Attaching saves the policy in pogi and links it to the user. In the console, choose **Attach** on the Record and generate tab. pogi shows what the new version adds, and you confirm.
 
 ![The attach step: the policy name, the new version and the three actions it adds.](../images/i3-attach.jpg)
 
@@ -164,7 +164,7 @@ In the terminal where you set the `dev` key, run the calls again:
 aws s3 ls
 aws sns list-topics --query 'Topics[0].TopicArn' --output text
 aws sqs list-queues
-aws sns publish --topic-arn arn:aws:sns:us-east-1:000000000000:alerts --message hi
+aws s3 mb s3://other
 ```
 
 ```text title="Output"
@@ -173,7 +173,7 @@ arn:aws:sns:us-east-1:000000000000:alerts
 
 aws: [ERROR]: An error occurred (AccessDeniedException) when calling the ListQueues operation: User: arn:aws:iam::000000000000:user/dev is not authorized to perform: sqs:ListQueues on resource: * because no identity-based policy allows the sqs:ListQueues action
 
-aws: [ERROR]: An error occurred (AccessDenied) when calling the Publish operation: User: arn:aws:iam::000000000000:user/dev is not authorized to perform: sns:Publish on resource: arn:aws:sns:us-east-1:000000000000:alerts because no identity-based policy allows the sns:Publish action
+make_bucket failed: s3://other An error occurred (AccessDenied) when calling the CreateBucket operation: User: arn:aws:iam::000000000000:user/dev is not authorized to perform: s3:CreateBucket on resource: arn:aws:s3:::other because no identity-based policy allows the s3:CreateBucket action
 ```
 
 The two calls you recorded pass. The two you didn't record fail with `AccessDenied`, the same error AWS gives. In the console, Activity has an **IAM denied** filter, and the IAM page lists the two denied calls, flagged "would deny".

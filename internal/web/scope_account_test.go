@@ -23,7 +23,14 @@ func TestScopeFiltersPerCloud(t *testing.T) {
 		{core.GCP, []string{"Name", "Project", "Location"}, []string{"k", "pogi", "us-central10"}, false},
 		{core.GCP, []string{"Name"}, []string{"projects/pogi/locations/europe-west1/keyRings/r"}, false},
 		{core.GCP, []string{"Name"}, []string{"projects/pogi/locations/us-central1/keyRings/r"}, true},
-		{core.GCP, []string{"Name", "Region"}, []string{"b", "eu-west-1"}, true}, // an AWS-style column is not Google's
+		{core.GCP, []string{"Name", "Region"}, []string{"b", "us-central1"}, true}, // Cloud SQL's column is a location
+		{core.GCP, []string{"Name", "Region"}, []string{"b", "europe-west1"}, false},
+		{core.GCP, []string{"Name"}, []string{"projects/pogi/zones/us-central1-b/instances/vm"}, true}, // Compute: a zone follows its region
+		{core.GCP, []string{"Name"}, []string{"projects/pogi/zones/europe-west1-b/instances/vm"}, false},
+		{core.GCP, []string{"Name"}, []string{"projects/pogi/regions/europe-west1/subnetworks/s"}, false},
+		{core.GCP, []string{"Name", "Location"}, []string{"b", "US"}, true}, // a multi-region holds its regions
+		{core.GCP, []string{"Name", "Location"}, []string{"b", "EU"}, false},
+		{core.GCP, []string{"Name", "Location"}, []string{"b", "ASIA"}, false},
 		{core.Azure, []string{"Name", "Resource group", "Location"}, []string{"a", "pogi", "eastus"}, true},
 		{core.Azure, []string{"Name", "Resource group", "Location"}, []string{"a", "demo", "eastus"}, false},
 		{core.Azure, []string{"Name", "Resource group", "Location"}, []string{"a", "pogi", "westus"}, false},
@@ -32,8 +39,8 @@ func TestScopeFiltersPerCloud(t *testing.T) {
 		{core.Azure, []string{"ID"}, []string{"/subscriptions/sub2/resourceGroups/pogi/providers/x/y"}, false},
 		{core.Azure, []string{"ID"}, []string{"/subscriptions/sub1/resourceGroups/POGI/providers/x/y"}, false}, // names are exact
 		{core.Azure, []string{"Name", "Location", "Project"}, []string{"a", "eastus", "other"}, true},          // not Azure's column
-		{core.AWS, []string{"Name", "Location"}, []string{"a", "Mars"}, true},                                  // AWS ignores Google's and Azure's fields
-		{core.AWS, []string{"Name", "Resource group"}, []string{"a", "demo"}, true},
+		{core.AWS, []string{"Name", "Location", "Account"}, []string{"a", "Mars", "000000000000"}, true},       // AWS ignores Google's and Azure's fields
+		{core.AWS, []string{"Name", "Resource group", "Account"}, []string{"a", "demo", "000000000000"}, true},
 	} {
 		if got := sc.forCloud(c.cloud).allows(c.cols, c.row); got != c.want {
 			t.Errorf("%s %v %v: allows = %v, want %v", c.cloud, c.cols, c.row, got, c.want)

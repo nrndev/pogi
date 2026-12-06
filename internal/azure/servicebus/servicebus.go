@@ -536,14 +536,14 @@ func (sub *Sub) entity(topic string, now time.Time) Entity {
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	nss := core.Table{Name: "Namespaces", Columns: []string{"Name", "Queues", "Topics", "Created"}}
+	nss := core.Table{Name: "Namespaces", Columns: []string{"Name", "Queues", "Topics", "Created", "Location"}}
 	qs := core.Table{Name: "Queues", Columns: []string{"Queue", "Active", "Dead-letter", "Scheduled", "Deferred", "Sessions"}}
 	ts := core.Table{Name: "Topics", Columns: []string{"Topic", "Subscriptions", "Scheduled"}}
 	ss := core.Table{Name: "Subscriptions", Columns: []string{"Subscription", "Active", "Dead-letter", "Rules"}}
 	now := s.now()
 	for _, name := range core.SortedKeys(s.st.Namespaces) {
 		n := s.st.Namespaces[name]
-		nss.Rows = append(nss.Rows, []string{name, itoa(len(n.Queues)), itoa(len(n.Topics)), n.Created.Format(time.RFC3339)})
+		nss.Rows = append(nss.Rows, []string{name, itoa(len(n.Queues)), itoa(len(n.Topics)), n.Created.Format(time.RFC3339), s.st.ARM.LocationOf(namespaces, name)})
 		for _, qk := range core.SortedKeys(n.Queues) {
 			e := n.Queues[qk].entity(now)
 			qs.Rows = append(qs.Rows, []string{name + "/" + e.Name, itoa(e.Active), itoa(e.Dead), itoa(e.Scheduled), itoa(e.Deferred), yes(e.RequiresSession)})

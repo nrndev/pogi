@@ -497,11 +497,11 @@ func (s *Service) TaggedResources(account, region string) map[string]map[string]
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := core.Table{Name: "Certificates", Columns: []string{"Certificate", "Domain", "Status", "Type", "Region"}}
+	t := core.Table{Name: "Certificates", Columns: []string{"Certificate", "Domain", "Status", "Type", "Region", "Account"}}
 	for _, arn := range core.SortedKeys(s.st.Certs) {
 		d := s.st.Certs[arn].Detail
-		_, region, _, res, _ := core.ParseARN(arn)
-		t.Rows = append(t.Rows, []string{strings.TrimPrefix(res, "certificate/"), d.DomainName, d.Status, d.Type, region})
+		_, region, account, res, _ := core.ParseARN(arn)
+		t.Rows = append(t.Rows, []string{strings.TrimPrefix(res, "certificate/"), d.DomainName, d.Status, d.Type, region, account})
 	}
 	return []core.Table{t}
 }

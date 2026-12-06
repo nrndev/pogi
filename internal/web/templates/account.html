@@ -1,0 +1,30 @@
+{{define "body"}}
+<div class="kvs" style="margin-bottom:16px"><div>ID</div><div class="mono">{{.ID}}</div><div>Status</div><div>{{if eq .Status "closed"}}<span class="st bad">Closed</span>{{else if not .Created}}<span class="st mute">In use, not created</span>{{else}}<span class="st ok">Active</span>{{end}}{{if .Current}} <span class="tag core">Current</span>{{end}}</div>
+  <div>IAM mode</div><div>{{.IAMMode}}{{if eq .IAM "default"}} <span class="faint">(the default)</span>{{end}}</div>{{if .Email}}<div>Email</div><div class="mono">{{.Email}}</div>{{end}}</div>
+{{if or .Created (eq .Cloud "aws")}}<form hx-post="/_pogi/accounts/{{.ID}}/rename" hx-target="#drawer" class="field" style="margin-bottom:16px"><label for="a-rename">Rename</label>
+  <div style="display:flex;gap:8px"><input class="input" id="a-rename" name="name" value="{{.Name}}" required maxlength="100" autocomplete="off" {{if .Rename}}autofocus{{end}}><button class="btn">Save</button></div></form>{{end}}
+
+<h4 style="margin:0 0 8px">Identities <span class="dim">· {{len .Identities}}</span></h4>
+{{if .Identities}}<ul style="margin:0 0 16px;padding:0;list-style:none">{{range .Identities}}<li><span class="mono">{{.Label}}</span> <span class="dim">{{.Kind}}</span></li>{{end}}</ul>
+{{else}}<p class="dim" style="margin:0 0 16px">None yet.</p>{{end}}
+
+<h4 style="margin:0 0 8px">Resources by service <span class="dim">· {{.Resources}}</span></h4>
+{{if .Services}}<ul style="margin:0 0 16px;padding:0;list-style:none">{{$id := .ID}}{{range .Services}}<li><button type="button" class="btn sm ghost" hx-post="/_pogi/accounts/{{$id}}/use?to=/_pogi/resources/{{.Name}}">{{.Title}}</button> <span class="dim">{{.N}}</span></li>{{end}}</ul>
+<p class="faint" style="margin:-8px 0 16px">Opening a service switches the console to this {{.Noun}}.</p>
+{{else}}<p class="dim" style="margin:0 0 16px">Nothing yet.</p>{{end}}
+
+{{if ne .Status "closed"}}<h4 style="margin:0 0 8px">Credentials for this {{.Noun}}</h4>
+<div class="field"><label for="a-as">Sign in as</label><select class="input mono" id="a-as" name="as" hx-get="/_pogi/accounts/{{.ID}}/env" hx-trigger="change, load" hx-target="#creds" hx-swap="innerHTML">
+  <option value="">{{if eq .Cloud "aws"}}Root of the account{{else}}The {{.Noun}} itself{{end}}</option>{{range .Identities}}<option value="{{.As}}">{{.Label}} ({{.Kind}})</option>{{end}}</select></div>
+<p class="faint" style="margin:0 0 10px">{{.Warn}}</p>
+<div id="creds" aria-live="polite"></div>{{end}}
+{{end}}
+
+{{define "env"}}{{if .Err}}<div class="flash" role="alert">{{.Err}}</div>{{end}}
+{{range .Blocks}}<div class="faint" style="margin:8px 0 4px">{{.Label}}</div><div class="codewrap"><pre class="code" id="env-{{.Tool}}">{{.Text}}</pre><button type="button" class="btn sm copy" data-copy="#env-{{.Tool}}">{{icon "copy"}}Copy</button></div>{{end}}
+{{with .Expires}}<p class="faint" style="margin:8px 0 0">These credentials expire at {{.}}.</p>{{end}}{{with .Note}}<p class="faint" style="margin:8px 0 0">{{.}}</p>{{end}}{{end}}
+
+{{define "content"}}{{with .Data}}{{template "body" .}}{{end}}{{end}}
+{{define "drawer"}}{{with .Data}}<header><div class="eyebrow">{{$.Eyebrow}}</div><div class="title"><h2 id="dtitle">{{or .Name .ID}}</h2><button class="btn icon ghost" data-close title="Close (esc)" aria-label="Close">{{icon "x"}}</button></div></header>
+<div class="dbody">{{template "body" .}}</div>
+<footer>{{if ne .Status "closed"}}<button class="btn" hx-post="/_pogi/accounts/{{.ID}}/use">Use this {{.Noun}}</button>{{end}}{{if .CanClose}}<button class="btn danger left" hx-post="/_pogi/accounts/{{.ID}}/close" hx-confirm="{{.Confirm}}">Close…</button>{{end}}{{if .CanReopen}}<button class="btn left" hx-post="/_pogi/accounts/{{.ID}}/reopen">{{.ReopenLabel}}</button>{{end}}<button class="btn" data-close>Done</button></footer>{{end}}{{end}}

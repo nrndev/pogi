@@ -47,10 +47,12 @@ type Service struct {
 
 // state is everything IAM keeps.
 type state struct {
-	Accounts map[string]*account `json:"accounts"`          // by email
-	Deleted  map[string]*account `json:"deleted"`           // by unique id
-	Roles    map[string]*role    `json:"roles"`             // custom roles, by full name
-	Signing  []byte              `json:"signing,omitempty"` // gapi's shared ID-token key, PKCS#8
+	Accounts map[string]*account `json:"accounts"`           // by email
+	Deleted  map[string]*account `json:"deleted"`            // by unique id
+	Roles    map[string]*role    `json:"roles"`              // custom roles, by full name
+	Users    []string            `json:"users,omitempty"`    // the user directory: lower-case emails, sorted
+	Signing  []byte              `json:"signing,omitempty"`  // gapi's shared ID-token key, PKCS#8
+	Recorded []Principal         `json:"recorded,omitempty"` // the recorder, filled in only while saving
 }
 
 type account struct {
@@ -112,6 +114,7 @@ func (s *Service) Save() ([]byte, error) {
 	defer s.mu.Unlock()
 	st := s.st
 	st.Signing, _ = x509.MarshalPKCS8PrivateKey(gapi.SigningKey())
+	st.Recorded = s.rec.dump()
 	return json.Marshal(st)
 }
 
@@ -135,6 +138,8 @@ func (s *Service) Load(b []byte) error {
 		}
 	}
 	st.Signing = nil
+	s.rec.restore(st.Recorded)
+	st.Recorded = nil
 	s.mu.Lock()
 	s.st = st
 	s.mu.Unlock()

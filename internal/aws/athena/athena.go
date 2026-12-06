@@ -1238,7 +1238,7 @@ func (s *Service) Resources() []core.Table {
 		p := strings.Split(k, "/")
 		wgs.Rows = append(wgs.Rows, []string{str(wg["Name"]), str(wg["State"]), str(rc["OutputLocation"]), p[1], p[0]})
 	}
-	qs := core.Table{Name: "Queries", Columns: []string{"Query execution", "State", "Workgroup", "Submitted", "Query"}}
+	qs := core.Table{Name: "Queries", Columns: []string{"Query execution", "State", "Workgroup", "Submitted", "Query", "Account"}}
 	var all []*query
 	for _, q := range s.st.Queries {
 		all = append(all, q)
@@ -1246,7 +1246,7 @@ func (s *Service) Resources() []core.Table {
 	slices.SortFunc(all, func(a, b *query) int { return cmp.Compare(b.Seq, a.Seq) })
 	for _, q := range all {
 		qs.Rows = append(qs.Rows, []string{q.X.QueryExecutionId, q.X.Status.State, q.X.WorkGroup,
-			time.Time(q.X.Status.SubmissionDateTime).Format(time.DateTime), q.X.Query})
+			time.Time(q.X.Status.SubmissionDateTime).Format(time.DateTime), q.X.Query, q.Account})
 	}
 	return []core.Table{wgs, qs}
 }

@@ -149,13 +149,14 @@ import (
 	gcs "github.com/nrndev/pogi/internal/gcp/storage"
 	"github.com/nrndev/pogi/internal/gcp/tasks"
 	"github.com/nrndev/pogi/internal/gcp/workflows"
+	"github.com/nrndev/pogi/internal/iamapi"
 	"github.com/nrndev/pogi/internal/mcp"
 	"github.com/nrndev/pogi/internal/seed"
 	"github.com/nrndev/pogi/internal/web"
 )
 
 // Version is set at build time with -ldflags "-X github.com/nrndev/pogi.Version=…".
-var Version = "0.2.0"
+var Version = "0.3.0"
 
 // Config configures a pogi instance; zero values get sensible defaults.
 type Config = core.Config
@@ -294,7 +295,7 @@ var services = []factory{
 	{"aznetwork", core.Azure, func(h *core.Hub) core.Service { return aznetwork.New(h) }},
 	{"azcompute", core.Azure, func(h *core.Hub) core.Service { return azcompute.New(h) }}, // matches only the instance metadata paths
 	{"arm", core.Azure, func(h *core.Hub) core.Service { return arm.New(h) }},
-	{"entra", core.Azure, func(h *core.Hub) core.Service { rbac.New(h); return entra.New(h) }}, // rbac is the Azure authorizer: no service of its own, it comes with the sign-in service
+	{"entra", core.Azure, func(h *core.Hub) core.Service { r := rbac.New(h); e := entra.New(h); e.Sidecar = r; return e }}, // rbac is the Azure authorizer: no service of its own, it comes with the sign-in service
 	{"graph", core.Azure, func(h *core.Hub) core.Service { return graph.New(h) }},
 }
 
@@ -399,6 +400,7 @@ func New(cfg Config, log *slog.Logger) *Server {
 		}
 	}
 	hub.Mount("/_pogi/", web.New(hub))
+	hub.Mount("/_pogi/api/iam", http.NewCrossOriginProtection().Handler(iamapi.Handler(hub)))
 	hub.Mount("/_pogi/mcp", http.NewCrossOriginProtection().Handler(mcp.Handler(hub)))
 	hub.Mount("/favicon.ico", web.Favicon)
 	seed.Hook(hub, cfg.File)
@@ -728,7 +730,8 @@ func Start(tb core.TB, cfg ...Config) *Running {
 // Env returns the environment variables that point AWS, Google Cloud and
 // Azure SDKs at this server.
 func (s *Server) Env() []string {
-	return core.Env(s.URL, s.Hub.Cfg.Region, s.Ports["azblob"], s.Ports["azqueue"], s.Ports["aztable"])
+	return append(core.Env(s.URL, s.Hub.Cfg.Region, s.Ports["azblob"], s.Ports["azqueue"], s.Ports["aztable"]),
+		core.LocationEnv(s.Hub.Cfg.GCPRegion, s.Hub.Cfg.AzureLoc)...)
 }
 
 // Setenv points SDKs created by the code under test at this server, for the

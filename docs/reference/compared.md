@@ -23,7 +23,7 @@ LocalStack and floci are two other local AWS emulators. This table compares feat
 | **MCP server** | Built in (`pogi mcp`). | In preview, needs an auth token. ([source](https://github.com/localstack/localstack-mcp-server)) | Not offered. ([source](https://github.com/floci-io/floci)) |
 | **Price** | Free. | Free for non-commercial use (Hobby). Base costs $39 per license a month billed yearly, or $45 billed monthly. ([source](https://docs.localstack.cloud/aws/licensing/), [2](https://www.localstack.cloud/pricing)) | Free. ([source](https://floci.io)) |
 | **AWS services** | <!-- count:aws -->144 (90 with real behavior, 54 Thin)<!-- /count -->. Across the three clouds, <!-- count:total -->355 services: 144 AWS (90 with real behavior, 54 Thin), 108 Google Cloud (25 with real behavior, 83 Thin) and 103 Azure (30 with real behavior, 73 Thin)<!-- /count -->. | 30+ on the free Hobby plan, 110+ on Ultimate. ([source](https://www.localstack.cloud/pricing)) | 126. ([source](https://floci.io)) |
-| **Maturity** | New: version 0.2.0, 2026. | Since 2016. ([source](https://github.com/localstack/localstack)) | New: since 2026. ([source](https://github.com/floci-io/floci)) |
+| **Maturity** | New: version 0.3.0, 2026. | Since 2016. ([source](https://github.com/localstack/localstack)) | New: since 2026. ([source](https://github.com/floci-io/floci)) |
 
 As of October 2026, from each project's own website, docs and pricing. Names belong to their owners.
 

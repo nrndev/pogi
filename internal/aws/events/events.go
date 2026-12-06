@@ -1183,13 +1183,13 @@ func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	buses := core.Table{Name: "Buses", Columns: []string{"Name", "Region", "Account", "Rules"}}
-	rules := core.Table{Name: "Rules", Columns: []string{"Name", "Bus", "State", "Pattern/Schedule", "Targets"}}
+	rules := core.Table{Name: "Rules", Columns: []string{"Name", "Bus", "State", "Pattern/Schedule", "Targets", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Buses) {
 		b := s.st.Buses[k]
 		buses.Rows = append(buses.Rows, []string{b.Name, b.Region, b.Account, strconv.Itoa(len(b.Rules))})
 		for _, n := range core.SortedKeys(b.Rules) {
 			r := b.Rules[n]
-			rules.Rows = append(rules.Rows, []string{r.Name, b.Name, r.State, cmp.Or(r.EventPattern, r.ScheduleExpression), strconv.Itoa(len(r.Targets))})
+			rules.Rows = append(rules.Rows, []string{r.Name, b.Name, r.State, cmp.Or(r.EventPattern, r.ScheduleExpression), strconv.Itoa(len(r.Targets)), b.Account})
 		}
 	}
 	return []core.Table{buses, rules}

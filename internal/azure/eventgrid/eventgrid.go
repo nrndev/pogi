@@ -497,18 +497,18 @@ func (s *Service) Resources() []core.Table {
 		}
 		return itoa(c)
 	}
-	topics := core.Table{Name: "Topics", Columns: []string{"Name", "Schema", "Subscriptions"}}
+	topics := core.Table{Name: "Topics", Columns: []string{"Name", "Schema", "Subscriptions", "Location"}}
 	for _, k := range core.SortedKeys(s.st.Topics) {
-		topics.Rows = append(topics.Rows, []string{k, s.st.Topics[k].InputSchema, n("topics/" + k)})
+		topics.Rows = append(topics.Rows, []string{k, s.st.Topics[k].InputSchema, n("topics/" + k), s.st.ARM.LocationOf("Microsoft.EventGrid/topics", k)})
 	}
-	domains := core.Table{Name: "Domains", Columns: []string{"Name", "Schema", "Topics"}}
+	domains := core.Table{Name: "Domains", Columns: []string{"Name", "Schema", "Topics", "Location"}}
 	for _, k := range core.SortedKeys(s.st.Domains) {
-		domains.Rows = append(domains.Rows, []string{k, s.st.Domains[k].InputSchema, strings.Join(s.st.Domains[k].Topics, ", ")})
+		domains.Rows = append(domains.Rows, []string{k, s.st.Domains[k].InputSchema, strings.Join(s.st.Domains[k].Topics, ", "), s.st.ARM.LocationOf("Microsoft.EventGrid/domains", k)})
 	}
-	system := core.Table{Name: "System topics", Columns: []string{"Name", "Source", "Type", "Subscriptions"}}
+	system := core.Table{Name: "System topics", Columns: []string{"Name", "Source", "Type", "Subscriptions", "Location"}}
 	for _, k := range core.SortedKeys(s.st.System) {
 		t := s.st.System[k]
-		system.Rows = append(system.Rows, []string{k, t.Source, t.TopicType, n("systemTopics/" + k)})
+		system.Rows = append(system.Rows, []string{k, t.Source, t.TopicType, n("systemTopics/" + k), s.st.ARM.LocationOf("Microsoft.EventGrid/systemTopics", k)})
 	}
 	subs := core.Table{Name: "Subscriptions", Columns: []string{"Subscription", "Destination", "Schema"}}
 	for _, k := range core.SortedKeys(s.st.Subs) {

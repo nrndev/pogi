@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nrndev/pogi/internal/aws/iam"
 	"github.com/nrndev/pogi/internal/core"
 )
 
@@ -316,6 +317,11 @@ func validateAttrs(attrs map[string]string, create bool) error {
 	for k, v := range attrs {
 		if !settable[k] || k == "FifoQueue" && !create {
 			return core.Errorf(400, "InvalidAttributeName", "Unknown Attribute %s.", k)
+		}
+		if k == "Policy" && v != "" {
+			if err := iam.CheckResourcePolicy(v); err != nil {
+				return core.Errorf(400, "InvalidAttributeValue", "Invalid value for the parameter Policy: %v", err)
+			}
 		}
 		if k == "RedrivePolicy" && v != "" {
 			var rp redrivePolicy
@@ -1525,4 +1531,23 @@ func (s *Service) peekHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]any{"messages": msgs})
+}
+
+// ResourcePolicy is the access policy of the queue with this ARN, for IAM enforcement. exists is false
+// for a queue pogi does not have.
+func (s *Service) ResourcePolicy(arn string) (doc string, exists bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := s.byARN(arn)
+	if _, _, account, name, ok := core.ParseARN(arn); q == nil && ok {
+		for _, o := range s.st.Queues { // the ARN names another region than the queue's
+			if o.Account == account && o.Name == name {
+				q = o
+			}
+		}
+	}
+	if q == nil {
+		return "", false
+	}
+	return q.Attrs["Policy"], true
 }

@@ -225,7 +225,14 @@ func (s *Service) Load(b []byte) error {
 
 type handler func(w http.ResponseWriter, r *http.Request, c *core.Ctx) error
 
+// route serves op at pattern. A pattern that ends in "/" serves that exact path with or without the
+// slash: the SDKs disagree on it (the aws CLI sends /2014-11-13/functions/f/invoke-async, the Go SDK
+// .../invoke-async/), and ServeMux would answer the other form with a redirect, which no SDK follows.
 func (s *Service) route(pattern, op string, h handler) {
+	if p, ok := strings.CutSuffix(pattern, "/"); ok && strings.Contains(p, "/") {
+		s.route(p, op, h)
+		pattern += "{$}"
+	}
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		c := core.C(r)
 		c.Op = op
@@ -246,10 +253,8 @@ func (s *Service) route(pattern, op string, h handler) {
 
 func (s *Service) routes() {
 	const fn = "/2015-03-31/functions/{name}"
-	s.route("POST /2015-03-31/functions", "CreateFunction", s.createFunction)
-	s.route("POST /2015-03-31/functions/{$}", "CreateFunction", s.createFunction)
-	s.route("GET /2015-03-31/functions", "ListFunctions", s.listFunctions)
-	s.route("GET /2015-03-31/functions/{$}", "ListFunctions", s.listFunctions)
+	s.route("POST /2015-03-31/functions/", "CreateFunction", s.createFunction)
+	s.route("GET /2015-03-31/functions/", "ListFunctions", s.listFunctions)
 	s.route("GET "+fn, "GetFunction", s.getFunction)
 	s.route("DELETE "+fn, "DeleteFunction", s.deleteFunction)
 	s.route("GET "+fn+"/configuration", "GetFunctionConfiguration", s.getConfiguration)
@@ -297,7 +302,6 @@ func (s *Service) routes() {
 	s.route("POST /2017-03-31/tags/{arn}", "TagResource", s.tagResource)
 	s.route("DELETE /2017-03-31/tags/{arn}", "UntagResource", s.untagResource)
 	s.route("GET /2016-08-19/account-settings/", "GetAccountSettings", s.accountSettings)
-	s.route("GET /2016-08-19/account-settings", "GetAccountSettings", s.accountSettings)
 	s.route("POST /2018-10-31/layers/{layer}/versions", "PublishLayerVersion", s.publishLayer)
 	s.route("GET /2018-10-31/layers/{layer}/versions", "ListLayerVersions", s.listLayerVersions)
 	s.route("GET /2018-10-31/layers/{layer}/versions/{n}", "GetLayerVersion", s.getLayerVersion)
@@ -306,9 +310,7 @@ func (s *Service) routes() {
 	s.route("GET /2018-10-31/layers/{layer}/versions/{n}/policy", "GetLayerVersionPolicy", s.layerPolicy)
 	s.route("GET /2018-10-31/layers", "ListLayers", s.listLayers)
 	s.route("POST /2015-03-31/event-source-mappings/", "CreateEventSourceMapping", s.createMapping)
-	s.route("POST /2015-03-31/event-source-mappings", "CreateEventSourceMapping", s.createMapping)
 	s.route("GET /2015-03-31/event-source-mappings/", "ListEventSourceMappings", s.listMappings)
-	s.route("GET /2015-03-31/event-source-mappings", "ListEventSourceMappings", s.listMappings)
 	s.route("GET /2015-03-31/event-source-mappings/{uuid}", "GetEventSourceMapping", s.getMapping)
 	s.route("PUT /2015-03-31/event-source-mappings/{uuid}", "UpdateEventSourceMapping", s.updateMapping)
 	s.route("DELETE /2015-03-31/event-source-mappings/{uuid}", "DeleteEventSourceMapping", s.deleteMapping)
@@ -1617,10 +1619,11 @@ func (s *Service) Resources() []core.Table {
 		fns.Rows = append(fns.Rows, []string{f.Name, f.Region, f.Account, rt, f.Latest.Handler, strconv.Itoa(f.Latest.MemorySize) + " MB",
 			strconv.Itoa(f.Latest.Timeout) + "s", f.Latest.Modified.Format(time.DateTime)})
 	}
-	esm := core.Table{Name: "Event source mappings", Columns: []string{"UUID", "Function", "Source", "State", "Batch", "Last result"}}
+	esm := core.Table{Name: "Event source mappings", Columns: []string{"UUID", "Function", "Source", "State", "Batch", "Last result", "Account"}}
 	for _, id := range core.SortedKeys(s.st.Mappings) {
 		m := s.st.Mappings[id]
-		esm.Rows = append(esm.Rows, []string{m.UUID, m.FunctionArn[strings.LastIndex(m.FunctionArn, ":")+1:], m.SourceArn, m.state(), strconv.Itoa(m.BatchSize), m.LastResult})
+		_, _, account, _, _ := core.ParseARN(m.FunctionArn)
+		esm.Rows = append(esm.Rows, []string{m.UUID, m.FunctionArn[strings.LastIndex(m.FunctionArn, ":")+1:], m.SourceArn, m.state(), strconv.Itoa(m.BatchSize), m.LastResult, account})
 	}
 	return []core.Table{fns, esm}
 }
@@ -1686,4 +1689,18 @@ func fingerprint(dir string) string {
 		return nil
 	})
 	return strconv.FormatInt(latest.UnixNano(), 36) + "-" + strconv.Itoa(n)
+}
+
+// ResourcePolicy is the policy of the function with this ARN, built from its AddPermission statements,
+// for IAM enforcement. exists is false for a function pogi does not have.
+func (s *Service) ResourcePolicy(arn string) (doc string, exists bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	name, _, region, account := splitName(arn)
+	f := s.st.Functions[key(account, region, name)]
+	if f == nil {
+		return "", false
+	}
+	b, _ := json.Marshal(map[string]any{"Version": "2012-10-17", "Statement": f.Policy})
+	return string(b), true
 }

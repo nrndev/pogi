@@ -115,7 +115,7 @@ func (s *Service) Recorded() []Principal {
 	for _, p := range out {
 		for i, c := range p.Actions {
 			if c.Verdict != "allowed" {
-				if d, why := s.decideFor(p.ARN, c.Action, c.Sample, map[string]string{}); d == "allowed" {
+				if d, why, _ := s.decideFor(p.ARN, c.Action, c.Sample, map[string]string{}); d == "allowed" {
 					p.Actions[i].Verdict, p.Actions[i].Reason = d, why
 				}
 			}
@@ -156,4 +156,31 @@ func partitionOf(arn string) string {
 	_, rest, _ := strings.Cut(arn, ":")
 	p, _, _ := strings.Cut(rest, ":")
 	return p
+}
+
+// dump copies the recorder, for saving.
+func (r *recorder) dump() []Principal {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []Principal
+	for _, p := range r.m {
+		c := *p
+		c.Actions = slices.Clone(p.Actions)
+		out = append(out, c)
+	}
+	slices.SortFunc(out, func(a, b Principal) int { return strings.Compare(a.ARN, b.ARN) })
+	return out
+}
+
+// restore replaces the recorder with saved principals.
+func (r *recorder) restore(ps []Principal) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.m = nil
+	for _, p := range ps {
+		if r.m == nil {
+			r.m = map[string]*Principal{}
+		}
+		r.m[p.ARN] = &Principal{p.ARN, p.Since, p.Calls, p.Actions}
+	}
 }

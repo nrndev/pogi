@@ -26,6 +26,9 @@ const (
 const (
 	DefaultAccount = "000000000000"
 	DefaultRegion  = "us-east-1"
+	// DefaultGCPRegion and DefaultAzureLocation are where Google Cloud and Azure resources go when a request names no place.
+	DefaultGCPRegion     = "us-central1"
+	DefaultAzureLocation = "eastus"
 
 	// Azure resource IDs need a subscription and a resource group; pogi's resources live in these.
 	AzureSubscription  = "00000000-0000-0000-0000-000000000000"
@@ -114,6 +117,9 @@ type Ctx struct {
 	IAM       string          // the IAM decision when enforcement is on, shown in the request log
 	Trace     string          // the flow this request belongs to, shown in the request log
 	Chaos     bool            // the response was injected by a chaos rule
+	Method    string          // the HTTP method (Azure's disabled subscriptions refuse writes only)
+	mode      string          // the IAM mode of this request's account, set on first use (IAMMode)
+	scope     string          // the account an authorizer found (SetIAMScope)
 	Internal  bool            // an in-process call from another service (Hub.Call)
 	ctx       context.Context // the request's context: it ends when the client leaves
 	body      []byte
@@ -182,8 +188,12 @@ func (c *Ctx) Intercept() error {
 // records for the console's IAM page; only strict mode denies. Paths that bypass the HTTP
 // gateway (gRPC, AMQP) call it themselves.
 func (h *Hub) Check(c *Ctx) *Error {
+	h.noteSeen(c.Cloud, accountOf(c))
+	if e := h.closedErr(c); e != nil {
+		return e
+	}
 	if f := h.Authorize[c.Cloud]; f != nil {
-		if e := f(c); e != nil && h.IAMMode() == "strict" {
+		if e := f(c); e != nil && c.IAMMode() == "strict" {
 			return e
 		}
 	}

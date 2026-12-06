@@ -1,6 +1,7 @@
 package blob
 
 import (
+	"net/http"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ const accounts = "Microsoft.Storage/storageAccounts"
 
 func (s *Service) registerARM() {
 	h := s.hub
+	arm.Register(h, arm.Provider{Type: "Microsoft.Storage", Actions: map[string]func(*core.Ctx, arm.ID, map[string]any) (any, error){"checkNameAvailability": armres.CheckName(&s.mu, &s.st.ARM, accounts, "AlreadyExists", "The storage account named %s is already taken.")}})
 	arm.Register(h, arm.Provider{Type: accounts, Async: true, Created: 202, Deleted: 200, Put: s.putAccount, Get: s.getAccount, Delete: s.deleteAccount, List: s.listAccounts,
 		Actions: map[string]func(*core.Ctx, arm.ID, map[string]any) (any, error){"listKeys": s.listKeys}})
 	for _, svc := range []string{"blobServices", "fileServices"} {
@@ -78,6 +80,9 @@ func (s *Service) putAccount(c *core.Ctx, id arm.ID, body map[string]any) (map[s
 	r := armres.Envelope(id, body)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.st.ARM.Held(accounts, id) {
+		return nil, core.Errorf(http.StatusConflict, "StorageAccountAlreadyTaken", "The storage account named %s is already taken.", id.Name())
+	}
 	if old, ok := s.st.ARM.Get(id); ok {
 		armres.Props(r)["creationTime"] = armres.Props(old)["creationTime"]
 	} else {
@@ -111,6 +116,10 @@ func (s *Service) listAccounts(c *core.Ctx, parent arm.ID) ([]map[string]any, er
 // deleteAccount drops the account's blobs and, through their optional DropAccount, its queues, tables and shares.
 func (s *Service) deleteAccount(c *core.Ctx, id arm.ID) error {
 	s.mu.Lock()
+	if _, ok := s.st.ARM.Get(id); !ok { // another subscription's account of this name is not ours to delete
+		s.mu.Unlock()
+		return nil
+	}
 	delete(s.st.Accounts, id.Name())
 	s.st.ARM.Delete(id)
 	s.mu.Unlock()

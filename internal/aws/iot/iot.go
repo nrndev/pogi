@@ -64,7 +64,7 @@ type state struct {
 	Certs    map[string]*Cert             `json:"certs"`    // certificate id
 	Policies map[string]*Policy           `json:"policies"` // account/region/name
 	Rules    map[string]*Rule             `json:"rules"`    // account/region/name
-	Shadows  map[string]*Shadow           `json:"shadows"`  // thing/shadow name ("" is the classic shadow)
+	Shadows  map[string]*Shadow           `json:"shadows"`  // account/thing/shadow name ("" is the classic shadow)
 	Tags     map[string]map[string]string `json:"tags"`     // ARN → tags
 	CA       []byte                       `json:"ca,omitempty"`
 	CAKey    []byte                       `json:"caKey,omitempty"`
@@ -360,6 +360,12 @@ func (s *Service) Load(b []byte) error {
 		return err
 	}
 	st.fill()
+	for k, sh := range st.Shadows { // before 0.3.0 a shadow's key was thing/name: those belong to the default account
+		if strings.Count(k, "/") == 1 {
+			delete(st.Shadows, k)
+			st.Shadows[core.DefaultAccount+"/"+k] = sh
+		}
+	}
 	s.mu.Lock()
 	s.st, s.queries, s.ca, s.caKey = st, map[string]*query{}, nil, nil
 	s.mu.Unlock()
@@ -368,6 +374,9 @@ func (s *Service) Load(b []byte) error {
 	}
 	return nil
 }
+
+// acct is the account of a state key (account/region/name).
+func acct(k string) string { a, _, _ := strings.Cut(k, "/"); return a }
 
 func key(c *core.Ctx, name string) string { return c.Account + "/" + c.Region + "/" + name }
 
@@ -1602,30 +1611,30 @@ func page[T any](items []T, key func(T) string, token, max string) ([]T, string)
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	things := core.Table{Name: "Things", Columns: []string{"Name", "Type", "Version", "Attributes", "Principals"}}
-	certs := core.Table{Name: "Certificates", Columns: []string{"Id", "Status", "Mode", "Created"}}
-	policies := core.Table{Name: "Policies", Columns: []string{"Name", "Default version", "Targets"}}
-	rules := core.Table{Name: "Rules", Columns: []string{"Name", "SQL", "Enabled"}}
-	shadows := core.Table{Name: "Shadows", Columns: []string{"Thing/name", "Version"}}
+	things := core.Table{Name: "Things", Columns: []string{"Name", "Type", "Version", "Attributes", "Principals", "Account"}}
+	certs := core.Table{Name: "Certificates", Columns: []string{"Id", "Status", "Mode", "Created", "Account"}}
+	policies := core.Table{Name: "Policies", Columns: []string{"Name", "Default version", "Targets", "Account"}}
+	rules := core.Table{Name: "Rules", Columns: []string{"Name", "SQL", "Enabled", "Account"}}
+	shadows := core.Table{Name: "Shadows", Columns: []string{"Thing/name", "Version", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Things) {
 		t := s.st.Things[k]
 		b, _ := json.Marshal(t.Attributes)
-		things.Rows = append(things.Rows, []string{t.ThingName, t.ThingTypeName, strconv.FormatInt(t.Version, 10), string(b), strconv.Itoa(len(t.Principals))})
+		things.Rows = append(things.Rows, []string{t.ThingName, t.ThingTypeName, strconv.FormatInt(t.Version, 10), string(b), strconv.Itoa(len(t.Principals)), acct(k)})
 	}
 	for _, k := range core.SortedKeys(s.st.Certs) {
 		cert := s.st.Certs[k]
-		certs.Rows = append(certs.Rows, []string{cert.CertificateId, cert.Status, cert.CertificateMode, time.Time(cert.CreationDate).UTC().Format(time.RFC3339)})
+		certs.Rows = append(certs.Rows, []string{cert.CertificateId, cert.Status, cert.CertificateMode, time.Time(cert.CreationDate).UTC().Format(time.RFC3339), cert.OwnedBy})
 	}
 	for _, k := range core.SortedKeys(s.st.Policies) {
 		p := s.st.Policies[k]
-		policies.Rows = append(policies.Rows, []string{p.Name, p.Default, strings.Join(p.Targets, ", ")})
+		policies.Rows = append(policies.Rows, []string{p.Name, p.Default, strings.Join(p.Targets, ", "), acct(k)})
 	}
 	for _, k := range core.SortedKeys(s.st.Rules) {
 		r := s.st.Rules[k]
-		rules.Rows = append(rules.Rows, []string{r.RuleName, r.Sql, strconv.FormatBool(!r.RuleDisabled)})
+		rules.Rows = append(rules.Rows, []string{r.RuleName, r.Sql, strconv.FormatBool(!r.RuleDisabled), acct(k)})
 	}
 	for _, k := range core.SortedKeys(s.st.Shadows) {
-		shadows.Rows = append(shadows.Rows, []string{k, strconv.FormatInt(s.st.Shadows[k].Version, 10)})
+		shadows.Rows = append(shadows.Rows, []string{k, strconv.FormatInt(s.st.Shadows[k].Version, 10), acct(k)})
 	}
 	return []core.Table{things, certs, policies, rules, shadows}
 }

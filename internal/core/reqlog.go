@@ -30,8 +30,9 @@ type Entry struct {
 	Error      string            `json:"error,omitempty"`
 	Console    bool              `json:"console,omitempty"` // a write made from the console, not an SDK call
 	Chaos      bool              `json:"chaos,omitempty"`
-	IAM        string            `json:"iam,omitempty"`   // "allow" or "deny: why" when enforcement is on
-	Trace      string            `json:"trace,omitempty"` // the flow (Ctx.Trace) this request belongs to
+	IAM        string            `json:"iam,omitempty"`        // "allow" or "deny: why" when enforcement is on
+	IAMAccount string            `json:"iamAccount,omitempty"` // with IAM: the AWS account, Google project or Azure subscription the decision was for (Account is an AWS account for every cloud)
+	Trace      string            `json:"trace,omitempty"`      // the flow (Ctx.Trace) this request belongs to
 	ReqHeaders map[string]string `json:"reqHeaders,omitempty"`
 	ReqBody    string            `json:"reqBody,omitempty"`
 	RespBody   string            `json:"respBody,omitempty"`

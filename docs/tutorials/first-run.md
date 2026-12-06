@@ -13,10 +13,12 @@ In about five minutes, you'll have pogi running and one call made on each cloud.
 pogi start
 ```
 
-In a terminal, this opens the terminal screen (the TUI). It shows calls, resources, chaos rules and snapshots. Without a terminal, or with `--headless`, pogi prints plain logs instead. It is ready when the last line says `Ready.`:
+In a terminal, this opens pogi's terminal screen (the TUI). It shows calls, resources, chaos rules and snapshots. pogi is ready when the status line at the top says `● ready`. Leave it running.
 
-```text title="Output"
-pogi 0.2.0  ·  355 services  ·  data ~/.pogi
+With `--headless`, or with no terminal (as in CI), pogi prints plain logs instead, and the last line says `Ready.`:
+
+```text title="Output (with --headless)"
+pogi 0.3.0  ·  355 services  ·  data ~/.pogi
   endpoint  http://127.0.0.1:7644
   console   http://127.0.0.1:7644/_pogi/
   env       eval "$(pogi env)"

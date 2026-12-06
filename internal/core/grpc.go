@@ -41,7 +41,7 @@ func (h *Hub) grpcCtx(fullMethod string) *Ctx {
 func (h *Hub) grpcLog(c *Ctx, start time.Time, req, resp any, err error) {
 	code := status.Code(err)
 	e := Entry{Time: start, Cloud: c.Cloud, Service: c.Service, Op: c.Op, Method: "gRPC", Path: c.Op, Status: grpcHTTP[code],
-		Ms: float64(time.Since(start).Microseconds()) / 1000, Account: c.Account, Chaos: c.Chaos, Principal: c.Principal, IAM: c.IAM,
+		Ms: float64(time.Since(start).Microseconds()) / 1000, Account: c.Account, Chaos: c.Chaos, Principal: c.Principal, IAM: c.IAM, IAMAccount: c.iamAccount(),
 		ReqBody: protoPreview(req), RespBody: protoPreview(resp)}
 	if e.Status == 0 {
 		e.Status = 500

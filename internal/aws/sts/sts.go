@@ -90,26 +90,73 @@ func (s *Service) issue(id core.Identity, seconds int) (credentials, error) {
 	return cr, nil
 }
 
-// roleSource is the iam service: whether a role exists in an account.
+// roleSource is the iam service: the roles of an account, and what a session may carry.
 type roleSource interface {
 	RoleExists(account, name string) bool
+	// RoleTrust is the role's trust policy and its MaxSessionDuration (seconds).
+	RoleTrust(account, name string) (trust string, maxSession int, ok bool)
+	// SessionPolicies checks an inline session policy and resolves managed ones to documents.
+	SessionPolicies(inline string, arns []string) ([]string, error)
+	// CheckFederated decides AssumeRoleWithWebIdentity and AssumeRoleWithSAML against the role's trust policy.
+	CheckFederated(c *core.Ctx, roleArn string, providers []string, keys map[string]string) *core.Error
 }
 
-// tokenExpired reads the exp claim of a web identity token (a JWT). pogi does
-// not check the signature; a token it cannot read has no expiry to check.
-func tokenExpired(token string) bool {
+// policyArn is one managed policy of a session (PolicyArns.member.N.arn).
+type policyArn struct {
+	Arn string `query:"arn"`
+}
+
+// tokenClaims reads the claims of a web identity token (a JWT). pogi does not check the signature; a token
+// it cannot read has no claims.
+func tokenClaims(token string) map[string]any {
 	parts := strings.Split(token, ".")
 	if len(parts) < 2 {
-		return false
+		return nil
 	}
 	b, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
 	if err != nil {
-		return false
+		return nil
 	}
-	var claims struct {
-		Exp float64 `json:"exp"`
+	var claims map[string]any
+	json.Unmarshal(b, &claims)
+	return claims
+}
+
+// tokenExpired reads the exp claim of a web identity token. A token with no expiry to read has not expired.
+func tokenExpired(token string) bool {
+	exp, _ := tokenClaims(token)["exp"].(float64)
+	return exp > 0 && time.Now().Unix() >= int64(exp)
+}
+
+// federation is the identity provider of a web identity token and the condition keys its claims give a trust
+// policy: <provider>:aud, :sub and :amr. The provider is the token's issuer without "https://", which is also
+// the end of the OIDC provider ARN a trust policy names.
+func federation(in *assumeRoleInput) (providers []string, keys map[string]string) {
+	keys = map[string]string{}
+	if in.PrincipalArn != "" { // SAML
+		return []string{in.PrincipalArn}, keys
 	}
-	return json.Unmarshal(b, &claims) == nil && claims.Exp > 0 && time.Now().Unix() >= int64(claims.Exp)
+	claims := tokenClaims(in.WebIdentityToken)
+	iss, _ := claims["iss"].(string)
+	provider := strings.TrimPrefix(strings.TrimPrefix(iss, "https://"), "http://")
+	if in.ProviderId != "" {
+		provider = in.ProviderId
+	}
+	if provider == "" {
+		return nil, keys
+	}
+	for _, k := range []string{"aud", "sub", "amr"} {
+		switch v := claims[k].(type) {
+		case string:
+			keys[strings.ToLower(provider+":"+k)] = v
+		case []any:
+			if len(v) > 0 {
+				keys[strings.ToLower(provider+":"+k)], _ = v[0].(string)
+			}
+		}
+	}
+	keys["aws:federatedprovider"] = provider
+	return []string{provider}, keys
 }
 
 type assumeRoleInput struct {
@@ -118,6 +165,9 @@ type assumeRoleInput struct {
 	DurationSeconds  int
 	ProviderId       string
 	WebIdentityToken string
+	PrincipalArn     string // AssumeRoleWithSAML: the SAML provider
+	Policy           string // session policy
+	PolicyArns       []policyArn
 }
 
 func (s *Service) assumeRole(c *core.Ctx, in *assumeRoleInput) (any, error) {
@@ -126,11 +176,37 @@ func (s *Service) assumeRole(c *core.Ctx, in *assumeRoleInput) (any, error) {
 		return nil, core.Errorf(400, "ValidationError", "%q is not a valid role ARN", in.RoleArn)
 	}
 	role := res[strings.LastIndex(res, "/")+1:]
-	if iam, ok := s.hub.Service("iam").(roleSource); ok && !iam.RoleExists(account, role) {
-		return nil, core.Errorf(403, "AccessDenied", "User: %s is not authorized to perform: sts:AssumeRole on resource: %s", c.Principal, in.RoleArn)
+	iam, _ := s.hub.Service("iam").(roleSource)
+	var maxSession int
+	if iam != nil {
+		var found bool
+		if _, maxSession, found = iam.RoleTrust(account, role); !found {
+			return nil, core.Errorf(403, "AccessDenied", "User: %s is not authorized to perform: sts:AssumeRole on resource: %s", c.Principal, in.RoleArn)
+		}
+	}
+	// AWS checks the duration whoever asks and whatever the policies say, so this runs in every IAM mode.
+	if maxSession > 0 && in.DurationSeconds > maxSession {
+		return nil, core.Errorf(400, "ValidationError", "The requested DurationSeconds exceeds the MaxSessionDuration set for this role.")
 	}
 	if c.Op == "AssumeRoleWithWebIdentity" && tokenExpired(in.WebIdentityToken) {
 		return nil, core.Errorf(400, "ExpiredTokenException", "Token expired: the web identity token is past its exp time.")
+	}
+	if iam != nil && c.Op != "AssumeRole" { // signed AssumeRole calls were checked by the IAM hook, which can see the caller
+		providers, keys := federation(in)
+		if e := iam.CheckFederated(c, in.RoleArn, providers, keys); e != nil {
+			return nil, e
+		}
+	}
+	var sessionPolicies []string
+	if iam != nil && (in.Policy != "" || len(in.PolicyArns) > 0) {
+		var arns []string
+		for _, p := range in.PolicyArns {
+			arns = append(arns, p.Arn)
+		}
+		var err error
+		if sessionPolicies, err = iam.SessionPolicies(in.Policy, arns); err != nil {
+			return nil, err
+		}
 	}
 	session := in.RoleSessionName
 	if session == "" {
@@ -138,7 +214,7 @@ func (s *Service) assumeRole(c *core.Ctx, in *assumeRoleInput) (any, error) {
 	}
 	roleID := "AROA" + core.RandString(17, core.UpperNum)
 	arn := core.GlobalARN("sts", c.Region, account, "assumed-role/"+role+"/"+session)
-	cr, err := s.issue(core.Identity{Account: account, ARN: arn, UserID: roleID + ":" + session}, in.DurationSeconds)
+	cr, err := s.issue(core.Identity{Account: account, ARN: arn, UserID: roleID + ":" + session, Session: sessionPolicies}, in.DurationSeconds)
 	if err != nil {
 		return nil, err
 	}
@@ -165,10 +241,24 @@ func (s *Service) getSessionToken(c *core.Ctx, in *struct{ DurationSeconds int }
 func (s *Service) getFederationToken(c *core.Ctx, in *struct {
 	Name            string
 	DurationSeconds int
+	Policy          string
+	PolicyArns      []policyArn
 }) (any, error) {
 	arn := c.GlobalARN("sts", "federated-user/"+in.Name)
 	id := c.Account + ":" + in.Name
-	cr, err := s.issue(core.Identity{Account: c.Account, ARN: arn, UserID: id}, in.DurationSeconds)
+	var session []string
+	if iam, ok := s.hub.Service("iam").(roleSource); ok && (in.Policy != "" || len(in.PolicyArns) > 0) {
+		var arns []string
+		for _, p := range in.PolicyArns {
+			arns = append(arns, p.Arn)
+		}
+		var err error
+		if session, err = iam.SessionPolicies(in.Policy, arns); err != nil {
+			return nil, err
+		}
+	}
+	// The federated user acts with the rights of the user who asked, cut down to the session policies.
+	cr, err := s.issue(core.Identity{Account: c.Account, ARN: arn, UserID: id, Session: session, Parent: c.Principal}, in.DurationSeconds)
 	if err != nil {
 		return nil, err
 	}
@@ -187,4 +277,63 @@ func (s *Service) getAccessKeyInfo(c *core.Ctx, in *struct{ AccessKeyId string }
 
 func (s *Service) decode(c *core.Ctx, in *struct{ EncodedMessage string }) (any, error) {
 	return map[string]string{"DecodedMessage": `{"allowed":true,"explicitDeny":false,"matchedStatements":{"items":[]},"failures":{"items":[]},"context":{}}`}, nil
+}
+
+// userKeys is the iam service: a user's access key.
+type userKeys interface {
+	UserKey(account, user string) (akid, secret string, made bool, err error)
+}
+
+// Credentials makes the credentials of one identity of an account for pogi's account center. as is "" for the
+// account's root (its id is the access key), user:NAME for one of that user's access keys (made when it has
+// none), or role:NAME for temporary credentials from AssumeRole, which end after an hour. A key or session made
+// here is logged as a console write in the account.
+func (s *Service) Credentials(a core.Account, as string) (core.Credentials, error) {
+	kind, name, _ := strings.Cut(as, ":")
+	var akid, secret, token string
+	var exp *time.Time
+	start := time.Now()
+	logw := func(service, op, target string, err error) {
+		s.hub.LogConsole(a.ID, service, op, target, time.Since(start), err)
+	}
+	switch {
+	case as == "":
+		akid, secret = a.ID, "test"
+	case kind == "user" && name != "":
+		iam, ok := s.hub.Service("iam").(userKeys)
+		if !ok {
+			return core.Credentials{}, core.Errorf(501, "ServiceNotEnabled", "the iam service is off")
+		}
+		k, sec, made, err := iam.UserKey(a.ID, name)
+		if made {
+			logw("iam", "CreateAccessKey", "user/"+name, err)
+		}
+		if err != nil {
+			return core.Credentials{}, err
+		}
+		akid, secret = k, sec
+	case kind == "role" && name != "":
+		if iam, ok := s.hub.Service("iam").(roleSource); ok && !iam.RoleExists(a.ID, name) {
+			return core.Credentials{}, core.Errorf(404, "NoSuchEntity", "The role with name %s cannot be found in account %s.", name, a.ID)
+		}
+		session := "pogi-console"
+		id := core.Identity{Account: a.ID, ARN: core.GlobalARN("sts", s.hub.Cfg.Region, a.ID, "assumed-role/"+name+"/"+session), UserID: "AROA" + core.RandString(17, core.UpperNum) + ":" + session}
+		cr, err := s.issue(id, 3600)
+		logw("sts", "AssumeRole", "role/"+name, err)
+		if err != nil {
+			return core.Credentials{}, err
+		}
+		akid, secret, token, exp = cr.AccessKeyId, cr.SecretAccessKey, cr.SessionToken, &cr.Expiration
+	default:
+		return core.Credentials{}, core.Errorf(400, "ValidationError", "as must be empty (the account's root), user:NAME or role:NAME")
+	}
+	lines := []string{"AWS_ACCESS_KEY_ID=" + akid, "AWS_SECRET_ACCESS_KEY=" + secret}
+	if token != "" {
+		lines = append(lines, "AWS_SESSION_TOKEN="+token)
+	}
+	out := core.Credentials{Env: map[string][]string{"aws": lines, "terraform": lines}, Expires: exp} // Terraform's AWS provider reads the same variables
+	if exp != nil {
+		out.Note = "These credentials expire at " + exp.Format(time.RFC3339) + ". Ask again for new ones."
+	}
+	return out, nil
 }

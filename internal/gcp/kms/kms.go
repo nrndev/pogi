@@ -34,6 +34,7 @@ import (
 	"cloud.google.com/go/kms/apiv1/kmspb"
 	"github.com/nrndev/pogi/internal/core"
 	"github.com/nrndev/pogi/internal/gcp/gapi"
+	"github.com/nrndev/pogi/internal/gcp/iamcond"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -1058,6 +1059,9 @@ func (s *Service) GetIamPolicy(_ context.Context, req *iampb.GetIamPolicyRequest
 func (s *Service) SetIamPolicy(_ context.Context, req *iampb.SetIamPolicyRequest) (*iampb.Policy, error) {
 	if req.Policy == nil {
 		return nil, gapi.Invalid("policy is required.")
+	}
+	if err := iamcond.Validate(req.Policy); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

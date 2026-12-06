@@ -153,3 +153,42 @@ func TestOfficialClient(t *testing.T) {
 		t.Fatal("deleting a non-empty bucket must fail")
 	}
 }
+
+// A bucket made with no project belongs to the default project, and a name another project owns is refused
+// with the message Google gives, not "you already own it".
+func TestBucketProjects(t *testing.T) {
+	_, url := core.ServeTest(t, func(h *core.Hub) core.Service { return storage.New(h) })
+	t.Setenv("STORAGE_EMULATOR_HOST", url)
+	client := must(gcs.NewClient(ctx))
+	defer client.Close()
+	names := func(project string) (out []string) {
+		it := client.Buckets(ctx, project)
+		for b, err := it.Next(); err != iterator.Done; b, err = it.Next() {
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, b.Name)
+		}
+		return out
+	}
+	must(http.Post(url+"/storage/v1/b", "application/json", strings.NewReader(`{"name":"no-project"}`))) // no ?project=
+	if err := client.Bucket("in-a").Create(ctx, "project-a", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := names("project-b"); len(got) != 0 {
+		t.Errorf("project-b lists %v", got)
+	}
+	if got := names("project-a"); len(got) != 1 || got[0] != "in-a" {
+		t.Errorf("project-a lists %v", got)
+	}
+	if got := names(core.DefaultProject); len(got) != 1 || got[0] != "no-project" {
+		t.Errorf("the default project lists %v", got)
+	}
+	err := client.Bucket("in-a").Create(ctx, "project-b", nil)
+	if err == nil || strings.Contains(err.Error(), "already own") || !strings.Contains(err.Error(), "not available") {
+		t.Errorf("another project's name: %v", err)
+	}
+	if err := client.Bucket("in-a").Create(ctx, "project-a", nil); err == nil || !strings.Contains(err.Error(), "already own") {
+		t.Errorf("own name again: %v", err)
+	}
+}

@@ -22,15 +22,15 @@ The console is a web page that pogi serves itself. Open it in a browser on your 
 
 Press `⌘K` (or `Ctrl+K`) on any page to search services, resources and actions. A cloud picker at the top narrows every page to AWS, Google Cloud or Azure. The sidebar lists the main pages (Home, Activity, Flows, Services and Map), the services that are in use, your pinned services and the tools. The sidebar footer, Home and the Services page show how many services pogi covers, counted as products (the same count as the README). They also show how many have real behavior and how many are Thin.
 
-### Service icons
+## Service icons
 
 Each service has an icon: the cloud provider's own icon for it, or, when the provider has none for that service, its category icon (Google Cloud) or one of pogi's plain glyphs. Icons show in the sidebar (in the collapsed sidebar the icon replaces the name, and the name is the tooltip), in the header of each service page, in `⌘K` results and on [Map](#map) nodes. A small colored dot on the icon marks the cloud. The Services page and Home tiles show no icons. The icons are not under pogi's MIT license: see [Third-party icons](https://github.com/nrndev/pogi#third-party-icons).
 
-### In use
+## In use
 
 A service is "in use" when it has had a call, or when it holds more resources than it started with. A service you fill only from the console shows up too. The built-in defaults (the default resource group, project and users) do not count.
 
-### Deep, Core and Thin
+## Deep, Core and Thin
 
 Every service carries one of three badges. Hover a badge to read what it means, or see [Coverage](coverage.md).
 
@@ -107,15 +107,15 @@ Shows your resources as boxes, grouped by cloud, with a line for each connection
 Click a service under "In use" to browse its resources in tables. Create resources from a form. Every create form has a CLI mirror, which shows the matching command so you can repeat the action in a script.
 
 - **Google forms:** the fields the URL needs (such as `parent`) come first. A `locations/*` part is filled with `us-central1`, so `parent` is complete: `projects/pogi/locations/us-central1`. A part you must name yourself (a key ring) stays empty.
-- **Scope:** the pill in the top bar says where the console looks and creates. Click it to change the values. Pick a value from the list or type one. `*` shows everything, and creates then use the default.
+- **Scope:** the pill in the top bar says where the console looks and creates. Click it to change the values. AWS's account, Google Cloud's project and Azure's subscription and resource group are text fields with a list of what pogi holds. The regions and locations are menus. `*` ("All locations") shows everything, and creates then use the default.
 
   | Cloud | Fields | Shown at first | New resources go to, when the field is `*` |
   |---|---|---|---|
   | AWS | Account, Region | `000000000000`, the server's region | the same |
-  | Google Cloud | Project, Location | project `pogi`, every location | location `us-central1` |
-  | Azure | Subscription, Resource group, Location | the default subscription, every group and location | group `pogi`, location `eastus` |
+  | Google Cloud | Project, Location | project `pogi`, the default region (`--gcp-region`, `us-central1`) | the same |
+  | Azure | Subscription, Resource group, Location | the default subscription, every group, the default location (`--azure-location`, `eastus`) | group `pogi`, the default location |
 
-  The lists hold every value pogi has, with a resource count. **Reset to defaults** clears all of them. A resource whose location is `global` shows in every location, and picking a region (`us-central1`) also shows its zones (`us-central1-a`). With one cloud picked, the pill shows its full scope ("Google Cloud · pogi · all locations"). With All clouds, it says "All clouds", plus "· N filters" when a value is not the default. Home names the scope of each cloud in use.
+  The Location menu holds every region pogi lists, "All locations" and, for Google Cloud, `global` and the multi-regions `US`, `EU` and `ASIA`. The other lists hold every value pogi has, with a resource count. **Reset to defaults** goes back to the default region and clears the rest. A resource whose location is `global` shows in every location. Picking a region (`us-central1`) also shows its zones (`us-central1-a`), and a multi-region holds its regions: a `US` bucket shows under every `us-*` region, `EU` under `europe-*` and `ASIA` under `asia-*`. A table that has no Location column (Service Bus queues, for example) shows its rows whatever the location. With one cloud picked, the pill shows its full scope ("Google Cloud · pogi · us-central1"). With All clouds, it says "All clouds", plus "· N filters" when a value is not the default. Home names the scope of each cloud in use.
 - **Hidden rows:** above each table, the bar says what hides rows ("Showing pogi · us-central1 · 2 topics in other projects or locations") and offers a link to show them. The service's resource count says how many rows the scope hides.
 - **Form drawer:** the line above a create form says where the new resource goes, in its own cloud ("Kubernetes Engine · pogi · us-central1").
 - **Titles:** generated forms and menu items use sentence case: "Create cluster", "Create node pool".
@@ -169,7 +169,8 @@ The sidebar lists these under "Tools".
 | SQL editor | `/_pogi/sql` | Runs SQL against RDS, Cloud SQL and Azure databases. It runs statements inside the database's container, so it needs Docker. |
 | Logs | `/_pogi/logs` | Searches CloudWatch Logs (Logs Insights), Azure Monitor (KQL) and Cloud Logging. |
 | Secrets | `/_pogi/secrets` | Shows Secrets Manager, SSM, Secret Manager and Key Vault values. A value stays hidden until you reveal it. Every reveal is logged. |
-| IAM policy | `/_pogi/iam` | Records what each user and role calls, and writes the IAM policy (the rules for who may call what). See [Switch IAM modes](../how-to/switch-iam-modes.md). |
+| Accounts | `/_pogi/accounts` | Lists every AWS account, Google Cloud project and Azure subscription, and makes, renames and closes them. See [Accounts](#accounts). |
+| IAM | `/_pogi/iam` | One IAM center for each cloud: who exists, what each holds, what a request would get, what pogi decided, and the policy pogi writes from what each identity called. See [IAM center](#iam-center). |
 | Cost | `/_pogi/cost` | A rough monthly bill for what is running. See [Estimate cost](../how-to/estimate-cost.md). Its **Terraform** tab prices Terraform code: see [The Terraform page and tab](#the-terraform-page-and-tab). |
 | Inbox | `/_pogi/inbox` | Email, SMS and push messages your apps send through SES, SNS, Azure Email and Firebase Auth. pogi keeps them here instead of delivering them. |
 | Chaos | `/_pogi/chaos` | Adds and removes chaos rules (rules that make chosen calls fail or slow down). See [Inject chaos](../how-to/inject-chaos.md). |
@@ -177,6 +178,72 @@ The sidebar lists these under "Tools".
 | Connect | `/_pogi/connect` | Copy-ready snippets for your shell, the AWS CLI, Terraform, the SDKs, Google Cloud and Azure. |
 
 The console shows your calls only. Chaos rules never apply to the console itself.
+
+## Accounts
+
+`/_pogi/accounts` shows one table for each cloud: AWS accounts, Google Cloud projects and Azure subscriptions. The cloud switcher in the header shows or hides a table. Press `c` to create.
+
+| Column | What it shows |
+|---|---|
+| Name and ID | The name, and the ID. The scope's current account has a "Current" tag. |
+| Status | "Active", "Closed", or "In use, not created": a 12-digit key, a project in a URL or a subscription in a path that no one made. |
+| Resources | How many resources the account holds, counted the same way as the scope lists. |
+| IAM mode | "Default" follows the mode for all accounts (the switch on the IAM page). Off, Soft and Strict give this account its own mode. A change saves at once. |
+
+The "..." menu on a row has these actions:
+
+- **Rename** opens the account drawer at its name field. Only accounts made in pogi can be renamed, except AWS, which names any account.
+- **Use this account** sets the console's scope to the account, as the scope popover does, and goes to Home.
+- **Close** asks first, and says what happens on that cloud. AWS suspends the account, Google marks the project for deletion and Azure disables the subscription. Its calls are refused and its resources stay until a reset. Closed rows move to the bottom of their table.
+- **Undelete** (Google Cloud) and **Enable** (Azure) bring a closed account back. AWS has no reopen.
+
+The default account, project and subscription, an organization's management account, and rows that are only in use have no Close action.
+
+**Create** opens a drawer with one form for each cloud. It takes a name, and an optional email (AWS) or project ID (Google Cloud). An AWS create with no organization makes one first, with `000000000000` as the management account. A name or ID that is taken, or one in the wrong format, stays in the drawer as an error.
+
+Click a row to open its drawer. It shows:
+
+- the account's **identities**: AWS users and roles, Google Cloud service accounts, and Azure service principals (these belong to the tenant, so every subscription lists them);
+- its **resources by service**. A service name opens that service's page with the console switched to this account;
+- **credentials for this account**. Pick root (or the project or subscription itself) or one identity, and copy the lines for the AWS CLI, gcloud, the Azure CLI and Terraform. Picking an AWS user without an access key makes one, a role gets temporary credentials that show when they end, a Google Cloud service account gets a key file, and an Azure app gets a new client secret.
+
+Everything on the page is also in the admin API and the CLI: see [REST API](rest-api.md#accounts) and [`pogi accounts`](cli.md#pogi-accounts-list-create-and-close-accounts).
+
+## IAM center
+
+`/_pogi/iam?c=aws|gcp|azure&tab=...`
+
+One page for each cloud, with five tabs. A tab is a link (`?tab=`), drawn on the server, so the bar works from the keyboard and without JavaScript. Every tab follows the console's account scope: the AWS account, Google Cloud project or Azure subscription picked in the scope popover. With the scope on "all", a tab shows every account, and a new identity goes to the cloud's default one. The **Default for all accounts** switch at the top sets the IAM mode, as on the [Accounts](#accounts) page. With the cloud picker on All clouds, a cloud bar above the tabs picks the cloud.
+
+| Tab | `tab=` | What it does |
+|---|---|---|
+| Identities | `identities` (the default) | Lists the identities of the scoped account: kind, name (and the ARN on AWS) and when each was made. Google keeps no creation time, so its column is empty. Make and delete identities. A delete asks first. Pick a name to see its keys, or an Azure group's members. |
+| Access | `access` | What the picked identity holds, and attach and detach. |
+| Simulate | `simulate` | Asks whether a request would be allowed, and shows allow or deny, the reason and what decided it. |
+| Decisions | `decisions` | The allow and would-deny log of the scoped account, newest first, 25 to a page (`page=`), up to 1000 entries. |
+| Record and generate | `generate` | What each identity called, whether strict mode would deny it, and the least-privilege policy that follows. Attach, undo, download and restart recording are here. See [Switch IAM modes](../how-to/switch-iam-modes.md). |
+
+**What you can make on the Identities tab**
+
+| Cloud | Identities | Keys and secrets |
+|---|---|---|
+| AWS | Users, groups, and roles (the trust policy box starts out trusting the account) | An access key for a user |
+| Google Cloud | Service accounts, and users (these belong to no project: pogi keeps one directory) | A key file for a service account |
+| Azure | Users, groups (add and remove members), and service principals | A client secret, made with the service principal |
+
+A new key or secret is shown once, with a copy button, on the page that answers the form. It is never in a URL or in Activity's request or response preview, and a reload does not show it again. The calls go to each cloud's own API inside pogi, so what you make is what the CLIs would make. When the cloud refuses, its own error shows on the page: an empty name, a trust policy that is not JSON, an unknown role, or AWS's `DeleteConflict` for a user that still has a key. Writes to a closed account are refused with the cloud's error.
+
+**Access.** The table shows what the identity holds:
+
+| Cloud | Held | Attach and detach |
+|---|---|---|
+| AWS | Managed and inline policies, those of the user's groups, and the permissions boundary | A managed policy, by ARN |
+| Google Cloud | The bindings of the project's policy, with their conditions | A binding: a role, and an optional condition. An unknown role is refused |
+| Azure | Role assignments, including those that come through a group | A role at a scope in the subscription. Assignments through a group are removed on the group |
+
+**Simulate.** The form takes an identity, an action, a resource and the context: condition keys on AWS (one `key=value` per line), a time on Google Cloud (RFC 3339), and "a data action" on Azure. It is a `GET` form, so the address holds the question and a result can be reloaded or shared. It never changes anything. It uses the same check as enforcement.
+
+Everything the tabs read is also in the [REST API](rest-api.md#iam) and [`pogi iam`](cli.md#pogi-iam-see-and-test-iam-on-every-cloud).
 
 ## The Terraform page and tab
 
@@ -216,7 +283,7 @@ pogi checks every file name (relative, no `..`) and the [limits](terraform-cost.
 
 These are the requests behind the buttons on the IAM page. They are HTML forms, not JSON: send the fields as `application/x-www-form-urlencoded`. They are not part of the [REST API](rest-api.md), and they may change between releases.
 
-Every `POST` returns `303` with no body. A failed action redirects to an address with `err=` in it, so check the `Location` header. These calls follow the [same-origin rule](rest-api.md#same-origin-rule).
+Every `POST` returns `303` with no body, except creating a key or secret on the identity form, which answers `200` with the page that shows it once. A failed action redirects to an address with `err=` in it, so check the `Location` header. These calls follow the [same-origin rule](rest-api.md#same-origin-rule).
 
 | Method and path | Fields | What it does |
 |---|---|---|
@@ -229,6 +296,8 @@ Every `POST` returns `303` with no body. A failed action redirects to an address
 | `POST /_pogi/iam/gcp/attach` | `principal`, `role=custom` | Adds the role bindings to the project. |
 | `POST /_pogi/iam/gcp/undo` | `u`, `principal` | Undoes an attach. `u` is in the attach redirect. |
 | `POST /_pogi/iam/gcp/restart` | `principal` | Clears what is recorded. |
+| `POST /_pogi/iam/identity` | `c`: `aws`, `gcp` or `azure`. `op`, and its fields: `create-user` (`name`; Google: `email`; Azure: `upn`, `display`), `create-group` (`name`), `create-role` (AWS: `name`, `trust`), `create-sa` (Google: `name`, `display`), `create-sp` (Azure: `name`), `create-key` (`id`), `delete` (`id`), `delete-key` (`id`, `key`), `add-member` and `remove-member` (Azure: `id`, `member`) | Makes or deletes an identity or a key in the console's account, project or subscription. `id` is the ARN, the Google member (`user:…`, `serviceAccount:…`) or the Azure object ID. |
+| `POST /_pogi/iam/grant` | `c`, `op`: `attach` or `detach`, `id`, and `role` (an AWS policy ARN, a Google role, an Azure role name), `condition` (Google), `scope` (Azure), `arn` (to detach: the AWS policy ARN or the Azure assignment ID) | Attaches or detaches access. |
 | `GET /_pogi/iam/azure/policy` | `principal`. `fmt=cli`. | Returns the custom role as JSON, or as Azure CLI commands. |
 | `POST /_pogi/iam/azure/attach` | `principal` | Creates the custom role and assigns it. |
 | `POST /_pogi/iam/azure/undo` | `principal`, `role`, `roleid`, `assignment`, `scope`, `existed` | Undoes an attach. The attach redirect carries these values. |

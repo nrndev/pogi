@@ -29,6 +29,8 @@ When the same setting comes from more than one place, the first of these wins:
 | `--persist` | `POGI_PERSIST=1` (or `true`), `PERSISTENCE=1` | off | Load and save state in the data folder. Same as `--storage hybrid`. |
 | `--storage` | `POGI_STORAGE` | `memory` | `memory`, `hybrid`, `persistent` or `wal`. See [Storage modes](#storage-modes). |
 | `--region` | `POGI_REGION`, `DEFAULT_REGION` | `us-east-1` | Default AWS region. The partition follows it (`cn-*`, `us-gov-*`). |
+| `--gcp-region` | `POGI_GCP_REGION` | `us-central1` | Default Google Cloud region. It must be one of the regions pogi lists (the same list the console's Location menu shows). |
+| `--azure-location` | `POGI_AZURE_LOCATION` | `eastus` | Default Azure location, from the locations pogi lists. |
 | `--lambda` | `POGI_LAMBDA` | `auto` | Lambda executor: `auto`, `native` or `docker`. |
 | `--iam` | `POGI_IAM` | `off` | IAM (the rules for who may call what) enforcement: `off`, `soft` or `strict`. See [Switch IAM modes](../how-to/switch-iam-modes.md). |
 | `--validate-signatures` | `POGI_VALIDATE_SIGNATURES` | off | Reject requests whose SigV4 signature (the way AWS signs requests) is wrong. |
@@ -84,7 +86,7 @@ Top-level keys:
 | Key | What it holds |
 |---|---|
 | `version` | The format of the file. Use `1`. |
-| `server` | `port`, `host`, `region`, `hostname`, `tls` (`cert`, `key`), `cors` (`origins`, `headers`), `allowExternal`, `maxUploadMB`. |
+| `server` | `port`, `host`, `region`, `gcpRegion`, `azureLocation`, `hostname`, `tls` (`cert`, `key`), `cors` (`origins`, `headers`), `allowExternal`, `maxUploadMB`. |
 | `services` | `enable` and `disable`: clouds (`aws`, `gcp`, `azure`), service names or `all`. |
 | `storage` | `mode`, `dir`, `flushInterval` (for `hybrid`), `services` (a mode per service). |
 | `iam` | `mode` and `validateSignatures`. |
@@ -93,7 +95,8 @@ Top-level keys:
 | `ai` | `endpoint`, `apiKey`, `models` and `timeout`: an OpenAI-compatible endpoint (Ollama, LM Studio) for Bedrock and the language services. Without one they return canned answers. `timeout` (for example `5m`, the default) is the longest one model call may take; a call also ends when the client that asked for it leaves. |
 | `email` | `smtpPort` and `relay`. |
 | `chaos` | A list of chaos rules (rules that make chosen calls fail or slow down). See [Inject chaos](../how-to/inject-chaos.md). |
-| `identities` | IAM users and roles. |
+| `accounts` | AWS accounts, Google Cloud projects and Azure subscriptions, each with an optional IAM mode. See [Accounts and identities](#accounts-and-identities). |
+| `identities` | IAM users and roles, Google Cloud service accounts and Azure service principals. |
 | `resources` | Resources to create at startup. |
 | `stacks` | CloudFormation stacks to deploy at startup. |
 
@@ -118,9 +121,52 @@ resources:
 chaos: [{name: flaky-sqs, service: sqs, op: SendMessage, rate: 0.1, status: 500}]
 ```
 
+Identities, resources and stacks are created in the default AWS account, `000000000000`. To use another, give an IAM user, an IAM role, a `typed` resource or a stack an `account:` of 12 digits:
+
+```yaml title="pogi.yaml"
+identities:
+  aws:
+    users: [{name: dev, account: "111111111111", accessKey: AKIADEV0000000000001, secretKey: devsecret}]
+stacks: [{name: app, template: app.yaml, account: "222222222222"}]
+```
+
+A `typed` resource or a stack also takes a `region`. The friendly `aws` entries under `resources` always go to the default account. See [Use several accounts](../how-to/use-several-accounts.md).
+
 Identities, resources and stacks are created before `Ready.` (so `pogi wait` returns after them) and again after every `pogi reset`. Anything that already exists is left alone. Users can also have `inline` policies and `groups`, and roles have `trust` and `policies`. The `typed` form takes a CloudFormation resource type and its properties. A stack has a `name`, a `template` path (relative to the file) and `parameters`.
 
 In Go tests, `cfg, _ := pogi.LoadConfig("testdata/pogi.yaml")` and `pogi.Start(t, cfg)` do the same.
+
+## Accounts and identities
+
+`accounts` declares the AWS accounts, Google Cloud projects and Azure subscriptions pogi makes at every start. A team checks the file in and everyone gets the same setup. Each cloud has a list:
+
+```yaml title="pogi.yaml"
+accounts:
+  aws:
+    - {id: "111111111111", name: dev, iam: strict}
+    - {id: "222222222222", name: stage}
+  gcp:
+    - {id: shop-backend, name: Shop Backend, iam: soft}
+  azure:
+    - {name: Platform, iam: off}
+identities:
+  gcp:
+    serviceAccounts: [{name: worker, project: shop-backend}]
+  azure:
+    servicePrincipals: [{name: ci, secret: "${CI_SECRET}"}]
+```
+
+| Key | Meaning |
+|---|---|
+| `id` | AWS: the 12-digit account id (required). Google Cloud: the project id (required). Azure: the subscription GUID. Without one, pogi makes the GUID from the name, so it is the same at every start. |
+| `name` | The name. It defaults to the id. Azure needs one. |
+| `iam` | The account's own IAM mode: `off`, `soft`, `strict`, or `default` for the global mode. |
+
+Accounts are made the way `pogi accounts create` makes them: through Organizations (which makes an organization first when there is none), Resource Manager and a subscription alias. An account that exists is left as it is, and its IAM mode is set again from the file, so the file decides it. They come back after `pogi reset`, and a closed account is open again.
+
+`identities.gcp.serviceAccounts` makes a service account in a project (`project` defaults to `pogi`). `identities.gcp.users` is a list of emails such as `alice@example.com`: users that `pogi env --account P --as EMAIL` can sign in. A bad email or a repeat is refused with the line. `identities.azure.servicePrincipals` makes an app and its service principal, with the client secret you give; `appId` is its client id, made from the name when you leave it out. Put the secret in a `${VAR}`, not in the file. The AWS users and roles above are in the same `identities` section.
+
+`pogi config validate` checks the lists and names the line: an id in the wrong format, an unknown mode, and an id or name that appears twice.
 
 ## Storage modes
 

@@ -1,6 +1,6 @@
 ---
 title: See what a plan changes
-description: "Read the Terraform page in the console, or draw it from the command line: resources, what depends on what, and what a plan creates, updates, replaces or deletes."
+description: "Read the Terraform page in the console or draw it from the command line: resources, dependencies and what a plan changes."
 ---
 
 # See what a plan changes

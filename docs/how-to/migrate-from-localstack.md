@@ -5,15 +5,30 @@ description: Move a LocalStack or floci setup to pogi, step by step.
 
 # Migrate from LocalStack
 
-pogi keeps LocalStack's health endpoint, init hooks and most of its variables, so many setups only need a new image or binary. Before you switch, check the [coverage reference](../reference/coverage.md) for each service you depend on.
+pogi keeps LocalStack's health endpoint, init hooks and many of its variables (some are renamed), so many setups only need a new image or binary. Before you switch, check the [coverage reference](../reference/coverage.md) for each service you depend on.
 
 ## 1. Start pogi
 
+Run the image, and leave it running:
+
 ```bash
-docker run --rm -p 127.0.0.1:7644:7644 -p 127.0.0.1:10000-10002:10000-10002 ghcr.io/nrndev/pogi   # or: brew install nrndev/tap/pogi && pogi
-eval "$(pogi env)"        # sets AWS_ENDPOINT_URL, test credentials, and the Google and Azure variables
-pogi wait                 # returns when pogi is ready
+docker run --rm -p 127.0.0.1:7644:7644 -p 127.0.0.1:10000-10002:10000-10002 ghcr.io/nrndev/pogi
 ```
+
+Or install the binary (see [Install pogi](install.md)) and run `pogi start`.
+
+In a second terminal, make one call:
+
+```bash
+export AWS_ENDPOINT_URL=http://localhost:7644 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1
+aws s3 mb s3://my-bucket
+```
+
+```text title="Output"
+make_bucket: my-bucket
+```
+
+With the pogi binary installed, `eval "$(pogi env)"` sets these and the Google Cloud and Azure settings too, and `pogi wait` returns when pogi is ready.
 
 ## 2. Point your SDKs and tools at pogi
 
@@ -23,7 +38,7 @@ The health, info and init endpoints keep their `/_localstack/...` paths. See [en
 
 ## 3. Swap the settings
 
-1. Replace LocalStack's environment variables with pogi's. pogi ignores any other LocalStack variable, without a warning. See [environment variables](../reference/localstack-mapping.md#environment-variables).
+1. Check LocalStack's environment variables against pogi's. Some work as they are and some are renamed. pogi ignores any other LocalStack variable, without a warning. See [environment variables](../reference/localstack-mapping.md#environment-variables).
 2. Replace the wrapper tools (`awslocal`, `tflocal`, `cdklocal`) and the `localstack` commands. See [the command-line tools](../reference/localstack-mapping.md#the-command-line-tools).
 3. Check host names if you use virtual-host style S3, API Gateway or Lambda URLs. See [host names](../reference/localstack-mapping.md#hostnames).
 

@@ -31,7 +31,7 @@ func init() {
 		m.HandleFunc("GET /_pogi/iam/gcp/snippet", ui.iamGCPDownload)
 	})
 	badgeFuncs = append(badgeFuncs, func(ui *UI, r *http.Request, b map[string]badge) {
-		mode := ui.iamMode()
+		mode := ui.iamModeIn(r, core.GCP)
 		if mode == "off" {
 			return
 		}
@@ -56,7 +56,7 @@ func init() {
 		for _, p := range giam.Recorded(ui.hub) {
 			for _, c := range p.WouldDeny() {
 				out = append(out, note{Time: c.Last, Kind: "warn", Icon: "lock", Title: "IAM would deny " + c.Perm,
-					Text: p.Member + " → " + giam.Short(c.Resource) + " · soft mode", Href: "/_pogi/iam?c=gcp&principal=" + url.QueryEscape(p.Member)})
+					Text: p.Member + " → " + giam.Short(c.Resource) + " · soft mode", Href: "/_pogi/iam?c=gcp&tab=generate&principal=" + url.QueryEscape(p.Member)})
 			}
 		}
 		slices.SortFunc(out, func(a, b note) int { return b.Time.Compare(a.Time) })
@@ -185,7 +185,7 @@ func (ui *UI) iamGCPAttachPage(w http.ResponseWriter, r *http.Request) {
 	want, role := r.URL.Query().Get("principal"), r.URL.Query().Get("role")
 	pl, diff, ok := giam.Preview(ui.hub, want, role == "custom")
 	if !ok {
-		back(w, r, "/_pogi/iam?c=gcp", fmt.Errorf("%s has no recorded calls", want))
+		back(w, r, "/_pogi/iam?c=gcp&tab=generate", fmt.Errorf("%s has no recorded calls", want))
 		return
 	}
 	ui.renderX(w, r, "iam-gcp-attach", "Attach to "+want, "iam", "IAM policy", iamGCPAttachData{want, role, pl.Gcloud(), diff})
@@ -215,5 +215,5 @@ func (ui *UI) iamGCPUndo(w http.ResponseWriter, r *http.Request) {
 
 func (ui *UI) iamGCPRestart(w http.ResponseWriter, r *http.Request) {
 	giam.Restart(ui.hub, r.FormValue("principal"))
-	done(w, r, "/_pogi/iam?c=gcp", "Recording cleared", nil)
+	done(w, r, "/_pogi/iam?c=gcp&tab=generate", "Recording cleared", nil)
 }

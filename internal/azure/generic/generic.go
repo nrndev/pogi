@@ -211,6 +211,10 @@ func (s *Service) Info() core.Info {
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }
 
+// Types lists the resource types this service serves (lower-cased), for the CLI coverage report
+// (scripts/cli-coverage). A type a hand-written Provider serves is not among them.
+func (s *Service) Types() []string { return core.SortedKeys(s.types) }
+
 func (s *Service) Save() ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

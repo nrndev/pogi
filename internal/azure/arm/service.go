@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nrndev/pogi/internal/config"
 	"github.com/nrndev/pogi/internal/core"
 )
 
@@ -24,9 +25,11 @@ type Service struct {
 }
 
 type state struct {
-	Subs    map[string]string         `json:"subs"`    // subscription id -> display name
-	Groups  map[string]map[string]any `json:"groups"`  // lower-cased group ID -> resource group
-	Generic map[string]map[string]any `json:"generic"` // lower-cased resource ID -> resource of a type without a Provider
+	Subs    map[string]string         `json:"subs"`               // subscription id -> display name
+	Made    map[string]bool           `json:"made,omitempty"`     // subscriptions made by an alias (the rest were only used)
+	Off     map[string]bool           `json:"disabled,omitempty"` // subscriptions that are cancelled (state Disabled)
+	Groups  map[string]map[string]any `json:"groups"`             // lower-cased group ID -> resource group
+	Generic map[string]map[string]any `json:"generic"`            // lower-cased resource ID -> resource of a type without a Provider
 }
 
 // New creates the Resource Manager. Provider resource types register with
@@ -36,6 +39,7 @@ func New(h *core.Hub) *Service {
 	s.Reset()
 	Register(h, s.roleDefinitions())
 	Register(h, Provider{Type: typDeployment + "/operationStatuses", Get: s.deploymentStatus})
+	Register(h, s.aliases())
 	return s
 }
 
@@ -302,9 +306,12 @@ func (s *Service) route(k *call) (int, any, error) {
 
 func (s *Service) subscription(k *call) (int, any, error) {
 	sub, rest := k.seg[1], k.seg[2:]
+	if len(rest) == 3 && strings.EqualFold(rest[0], "providers") && strings.EqualFold(rest[1], "Microsoft.Subscription") && k.r.Method == http.MethodPost {
+		return s.subscriptionAction(k, sub, strings.ToLower(rest[2]))
+	}
 	s.touch(sub)
 	if len(rest) == 0 {
-		return http.StatusOK, subscriptionObj(sub, s.subName(sub)), nil
+		return http.StatusOK, s.subscriptionDoc(sub), nil
 	}
 	switch strings.ToLower(rest[0]) {
 	case "locations":
@@ -370,9 +377,13 @@ func tenant() map[string]any {
 		"domains": []string{"pogi.onmicrosoft.com"}, "tenantCategory": "Home", "defaultDomain": "pogi.onmicrosoft.com", "tenantType": "AAD"}
 }
 
-func subscriptionObj(id, name string) map[string]any {
+func subscriptionObj(id, name string, off bool) map[string]any {
+	state := "Enabled"
+	if off {
+		state = "Disabled"
+	}
 	return map[string]any{"id": "/subscriptions/" + id, "authorizationSource": "RoleBased", "managedByTenants": []any{},
-		"subscriptionId": id, "tenantId": TenantID, "displayName": name, "state": "Enabled",
+		"subscriptionId": id, "tenantId": TenantID, "displayName": name, "state": state,
 		"subscriptionPolicies": map[string]any{"locationPlacementId": "Public_2014-09-01", "quotaId": "PayAsYouGo_2014-09-01", "spendingLimit": "Off"}}
 }
 
@@ -381,7 +392,7 @@ func (s *Service) subscriptions() []map[string]any {
 	defer s.mu.Unlock()
 	var out []map[string]any
 	for _, id := range core.SortedKeys(s.st.Subs) {
-		out = append(out, subscriptionObj(id, s.st.Subs[id]))
+		out = append(out, subscriptionObj(id, s.st.Subs[id], s.st.Off[id]))
 	}
 	return out
 }
@@ -401,11 +412,13 @@ func (s *Service) subName(sub string) string {
 	return s.st.Subs[sub]
 }
 
-var regions = [][2]string{{"eastus", "East US"}, {"eastus2", "East US 2"}, {"centralus", "Central US"}, {"westus", "West US"},
-	{"westus2", "West US 2"}, {"westus3", "West US 3"}, {"northeurope", "North Europe"}, {"westeurope", "West Europe"},
-	{"uksouth", "UK South"}, {"francecentral", "France Central"}, {"germanywestcentral", "Germany West Central"},
-	{"southeastasia", "Southeast Asia"}, {"japaneast", "Japan East"}, {"australiaeast", "Australia East"},
-	{"canadacentral", "Canada Central"}, {"brazilsouth", "Brazil South"}, {"centralindia", "Central India"}}
+func (s *Service) subscriptionDoc(sub string) map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return subscriptionObj(sub, s.st.Subs[sub], s.st.Off[sub])
+}
+
+var regions = config.AzureLocations
 
 func locations(sub string) []map[string]any {
 	out := make([]map[string]any, len(regions))
@@ -620,7 +633,7 @@ func (s *Service) Inventory(c *core.Ctx, subs []string) (resources, containers [
 			continue
 		}
 		resources = append(resources, s.allResources(c, ID{Subscription: sub})...)
-		containers = append(append(containers, subscriptionObj(sub, name)), s.listGroups(sub)...)
+		containers = append(append(containers, subscriptionObj(sub, name, s.st.Off[sub])), s.listGroups(sub)...)
 	}
 	return resources, containers
 }
@@ -641,8 +654,9 @@ func (s *Service) Reset() {
 	s.st = state{Subs: map[string]string{core.AzureSubscription: "pogi"}, Groups: map[string]map[string]any{}, Generic: map[string]map[string]any{}}
 	g := core.AzureResourceGroup // the group every other service's resources live in
 	s.st.Groups[groupKey(core.AzureSubscription, g)] = map[string]any{"id": "/subscriptions/" + core.AzureSubscription + "/resourceGroups/" + g,
-		"name": g, "type": "Microsoft.Resources/resourceGroups", "location": "eastus", "tags": map[string]any{}, "properties": map[string]any{"provisioningState": "Succeeded"}}
+		"name": g, "type": "Microsoft.Resources/resourceGroups", "location": s.h.Cfg.AzureLoc, "tags": map[string]any{}, "properties": map[string]any{"provisioningState": "Succeeded"}}
 	s.mu.Unlock()
+	s.syncClosed()
 }
 
 func (s *Service) Save() ([]byte, error) {
@@ -668,6 +682,7 @@ func (s *Service) Load(b []byte) error {
 	s.mu.Lock()
 	s.st = st
 	s.mu.Unlock()
+	s.syncClosed()
 	return nil
 }
 
@@ -684,10 +699,10 @@ func (s *Service) Resources() []core.Table {
 		id, _ := ParseID(str(g["id"]))
 		groups.Rows = append(groups.Rows, []string{str(g["name"]), str(g["location"]), id.Subscription})
 	}
-	res := core.Table{Name: "Resources", Columns: []string{"ID", "Type", "Name"}}
+	res := core.Table{Name: "Resources", Columns: []string{"ID", "Type", "Name", "Location"}}
 	for _, k := range core.SortedKeys(s.st.Generic) {
 		g := s.st.Generic[k]
-		res.Rows = append(res.Rows, []string{str(g["id"]), str(g["type"]), str(g["name"])})
+		res.Rows = append(res.Rows, []string{str(g["id"]), str(g["type"]), str(g["name"]), str(g["location"])})
 	}
 	return []core.Table{subs, groups, res}
 }
@@ -697,7 +712,7 @@ func (s *Service) Inspect(table, id string) any {
 	defer s.mu.Unlock()
 	switch table {
 	case "Subscriptions":
-		return subscriptionObj(id, s.st.Subs[id])
+		return subscriptionObj(id, s.st.Subs[id], s.st.Off[id])
 	case "Resource groups":
 		for _, g := range s.st.Groups {
 			if g["name"] == id {
@@ -708,4 +723,21 @@ func (s *Service) Inspect(table, id string) any {
 		return s.st.Generic[strings.ToLower(id)]
 	}
 	return nil
+}
+
+// Accounts lists the subscriptions, for the account center. A subscription is "created" when an alias made it;
+// one that a request only named, and the default, are in use.
+func (s *Service) Accounts() []core.Account {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []core.Account
+	for _, id := range core.SortedKeys(s.st.Subs) {
+		status := "active"
+		if s.st.Off[id] {
+			status = "closed"
+		}
+		out = append(out, core.Account{ID: strings.ToLower(id), Name: s.st.Subs[id], Status: status, Created: s.st.Made[id] || id == core.AzureSubscription,
+			Protected: id == core.AzureSubscription})
+	}
+	return out
 }

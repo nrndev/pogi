@@ -72,12 +72,14 @@
   addEventListener('pageshow', e => { if (e.persisted) [...held.keys()].forEach(unlock); }); // back button: the page comes from the cache
 
   // ---- pogi's confirm dialog: every hx-confirm uses it ----
-  const DANGER = /^(delete|remove|reset|clear|stop|terminate)\b/i;
+  const DANGER = /^(delete|remove|reset|clear|stop|terminate|close)\b/i;
   function ask(question, elt, go) {
     const dialog = document.getElementById('confirm'), ok = $('#confirm-ok', dialog);
     const verb = (question.match(DANGER) || [''])[0];
-    $('#confirm-title', dialog).textContent = question;
-    $('#confirm-msg', dialog).textContent = verb && !/undone/i.test(question) ? "This can't be undone." : '';
+    // a long question says its first sentence as the title and the rest below it
+    const cut = question.indexOf('? '), head = cut > 0 ? question.slice(0, cut + 1) : question, rest = cut > 0 ? question.slice(cut + 2) : '';
+    $('#confirm-title', dialog).textContent = head;
+    $('#confirm-msg', dialog).textContent = rest || (verb && !/undone/i.test(question) ? "This can't be undone." : '');
     ok.textContent = verb ? verb[0].toUpperCase() + verb.slice(1).toLowerCase() : 'Confirm';
     ok.className = 'btn ' + (verb ? 'danger solid' : 'primary');
     // a menu item is gone once the menu closes: focus goes back to the button that opened the menu

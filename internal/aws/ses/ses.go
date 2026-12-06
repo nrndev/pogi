@@ -1114,19 +1114,19 @@ func (s *Service) outboxHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ids := core.Table{Name: "Identities", Columns: []string{"Identity", "Type", "Region"}}
+	ids := core.Table{Name: "Identities", Columns: []string{"Identity", "Type", "Region", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Identities) {
 		i := s.st.Identities[k]
-		ids.Rows = append(ids.Rows, []string{i.Name, identityType(i), strings.Split(k, "/")[1]})
+		ids.Rows = append(ids.Rows, []string{i.Name, identityType(i), strings.Split(k, "/")[1], strings.Split(k, "/")[0]})
 	}
-	ts := core.Table{Name: "Templates", Columns: []string{"Name", "Subject", "Region"}}
+	ts := core.Table{Name: "Templates", Columns: []string{"Name", "Subject", "Region", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Templates) {
 		t := s.st.Templates[k]
-		ts.Rows = append(ts.Rows, []string{t.Name, t.Subject, strings.Split(k, "/")[1]})
+		ts.Rows = append(ts.Rows, []string{t.Name, t.Subject, strings.Split(k, "/")[1], strings.Split(k, "/")[0]})
 	}
-	ob := core.Table{Name: "Outbox", Columns: []string{"Id", "From", "To", "Subject", "Sent"}}
+	ob := core.Table{Name: "Outbox", Columns: []string{"Id", "From", "To", "Subject", "Sent", "Account"}}
 	for _, e := range slices.Backward(s.st.Outbox) {
-		ob.Rows = append(ob.Rows, []string{e.Id, e.Source, strings.Join(e.Destination.ToAddresses, ", "), e.Subject, e.Timestamp.Format(time.RFC3339)})
+		ob.Rows = append(ob.Rows, []string{e.Id, e.Source, strings.Join(e.Destination.ToAddresses, ", "), e.Subject, e.Timestamp.Format(time.RFC3339), e.Account})
 	}
 	return []core.Table{ids, ts, ob}
 }

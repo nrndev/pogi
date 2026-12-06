@@ -81,24 +81,24 @@ func TestScopeAllows(t *testing.T) {
 		{[]string{"Name", "Region", "Account"}, []string{"q", "us-east-1", "000000000000"}, true},
 		{[]string{"Name", "Region", "Account"}, []string{"q", "eu-west-1", "000000000000"}, false},
 		{[]string{"Name", "Region", "Account"}, []string{"q", "us-east-1", "111111111111"}, false},
-		{[]string{"Name", "Region"}, []string{"q", ""}, true}, // says nothing: stays
+		{[]string{"Name", "Region"}, []string{"q", ""}, false}, // no account: an account scope hides it
 		{[]string{"Id"}, []string{"arn:aws:sns:us-west-2:000000000000:t"}, false},
 		{[]string{"Id"}, []string{"arn:aws:sns:us-east-1:000000000000:t"}, true},
 		{[]string{"Id", "Name", "Region"}, []string{"000000000000/us-west-2/x", "x", "us-west-2"}, false},
 		{[]string{"Id"}, []string{"000000000000/us-east-1/x"}, true},
 		{[]string{"Name"}, []string{"projects/other/topics/t"}, false},
-		{[]string{"Name"}, []string{"projects/pogi/topics/t"}, true},
+		{[]string{"Name", "Account"}, []string{"projects/pogi/topics/t", "000000000000"}, true},
 		{[]string{"ID"}, []string{"/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/g"}, false},
 	} {
 		if got := sc.allows(c.cols, c.row); got != c.want {
 			t.Errorf("allows(%v, %v) = %v", c.cols, c.row, got)
 		}
 	}
-	if !(scope{all, all, all, all, all, all, all}).allows([]string{"Region"}, []string{"mars-1"}) {
+	if !(scope{all, all, all, all, all, all, all, "", ""}).allows([]string{"Region"}, []string{"mars-1"}) {
 		t.Error("* did not allow everything")
 	}
 	// an Azure storage account or a GCP region is not the switcher's AWS account or region
-	if aws := (scope{"000000000000", "us-east-1", all, all, all, all, all}); !aws.forCloud(core.Azure).allows([]string{"Account", "Region"}, []string{"mystore", "eastus"}) {
+	if aws := (scope{"000000000000", "us-east-1", all, all, all, all, all, "", ""}); !aws.forCloud(core.Azure).allows([]string{"Account", "Region"}, []string{"mystore", "eastus"}) {
 		t.Error("an Azure row was filtered by the AWS scope")
 	}
 }

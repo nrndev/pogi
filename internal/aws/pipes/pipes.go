@@ -526,10 +526,10 @@ func (s *Service) poll(k string, p Pipe, cur *cursor) {
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := core.Table{Name: "Pipes", Columns: []string{"Name", "Region", "State", "Source", "Enrichment", "Target", "Reason"}}
+	t := core.Table{Name: "Pipes", Columns: []string{"Name", "Region", "State", "Source", "Enrichment", "Target", "Reason", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Pipes) {
 		p := s.st.Pipes[k]
-		t.Rows = append(t.Rows, []string{p.Name, strings.Split(k, "/")[1], p.CurrentState, p.Source, p.Enrichment, p.Target, p.StateReason})
+		t.Rows = append(t.Rows, []string{p.Name, strings.Split(k, "/")[1], p.CurrentState, p.Source, p.Enrichment, p.Target, p.StateReason, strings.Split(k, "/")[0]})
 	}
 	return []core.Table{t}
 }

@@ -41,6 +41,16 @@ func (s Store) Get(id arm.ID) (map[string]any, bool) {
 	return Clone(r), ok
 }
 
+// LocationOf is the location of the top-level resource of type typ and name, or "" when there is none.
+func (s Store) LocationOf(typ, name string) string {
+	for k, r := range s {
+		if id, ok := arm.ParseID(k); ok && len(id.Types) == 1 && strings.EqualFold(id.Type(), typ) && strings.EqualFold(id.Name(), name) {
+			return Str(r, "location")
+		}
+	}
+	return ""
+}
+
 // Delete removes a resource and everything below it.
 func (s Store) Delete(id arm.ID) {
 	k := key(id)

@@ -45,7 +45,7 @@ func (c *console) azDo(method, path, host, token string, body any) (int, map[str
 func TestIAMAzurePage(t *testing.T) {
 	const rg = "/subscriptions/" + core.AzureSubscription + "/resourceGroups/" + core.AzureResourceGroup
 	c := start(t, "arm", "entra", "graph", "azblob")
-	want(t, c.get("/_pogi/iam?c=azure"), "No calls recorded yet", "Google Cloud", "Azure")
+	want(t, c.get("/_pogi/iam?tab=generate&c=azure"), "No calls recorded yet", "Google Cloud", "Azure")
 
 	st, mi := c.azDo("PUT", rg+"/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ci?api-version=2023-01-31", "", "", map[string]any{"location": "eastus"})
 	if st/100 != 2 {
@@ -67,11 +67,24 @@ func TestIAMAzurePage(t *testing.T) {
 	if st := blobs(); st != 403 {
 		t.Fatalf("strict mode let a role-less identity read blobs: %d", st)
 	}
-	page := c.get("/_pogi/iam?c=azure")
+	page := c.get("/_pogi/iam?tab=generate&c=azure")
 	want(t, page, "ci · managedIdentity", "containers/blobs/read", "would deny", ">data<", "Create and assign pogi-ci",
 		"Strict: calls without an allowing role assignment", "1 denied")
+	// the page follows the console's subscription: calls made in the default one are not another's
+	u, _ := url.Parse(c.base)
+	other := "11111111-1111-1111-1111-111111111111"
+	c.c.Jar.SetCookies(u, []*http.Cookie{{Name: "pogi-subscription", Value: other, Path: "/_pogi/"}})
+	wantNot(t, c.get("/_pogi/iam?tab=generate&c=azure"), "ci · managedIdentity")
+	// attach builds its role from the scoped subscription's calls only: none here, so nothing to attach
+	body, _ := c.post("/_pogi/iam/azure/attach", url.Values{"principal": {oid}})
+	want(t, body, `class="flash"`, "no recorded calls")
+	// on all subscriptions the preview is the same as before
+	c.c.Jar.SetCookies(u, []*http.Cookie{{Name: "pogi-subscription", Value: "*", Path: "/_pogi/"}})
+	want(t, c.get("/_pogi/iam/azure/attach?principal="+oid), "+1 permission", "pogi-ci")
+	c.c.Jar.SetCookies(u, []*http.Cookie{{Name: "pogi-subscription", Value: core.AzureSubscription, Path: "/_pogi/"}})
+	want(t, c.get("/_pogi/iam?tab=generate&c=azure"), "ci · managedIdentity")
 	want(t, c.get("/_pogi/iam/azure/policy?principal="+oid), `"roleName": "pogi-ci"`, `"CustomRole"`, `"dataActions"`)
-	want(t, c.get("/_pogi/iam?c=azure&fmt=cli"), "az role definition create", "az role assignment create --assignee-object-id &#39;"+oid+"&#39;") // shell-quoted, then HTML-escaped
+	want(t, c.get("/_pogi/iam?tab=generate&c=azure&fmt=cli"), "az role definition create", "az role assignment create --assignee-object-id &#39;"+oid+"&#39;") // shell-quoted, then HTML-escaped
 
 	// the attach drawer shows what it will create
 	want(t, c.get("/_pogi/iam/azure/attach?principal="+oid), "+1 permission", "pogi-ci", rg, "custom role")
@@ -100,10 +113,10 @@ func TestIAMAzurePage(t *testing.T) {
 	if st := blobs(); st != 403 {
 		t.Fatalf("after undo: %d", st)
 	}
-	want(t, c.get("/_pogi/iam?c=azure"), "would deny")
+	want(t, c.get("/_pogi/iam?tab=generate&c=azure"), "would deny")
 	if st, _ := c.azDo("GET", form.Get("assignment")+"?api-version=2022-04-01", "", "", nil); st != 404 {
 		t.Fatalf("assignment after undo: %d", st)
 	}
 	c.post("/_pogi/iam/azure/restart", url.Values{})
-	want(t, c.get("/_pogi/iam?c=azure"), "No calls recorded yet")
+	want(t, c.get("/_pogi/iam?tab=generate&c=azure"), "No calls recorded yet")
 }

@@ -1081,9 +1081,10 @@ func (s *Service) Resources() []core.Table {
 		m := s.st.Machines[k]
 		sm.Rows = append(sm.Rows, []string{m.Name, m.Region, m.Account, m.Type, strconv.Itoa(count[m.ARN])})
 	}
-	et := core.Table{Name: "Executions", Columns: []string{"Name", "State machine", "Status", "Started"}}
+	et := core.Table{Name: "Executions", Columns: []string{"Name", "State machine", "Status", "Started", "Account"}}
 	for _, e := range exs[:min(len(exs), 200)] {
-		et.Rows = append(et.Rows, []string{e.Name, nameOf(e.MachineARN), e.Status, e.Start.Format(time.RFC3339)})
+		_, _, account, _, _ := core.ParseARN(e.MachineARN)
+		et.Rows = append(et.Rows, []string{e.Name, nameOf(e.MachineARN), e.Status, e.Start.Format(time.RFC3339), account})
 	}
 	return []core.Table{sm, et}
 }

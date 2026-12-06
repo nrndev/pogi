@@ -405,6 +405,29 @@ func (c *Call) typeName() string {
 
 // ---- API for tests and Cloud Control
 
+// Ops says what each operation of the service does, for the CLI coverage report (scripts/cli-coverage):
+// "real" when pogi has code written for it (an override or a hook), "stored" when the engine keeps the
+// resource and reads it back (create, read, list, update, delete and the tag operations), and
+// "placeholder" when the engine only answers with a well-formed reply.
+func (s *Service) Ops() (map[string]string, error) {
+	m, err := s.model()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(m.ops))
+	for name, op := range m.ops {
+		switch {
+		case override(s.meta.Name, name) != nil || len(hooksFor(s.meta.Name, name)) > 0:
+			out[name] = "real"
+		case op.kind == kOther:
+			out[name] = "placeholder"
+		default:
+			out[name] = "stored"
+		}
+	}
+	return out, nil
+}
+
 // Types lists the inferred resource types.
 func (s *Service) Types() []string {
 	m, err := s.model()

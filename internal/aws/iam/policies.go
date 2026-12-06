@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"slices"
 	"strconv"
@@ -102,6 +103,16 @@ func checkDoc(doc string, trust bool) error {
 		case !trust && st["Resource"] == nil && st["NotResource"] == nil:
 			return bad("Policy statement must contain resources.")
 		}
+	}
+	return nil
+}
+
+// CheckResourcePolicy refuses a malformed resource-based policy (an SQS queue policy, a KMS key policy and
+// so on) when it is stored, so the evaluator never meets one. It needs a Version that AWS knows, and
+// statements with an Effect, an Action and a Principal.
+func CheckResourcePolicy(doc string) error {
+	if err := checkDoc(doc, true); err != nil {
+		return errors.New(err.Error())
 	}
 	return nil
 }
@@ -701,7 +712,7 @@ func (s *Service) simulate(c *core.Ctx, in *struct {
 	var out []result
 	for _, action := range in.ActionNames {
 		for _, r := range resources {
-			decision, _ := decide(docs, action, r, keys)
+			decision, _, _ := decide(plain(docs, "a policy"), action, r, keys)
 			out = append(out, result{action, r, decision})
 		}
 	}
@@ -714,6 +725,15 @@ func (s *Service) simulate(c *core.Ctx, in *struct {
 // (arn:<partition>:sts::<account>:assumed-role/<role>/<session>) map to the role.
 // Permissions boundaries are not included.
 func (s *Service) PoliciesFor(principalArn string) []string {
+	var docs []string
+	for _, d := range s.namedPoliciesFor(principalArn) {
+		docs = append(docs, d.body)
+	}
+	return docs
+}
+
+// namedPoliciesFor is PoliciesFor with each document's name, for the reasons the evaluator gives.
+func (s *Service) namedPoliciesFor(principalArn string) []namedDoc {
 	_, _, account, res, ok := core.ParseARN(principalArn)
 	if !ok {
 		return nil
@@ -745,14 +765,14 @@ func (s *Service) PoliciesFor(principalArn string) []string {
 			holders = append(holders, &r.perms)
 		}
 	}
-	var docs []string
+	var docs []namedDoc
 	for _, h := range holders {
 		for _, n := range core.SortedKeys(h.Inline) {
-			docs = append(docs, h.Inline[n])
+			docs = append(docs, namedDoc{"the inline policy `" + n + "`", h.Inline[n]})
 		}
 		for _, arn := range h.Attached {
 			if p, err := s.policy(arn); err == nil {
-				docs = append(docs, p.document())
+				docs = append(docs, namedDoc{"the managed policy `" + lastSegment(arn) + "`", p.document()})
 			}
 		}
 	}

@@ -19,6 +19,7 @@ const vaults = "Microsoft.KeyVault/vaults"
 
 func (s *Service) registerARM(h *core.Hub) {
 	s.hub = h
+	arm.Register(h, arm.Provider{Type: "Microsoft.KeyVault", Actions: map[string]func(*core.Ctx, arm.ID, map[string]any) (any, error){"checkNameAvailability": armres.CheckName(&s.mu, &s.st.ARM, vaults, "AlreadyExists", "The vault name '%s' is already in use. Vault names are globally unique so it is possible that the name is already taken.")}})
 	arm.Register(h, arm.Provider{Type: vaults, Async: true, Deleted: 200, Put: s.putVault, Get: s.getVault, Delete: s.deleteVault, List: s.listVaults})
 	arm.Register(h, arm.Provider{Type: vaults + "/accessPolicies", Put: s.putPolicies,
 		Get: func(_ *core.Ctx, id arm.ID) (map[string]any, error) { return nil, arm.NotFound(id) }})
@@ -43,6 +44,9 @@ func (s *Service) putVault(c *core.Ctx, id arm.ID, body map[string]any) (map[str
 	r := armres.Envelope(id, body)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.st.ARM.Held(vaults, id) {
+		return nil, core.Errorf(http.StatusConflict, "VaultAlreadyExists", "The vault name '%s' is already in use. Vault names are globally unique so it is possible that the name is already taken.", id.Name())
+	}
 	if s.st.Vaults[id.Name()] == nil {
 		s.st.Vaults[id.Name()] = Vault{}
 	}
@@ -63,10 +67,12 @@ func (s *Service) getVault(c *core.Ctx, id arm.ID) (map[string]any, error) {
 func (s *Service) deleteVault(c *core.Ctx, id arm.ID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.st.Vaults, id.Name()) // ponytail: the secrets go with the vault; a purged or recovered one does not bring them back
-	if r, ok := s.st.ARM.Get(id); ok {
-		armres.Tombstone(&s.st.ARM, id, "deletedVaults", armres.Str(r, "location"), map[string]any{"vaultId": id.String(), "tags": r["tags"]})
+	r, ok := s.st.ARM.Get(id)
+	if !ok { // another subscription's vault of this name is not ours to delete
+		return nil
 	}
+	delete(s.st.Vaults, id.Name()) // ponytail: the secrets go with the vault; a purged or recovered one does not bring them back
+	armres.Tombstone(&s.st.ARM, id, "deletedVaults", armres.Str(r, "location"), map[string]any{"vaultId": id.String(), "tags": r["tags"]})
 	s.st.ARM.Delete(id)
 	return nil
 }

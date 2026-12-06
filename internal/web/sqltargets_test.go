@@ -53,7 +53,7 @@ func TestSQLTargets(t *testing.T) {
 	}
 	send(t, srv, "POST", "/sql/v1beta4/projects/pogi/instances", `{"name":"ledger","databaseVersion":"POSTGRES_16","rootPassword":"gcp-pw"}`)
 	rid, _ := arm.ParseID("/subscriptions/" + core.AzureSubscription + "/resourceGroups/" + core.AzureResourceGroup + "/providers/Microsoft.DBforPostgreSQL/flexibleServers/books")
-	if _, err := arm.Lookup(srv.Hub, "Microsoft.DBforPostgreSQL/flexibleServers").Put(&core.Ctx{}, rid, map[string]any{"location": "westeurope",
+	if _, err := arm.Lookup(srv.Hub, "Microsoft.DBforPostgreSQL/flexibleServers").Put(&core.Ctx{}, rid, map[string]any{"location": "eastus",
 		"properties": map[string]any{"administratorLogin": "pgadmin", "administratorLoginPassword": "az-pw", "version": "16"}}); err != nil {
 		t.Fatal(err)
 	}

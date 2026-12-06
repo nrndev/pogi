@@ -195,12 +195,24 @@ func (s *Service) putResource(c *core.Ctx, id arm.ID, body map[string]any) (map[
 			return nil, core.Errorf(http.StatusBadRequest, "BadRequest", "The input container resource must have a partitionKey.")
 		}
 	}
-	var hdr []string
+	dbID := id
+	if isContainer {
+		dbID = id.Parent()
+	}
+	s.mu.Lock()
+	foreign := s.st.DBs[dbID.Name()] != nil && s.database(dbID) == nil
+	s.mu.Unlock()
+	if foreign && isContainer {
+		return nil, arm.NotFound(dbID)
+	} else if foreign {
+		return nil, core.Errorf(http.StatusConflict, "Conflict", "Database %q belongs to another database account: pogi has one database namespace for all accounts.", id.Name())
+	}
+	hdr := []string{ownerHeader, accountOf(id).String()}
 	if t, ok := opts["throughput"].(float64); ok {
-		hdr = []string{"x-ms-offer-throughput", strconv.Itoa(int(t))}
+		hdr = append(hdr, "x-ms-offer-throughput", strconv.Itoa(int(t)))
 	} else if a, ok := opts["autoscaleSettings"].(map[string]any); ok {
 		b, _ := json.Marshal(a)
-		hdr = []string{"x-ms-cosmos-offer-autopilot-settings", string(b)}
+		hdr = append(hdr, "x-ms-cosmos-offer-autopilot-settings", string(b))
 	}
 	if status, resp := armres.Send(c.Hub, "cosmos", http.MethodPost, "", path, in, hdr...); status >= 300 && status != http.StatusConflict {
 		return nil, core.Errorf(status, "BadRequest", "%s", resp)
@@ -211,15 +223,24 @@ func (s *Service) putResource(c *core.Ctx, id arm.ID, body map[string]any) (map[
 // resource is the data-plane properties of a database or container.
 func (s *Service) resource(id arm.ID) map[string]any {
 	if len(id.Types) == 3 {
-		if db := s.st.DBs[id.Parent().Name()]; db != nil && db.Colls[id.Name()] != nil {
+		if db := s.database(id.Parent()); db != nil && db.Colls[id.Name()] != nil {
 			return db.Colls[id.Name()].Props
 		}
 		return nil
 	}
-	if db := s.st.DBs[id.Name()]; db != nil {
+	if db := s.database(id); db != nil {
 		return db.Props
 	}
 	return nil
+}
+
+// database is the database dbID names, unless another database account made it; the lock is held.
+func (s *Service) database(dbID arm.ID) *Database {
+	db := s.st.DBs[dbID.Name()]
+	if db != nil && db.Owner != "" && db.Owner != strings.ToLower(accountOf(dbID).String()) {
+		return nil
+	}
+	return db
 }
 
 func (s *Service) getResource(c *core.Ctx, id arm.ID) (map[string]any, error) {
@@ -247,13 +268,13 @@ func (s *Service) deleteResource(c *core.Ctx, id arm.ID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(id.Types) == 3 {
-		if db := s.st.DBs[id.Parent().Name()]; db != nil && db.Colls[id.Name()] != nil {
+		if db := s.database(id.Parent()); db != nil && db.Colls[id.Name()] != nil {
 			s.dropOffers(db.Colls[id.Name()].Props["_rid"])
 			delete(db.Colls, id.Name())
 		}
 		return nil
 	}
-	if db := s.st.DBs[id.Name()]; db != nil {
+	if db := s.database(id); db != nil {
 		s.dropOffers(db.Props["_rid"])
 		for _, ct := range db.Colls {
 			s.dropOffers(ct.Props["_rid"])
@@ -267,14 +288,16 @@ func (s *Service) listResources(c *core.Ctx, parent arm.ID) ([]map[string]any, e
 	s.mu.Lock()
 	var ids []arm.ID
 	if len(parent.Types) == 2 { // a database: its containers
-		if db := s.st.DBs[parent.Name()]; db != nil {
+		if db := s.database(parent); db != nil {
 			for _, n := range core.SortedKeys(db.Colls) {
 				ids = append(ids, parent.Child("containers", n))
 			}
 		}
 	} else {
 		for _, n := range core.SortedKeys(s.st.DBs) {
-			ids = append(ids, parent.Child("sqlDatabases", n))
+			if s.database(parent.Child("sqlDatabases", n)) != nil {
+				ids = append(ids, parent.Child("sqlDatabases", n))
+			}
 		}
 	}
 	s.mu.Unlock()

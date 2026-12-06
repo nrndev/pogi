@@ -43,7 +43,7 @@ func TestTools(t *testing.T) {
 	}
 
 	tools, err := cs.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 24 {
+	if err != nil || len(tools.Tools) != 27 {
 		t.Fatalf("tools: %d, %v", len(tools.Tools), err)
 	}
 	want("status", call("status", nil), `"name":"sqs"`)
@@ -75,6 +75,23 @@ func TestTools(t *testing.T) {
 	call("reset", nil)
 	if got := call("list_resources", map[string]any{"service": "sqs"}); strings.Contains(got, "jobs") {
 		t.Fatalf("queue survived reset: %s", got)
+	}
+
+	// The IAM tools answer as the admin API does, and say its errors.
+	want("iam_mode", call("iam_mode", nil), `"mode":"off"`)
+	want("iam_decisions", call("iam_decisions", map[string]any{"account": "000000000000"}), `"decisions"`)
+	for name, c := range map[string]struct {
+		args any
+		want string
+	}{
+		"iam_decisions": {map[string]any{"account": "nobody"}, "account: no account"},
+		"iam_simulate":  {map[string]any{"cloud": "aws", "identity": "x"}, "action"},
+		"iam_policy":    {map[string]any{"cloud": "gcp", "identity": "user:ghost@example.com"}, "identity"},
+	} {
+		res, err := cs.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: c.args})
+		if err != nil || !res.IsError || !strings.Contains(res.Content[0].(*sdk.TextContent).Text, c.want) {
+			t.Errorf("%s: want a tool error with %q, got %v, %v", name, c.want, res, err)
+		}
 	}
 
 	// The cost tools fail clearly.

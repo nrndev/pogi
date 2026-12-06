@@ -1,0 +1,13 @@
+{{define "fields"}}<input type="hidden" name="cloud" value="{{.Cloud}}">
+<div class="field"><label for="a-name">Name <span class="req">*</span></label><input class="input" id="a-name" name="name" value="{{.Name}}" required maxlength="100" autocomplete="off"></div>
+{{if eq .Cloud "aws"}}<div class="field"><label for="a-email">Email <span class="faint">optional</span></label><input class="input" id="a-email" name="email" type="email" value="{{.Email}}" maxlength="128" autocomplete="off"></div>
+<p class="faint" style="margin:0 0 14px">If there is no organization yet, pogi makes one first, with <span class="mono">000000000000</span> as the management account.</p>{{end}}
+{{if eq .Cloud "gcp"}}<div class="field"><label for="a-id">Project id <span class="faint">optional</span></label><input class="input mono" id="a-id" name="id" value="{{.ID}}" autocomplete="off" placeholder="made from the name when empty"></div>{{end}}{{end}}
+
+{{define "tabs"}}<div class="seg" style="margin-bottom:14px" aria-label="Cloud">{{$c := .Cloud}}<a href="/_pogi/accounts/new?cloud=aws" data-drawer class="{{if eq $c "aws"}}on{{end}}"><span class="dot aws"></span>AWS</a><a href="/_pogi/accounts/new?cloud=gcp" data-drawer class="{{if eq $c "gcp"}}on{{end}}"><span class="dot gcp"></span>Google Cloud</a><a href="/_pogi/accounts/new?cloud=azure" data-drawer class="{{if eq $c "azure"}}on{{end}}"><span class="dot azure"></span>Azure</a></div>{{end}}
+
+{{define "content"}}{{with .Data}}{{template "tabs" .}}{{if .Err}}<div class="flash" role="alert">{{.Err}}</div>{{end}}<form method="post" action="/_pogi/accounts">{{template "fields" .}}<div class="actions"><a class="btn" href="/_pogi/accounts">Cancel</a><button class="btn primary">Create {{.Noun}}</button></div></form>{{end}}{{end}}
+
+{{define "drawer"}}{{with .Data}}<header><div class="eyebrow">Accounts</div><div class="title"><h2 id="dtitle">Create {{.Noun}}</h2><button class="btn icon ghost" data-close title="Close (esc)" aria-label="Close">{{icon "x"}}</button></div></header>
+<div class="dbody">{{template "tabs" .}}{{if .Err}}<div class="flash" role="alert">{{.Err}}</div>{{end}}{{template "fields" .}}</div>
+<footer><button class="btn" data-close>Cancel</button><button class="btn primary" hx-post="/_pogi/accounts" hx-include="#drawer .dbody" hx-target="#drawer">Create {{.Noun}}</button></footer>{{end}}{{end}}

@@ -1261,13 +1261,14 @@ func (s *Service) Resources() []core.Table {
 		cls.Rows = append(cls.Rows, []string{cl.ClusterName, region, acct, strconv.Itoa(cl.ActiveServicesCount),
 			strconv.Itoa(cl.RunningTasksCount), strconv.Itoa(cl.PendingTasksCount)})
 	}
-	svcs := core.Table{Name: "Services", Columns: []string{"Service", "Cluster", "Status", "Desired", "Running", "Pending", "Task definition"}}
+	svcs := core.Table{Name: "Services", Columns: []string{"Service", "Cluster", "Status", "Desired", "Running", "Pending", "Task definition", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Services) {
 		sv := s.st.Services[k]
+		acct, _ := where(sv.ClusterArn)
 		svcs.Rows = append(svcs.Rows, []string{sv.ServiceName, last(sv.ClusterArn), sv.Status, strconv.Itoa(sv.DesiredCount),
-			strconv.Itoa(sv.RunningCount), strconv.Itoa(sv.PendingCount), last(sv.TaskDefinition)})
+			strconv.Itoa(sv.RunningCount), strconv.Itoa(sv.PendingCount), last(sv.TaskDefinition), acct})
 	}
-	tasks := core.Table{Name: "Tasks", Columns: []string{"Task", "Cluster", "Task definition", "Status", "Desired", "Group", "Ports"}}
+	tasks := core.Table{Name: "Tasks", Columns: []string{"Task", "Cluster", "Task definition", "Status", "Desired", "Group", "Ports", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Tasks) {
 		t := s.st.Tasks[k]
 		var ports []string
@@ -1276,10 +1277,11 @@ func (s *Service) Resources() []core.Table {
 				ports = append(ports, b.BindIP+":"+strconv.Itoa(b.HostPort)+"→"+strconv.Itoa(b.ContainerPort))
 			}
 		}
+		acct, _ := where(t.ClusterArn)
 		tasks.Rows = append(tasks.Rows, []string{last(t.TaskArn), last(t.ClusterArn), last(t.TaskDefinitionArn), t.LastStatus, t.DesiredStatus,
-			t.Group, strings.Join(ports, " ")})
+			t.Group, strings.Join(ports, " "), acct})
 	}
-	defs := core.Table{Name: "Task definitions", Columns: []string{"Task definition", "Status", "Network mode", "Containers"}}
+	defs := core.Table{Name: "Task definitions", Columns: []string{"Task definition", "Status", "Network mode", "Containers", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Defs) {
 		d := s.st.Defs[k]
 		var sp defSpec
@@ -1288,7 +1290,8 @@ func (s *Service) Resources() []core.Table {
 		for _, cd := range sp.ContainerDefinitions {
 			names = append(names, cd.Name)
 		}
-		defs.Rows = append(defs.Rows, []string{d.Family + ":" + strconv.Itoa(d.Revision), d.Status, cmp.Or(sp.NetworkMode, "bridge"), strings.Join(names, ", ")})
+		acct, _ := where(d.Arn)
+		defs.Rows = append(defs.Rows, []string{d.Family + ":" + strconv.Itoa(d.Revision), d.Status, cmp.Or(sp.NetworkMode, "bridge"), strings.Join(names, ", "), acct})
 	}
 	return []core.Table{cls, svcs, tasks, defs}
 }

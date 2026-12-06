@@ -45,7 +45,8 @@
       {{template "navlink" (navlink "/_pogi/sql" "db" "SQL editor" "" .Active "sql" .Nav.Badges)}}
       {{template "navlink" (navlink "/_pogi/logs" "logs" "Logs" "" .Active "logs" .Nav.Badges)}}
       {{template "navlink" (navlink "/_pogi/secrets" "key" "Secrets" "" .Active "secrets" .Nav.Badges)}}
-      {{template "navlink" (navlink "/_pogi/iam" "lock" "IAM policy" "" .Active "iam" .Nav.Badges)}}
+      {{template "navlink" (navlink "/_pogi/accounts" "folder" "Accounts" "" .Active "accounts" .Nav.Badges)}}
+      {{template "navlink" (navlink "/_pogi/iam" "lock" "IAM" "" .Active "iam" .Nav.Badges)}}
       {{template "navlink" (navlink "/_pogi/cost" "dollar" "Cost" "" .Active "cost" .Nav.Badges)}}
       {{template "navlink" (navlink "/_pogi/terraform" "box" "Terraform" "" .Active "terraform" .Nav.Badges)}}
       {{template "navlink" (navlink "/_pogi/inbox" "mail" "Inbox" "" .Active "inbox" .Nav.Badges)}}
@@ -88,13 +89,13 @@
     <div class="field"><label for="sc-region">Region</label><select class="input" id="sc-region" name="region">{{$r := .Scope.Region}}{{range .Scope.Regions}}<option value="{{.}}" {{if eq . $r}}selected{{end}}>{{if eq . "*"}}* (all regions){{else}}{{.}}{{end}}</option>{{end}}</select></div></div></div>
   <div class="grp" {{if and .Cloud (ne .Cloud "gcp")}}hidden{{end}}><h3><span class="dot gcp"></span>Google Cloud</h3>
     <div class="row2"><div class="field"><label for="sc-project">Project</label><input class="input mono" id="sc-project" name="project" value="{{.Scope.Project}}" list="dl-project" autocomplete="off"><datalist id="dl-project"></datalist></div>
-    <div class="field"><label for="sc-location">Location</label><input class="input mono" id="sc-location" name="location" value="{{.Scope.Location}}" list="dl-location" autocomplete="off"><datalist id="dl-location"></datalist></div></div></div>
+    <div class="field"><label for="sc-location">Location</label><select class="input" id="sc-location" name="location">{{$l := .Scope.Location}}{{range .Scope.Locations}}<option value="{{.}}" {{if eq . $l}}selected{{end}}>{{if eq . "*"}}* (all locations){{else}}{{.}}{{end}}</option>{{end}}</select></div></div></div>
   <div class="grp" {{if and .Cloud (ne .Cloud "azure")}}hidden{{end}}><h3><span class="dot azure"></span>Azure</h3>
     <div class="field"><label for="sc-sub">Subscription</label><input class="input mono" id="sc-sub" name="subscription" value="{{.Scope.Subscription}}" list="dl-subscription" autocomplete="off"><datalist id="dl-subscription"></datalist></div>
     <div class="row2"><div class="field"><label for="sc-group">Resource group</label><input class="input mono" id="sc-group" name="group" value="{{.Scope.Group}}" list="dl-group" autocomplete="off"><datalist id="dl-group"></datalist></div>
-    <div class="field"><label for="sc-azloc">Location</label><input class="input mono" id="sc-azloc" name="azlocation" value="{{.Scope.AzLocation}}" list="dl-azlocation" autocomplete="off"><datalist id="dl-azlocation"></datalist></div></div></div>
+    <div class="field"><label for="sc-azloc">Location</label><select class="input" id="sc-azloc" name="azlocation">{{$z := .Scope.AzLocation}}{{range .Scope.AzLocations}}<option value="{{.}}" {{if eq . $z}}selected{{end}}>{{if eq . "*"}}* (all locations){{else}}{{.}}{{end}}</option>{{end}}</select></div></div></div>
   <p class="faint" style="margin:0 0 10px;font-size:11.5px">Tables show this scope, and new resources are created in it. Use * to show everything.</p>
-  <div class="actions" style="justify-content:flex-end"><button type="submit" name="reset" value="1" class="btn" formnovalidate>Reset to defaults</button><button type="submit" class="btn primary">Apply</button></div>
+  <div class="actions" style="justify-content:flex-end"><a class="btn" href="/_pogi/accounts" style="margin-right:auto">Manage accounts</a><button type="submit" name="reset" value="1" class="btn" formnovalidate>Reset to defaults</button><button type="submit" class="btn primary">Apply</button></div>
 </form>
 </div>
 <div class="menu" id="menu" role="menu" aria-label="Actions"></div>
@@ -108,7 +109,7 @@
   <h3>Navigate</h3>
   <div class="k"><span>Home</span><span><span class="kbd">g</span><span class="kbd">h</span></span></div><div class="k"><span>Activity</span><span><span class="kbd">g</span><span class="kbd">a</span></span></div>
   <div class="k"><span>Flows</span><span><span class="kbd">g</span><span class="kbd">f</span></span></div><div class="k"><span>Services</span><span><span class="kbd">g</span><span class="kbd">s</span></span></div>
-  <div class="k"><span>Map</span><span><span class="kbd">g</span><span class="kbd">m</span></span></div><div class="k"><span>IAM policy</span><span><span class="kbd">g</span><span class="kbd">i</span></span></div>
+  <div class="k"><span>Map</span><span><span class="kbd">g</span><span class="kbd">m</span></span></div><div class="k"><span>IAM</span><span><span class="kbd">g</span><span class="kbd">i</span></span></div>
   <div class="k"><span>Cost</span><span><span class="kbd">g</span><span class="kbd">c</span></span></div><div class="k"><span>Chaos</span><span><span class="kbd">g</span><span class="kbd">x</span></span></div>
   <h3>Actions</h3>
   <div class="k"><span>Search and run anything</span><span><span class="kbd">⌘</span><span class="kbd">K</span></span></div><div class="k"><span>Search</span><span><span class="kbd">/</span></span></div>

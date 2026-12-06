@@ -153,7 +153,12 @@ func (ui *UI) classify(id string) (cloud, svc, typ, name string) {
 }
 
 // buildMapModel gathers links and runtime edges into nodes and edges.
-func (ui *UI) buildMapModel() *mapModel {
+// Links and observed calls between resources of another account than the scope's are left out.
+func (ui *UI) buildMapModel(sc scope) *mapModel {
+	foreign := func(id string) bool {
+		_, _, a, _, ok := core.ParseARN(id)
+		return ok && a != "" && sc.Account != all && a != sc.Account
+	}
 	m := &mapModel{byID: map[string]*mapNode{}}
 	type pair struct{ f, t string }
 	idx := map[pair]int{}
@@ -166,6 +171,9 @@ func (ui *UI) buildMapModel() *mapModel {
 		}
 	}
 	add := func(from, to, label, kind string) int {
+		if foreign(from) || foreign(to) {
+			return -1
+		}
 		node(from)
 		node(to)
 		m.edges = append(m.edges, mapEdge{From: from, To: to, Label: label, Kind: kind})
@@ -190,6 +198,9 @@ func (ui *UI) buildMapModel() *mapModel {
 		i, ok := idx[pair{f, t}]
 		if !ok {
 			i = add(f, t, sp.Kind, map[bool]string{true: "d", false: "o"}[sp.Kind == core.SpanRedrive])
+			if i < 0 {
+				continue
+			}
 		}
 		if now.Sub(sp.Time) <= liveWindow {
 			m.edges[i].Live = true
@@ -421,7 +432,7 @@ func (ui *UI) unconnected(m *mapModel) int {
 func (ui *UI) mapDraw(r *http.Request) (pg mapPage, m *mapModel) {
 	q := r.URL.Query()
 	pg = mapPage{Cloud: ui.cloud(r), Hl: strings.TrimSpace(q.Get("hl")), Trace: q.Get("trace")}
-	m = ui.buildMapModel()
+	m = ui.buildMapModel(ui.scope(r))
 	pg.Empty = len(m.edges) == 0
 	var fn, fe map[string]bool
 	if pg.Trace != "" {
@@ -474,7 +485,7 @@ func (ui *UI) mapSVG(w http.ResponseWriter, r *http.Request) {
 
 func (ui *UI) mapNode(w http.ResponseWriter, r *http.Request) {
 	id := normID(r.URL.Query().Get("id"))
-	m := ui.buildMapModel()
+	m := ui.buildMapModel(ui.scope(r))
 	n := m.byID[id]
 	if n == nil {
 		back(w, r, "/_pogi/map", fmt.Errorf("%s is not on the map", id))

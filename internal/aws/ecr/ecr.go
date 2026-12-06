@@ -809,11 +809,11 @@ func (s *Service) TaggedResources(account, region string) map[string]map[string]
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := core.Table{Name: "Repositories", Columns: []string{"Repository", "Region", "Images", "Tag mutability", "Created"}}
+	t := core.Table{Name: "Repositories", Columns: []string{"Repository", "Region", "Images", "Tag mutability", "Created", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Repos) {
 		r := s.st.Repos[k]
 		t.Rows = append(t.Rows, []string{r.RepositoryName, strings.Split(k, "/")[1], strconv.Itoa(len(r.Images)), r.ImageTagMutability,
-			time.Time(r.CreatedAt).Format(time.RFC3339)})
+			time.Time(r.CreatedAt).Format(time.RFC3339), strings.Split(k, "/")[0]})
 	}
 	return []core.Table{t}
 }

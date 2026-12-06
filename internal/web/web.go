@@ -144,6 +144,7 @@ func New(hub *core.Hub) http.Handler {
 	ui.exploreRoutes(m)
 	ui.noteRoutes(m)
 	ui.iamRoutes(m)
+	ui.accountRoutes(m)
 	ui.costRoutes(m)
 	m.HandleFunc("GET /_pogi/new/{service}/{op}", ui.newForm)
 	m.HandleFunc("POST /_pogi/new/{service}/{op}", ui.newSubmit)
@@ -247,7 +248,7 @@ func (ui *UI) renderX(w http.ResponseWriter, r *http.Request, name, title, activ
 		Scope: ui.scope(r), Back: r.URL.RequestURI(), Data: data, Cloud: ui.cloud(r), UploadMB: ui.hub.MaxUpload() >> 20, CodeMB: ui.hub.CodeLimit(false) >> 20}
 	p.Pill = ui.pill(p.Scope, p.Cloud)
 	switch name {
-	case "overview", "requests", "flows", "catalog", "map", "cost":
+	case "overview", "requests", "flows", "catalog", "map", "cost", "accounts":
 		p.Note = p.Cloud != ""
 	case "resources":
 		if svc := ui.hub.Service(active); svc != nil && p.Cloud != "" && svc.Info().Cloud != p.Cloud {
@@ -537,7 +538,7 @@ func (ui *UI) connect(w http.ResponseWriter, r *http.Request) {
 		tab = "shell"
 	}
 	ui.render(w, r, "connect", "Connect", "connect", map[string]any{
-		"Endpoint": endpoint, "Region": ui.hub.Cfg.Region, "Env": core.Env(endpoint, ui.hub.Cfg.Region), "Tab": tab, "Tabs": connectTabs, "Health": ui.health(),
+		"Endpoint": endpoint, "Region": ui.hub.Cfg.Region, "Env": append(core.Env(endpoint, ui.hub.Cfg.Region), core.LocationEnv(ui.hub.Cfg.GCPRegion, ui.hub.Cfg.AzureLoc)...), "Tab": tab, "Tabs": connectTabs, "Health": ui.health(),
 	})
 }
 

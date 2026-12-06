@@ -148,3 +148,20 @@ func TestPersistence(t *testing.T) {
 	var _ core.Browsable = other
 	var _ core.Inspectable = other
 }
+
+func TestOps(t *testing.T) {
+	ops, err := generic.New(nil, "accessanalyzer").Ops()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for op, want := range map[string]string{
+		"CreateAnalyzer":    "real",        // a hook
+		"ListArchiveRules":  "real",        // an override
+		"GetAnalyzer":       "stored",      // a read the engine serves from what it keeps
+		"StartResourceScan": "placeholder", // nothing behind it
+	} {
+		if ops[op] != want {
+			t.Errorf("%s: got %q, want %q", op, ops[op], want)
+		}
+	}
+}

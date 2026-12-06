@@ -126,3 +126,20 @@ func (s *Service) identityProvider() arm.Provider {
 			return out, nil
 		}}
 }
+
+// ManagedIdentity is a user-assigned managed identity.
+type ManagedIdentity struct{ OID, Name, Subscription string }
+
+// ManagedIdentities lists the user-assigned managed identities, sorted by resource ID.
+func (s *Service) ManagedIdentities() []ManagedIdentity {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []ManagedIdentity
+	for _, k := range core.SortedKeys(s.st.Identities) {
+		d := s.st.Identities[k]
+		p, _ := d["properties"].(map[string]any)
+		id, _ := arm.ParseID(str(d["id"]))
+		out = append(out, ManagedIdentity{str(p["principalId"]), str(d["name"]), strings.ToLower(id.Subscription)})
+	}
+	return out
+}

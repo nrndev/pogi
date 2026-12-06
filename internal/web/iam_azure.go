@@ -27,7 +27,7 @@ func init() {
 		m.HandleFunc("POST /_pogi/iam/azure/restart", ui.iamAzureRestart)
 	})
 	badgeFuncs = append(badgeFuncs, func(ui *UI, r *http.Request, b map[string]badge) {
-		mode := ui.iamMode()
+		mode := ui.iamModeIn(r, core.Azure)
 		n := 0
 		for _, p := range rbac.Recorded(ui.hub) {
 			n += len(p.WouldDeny())
@@ -47,7 +47,7 @@ func init() {
 		for _, p := range rbac.Recorded(ui.hub) {
 			for _, c := range p.WouldDeny() {
 				out = append(out, note{Time: c.Last, Kind: "warn", Icon: "lock", Title: "RBAC would deny " + c.Action,
-					Text: p.Name + " → " + rbac.Short(c.Scope) + " · soft mode", Href: "/_pogi/iam?c=azure&principal=" + url.QueryEscape(p.OID)})
+					Text: p.Name + " → " + rbac.Short(c.Scope) + " · soft mode", Href: "/_pogi/iam?c=azure&tab=generate&principal=" + url.QueryEscape(p.OID)})
 			}
 		}
 		slices.SortFunc(out, func(a, b note) int { return b.Time.Compare(a.Time) })
@@ -101,10 +101,42 @@ func iamAzurePick(ps []rbac.Principal, want string) (rbac.Principal, bool) {
 	return rbac.Principal{}, false
 }
 
+// iamAzureRecorded is the recorded principals, with the calls in the console's subscription: a call at a scope in
+// another subscription is left out, one above any subscription stays. With the scope on "all" it is everything.
+func (ui *UI) iamAzureRecorded(r *http.Request) []rbac.Principal {
+	sub, ps := ui.scope(r).Subscription, rbac.Recorded(ui.hub)
+	if sub == all {
+		return ps
+	}
+	var out []rbac.Principal
+	for _, p := range ps {
+		p.Actions = slices.DeleteFunc(slices.Clone(p.Actions), func(c rbac.Call) bool { return !iamInSubscription(c.Scope, sub) })
+		if p.Calls = 0; len(p.Actions) > 0 {
+			for _, c := range p.Actions {
+				p.Calls += c.Count
+			}
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// iamAzureKeep keeps the calls in the console's subscription; with the scope on "all" it keeps every call.
+func (ui *UI) iamAzureKeep(r *http.Request) func(rbac.Call) bool {
+	sub := ui.scope(r).Subscription
+	return func(c rbac.Call) bool { return sub == all || iamInSubscription(c.Scope, sub) }
+}
+
+// iamInSubscription says whether a scope is in the subscription, or above every subscription.
+func iamInSubscription(scope, sub string) bool {
+	s, want := strings.ToLower(strings.TrimRight(scope, "/")), "/subscriptions/"+strings.ToLower(sub)
+	return !strings.HasPrefix(s, "/subscriptions/") || s == want || strings.HasPrefix(s, want+"/")
+}
+
 func (ui *UI) iamAzure(w http.ResponseWriter, r *http.Request, head iamHead) {
 	q := r.URL.Query()
 	head.Sub = "pogi records which actions each service principal and managed identity calls, and turns that into a least-privilege custom role."
-	ps := rbac.Recorded(ui.hub)
+	ps := ui.iamAzureRecorded(r)
 	d := iamAzureData{iamHead: head, Format: "json", Principals: ps, Banner: iamAzureBanners[head.Mode], Labels: map[string]string{}}
 	for _, p := range ps {
 		d.Labels[p.OID] = iamAzureLabel(p)
@@ -133,7 +165,7 @@ func (ui *UI) iamAzure(w http.ResponseWriter, r *http.Request, head iamHead) {
 }
 
 func (ui *UI) iamAzureDownload(w http.ResponseWriter, r *http.Request) {
-	p, ok := iamAzurePick(rbac.Recorded(ui.hub), r.URL.Query().Get("principal"))
+	p, ok := iamAzurePick(ui.iamAzureRecorded(r), r.URL.Query().Get("principal"))
 	if !ok {
 		http.Error(w, "nothing recorded", http.StatusNotFound)
 		return
@@ -149,13 +181,13 @@ func (ui *UI) iamAzureDownload(w http.ResponseWriter, r *http.Request) {
 
 func (ui *UI) iamAzureAttachPage(w http.ResponseWriter, r *http.Request) {
 	oid := r.URL.Query().Get("principal")
-	pl, err := rbac.Preview(ui.hub, oid)
+	pl, err := rbac.Preview(ui.hub, oid, ui.iamAzureKeep(r))
 	if err != nil {
-		back(w, r, "/_pogi/iam?c=azure", err)
+		back(w, r, "/_pogi/iam?c=azure&tab=generate", err)
 		return
 	}
 	label := pl.Def.Name
-	if p, ok := iamAzurePick(rbac.Recorded(ui.hub), oid); ok {
+	if p, ok := iamAzurePick(ui.iamAzureRecorded(r), oid); ok {
 		label = p.Name
 	}
 	d := iamAzureData{iamHead: ui.iamHeadFor(r), Attach: &iamAzureAttach{Principal: oid, Label: label, Role: pl.Def.Name, Scope: pl.Def.Scope, Assignable: pl.Def.Assignable,
@@ -169,7 +201,7 @@ func (ui *UI) iamAzureAttach(w http.ResponseWriter, r *http.Request) {
 		oid = r.URL.Query().Get("principal")
 	}
 	to := "/_pogi/iam?c=azure&principal=" + url.QueryEscape(oid)
-	a, err := rbac.Attach(ui.hub, oid)
+	a, err := rbac.Attach(ui.hub, oid, ui.iamAzureKeep(r))
 	if err != nil {
 		done(w, r, to, "", err)
 		return
@@ -191,7 +223,7 @@ func (ui *UI) iamAzureUndo(w http.ResponseWriter, r *http.Request) {
 
 func (ui *UI) iamAzureRestart(w http.ResponseWriter, r *http.Request) {
 	rbac.Restart(ui.hub, strings.TrimSpace(r.FormValue("principal")))
-	done(w, r, "/_pogi/iam?c=azure", "Recording cleared", nil)
+	done(w, r, "/_pogi/iam?c=azure&tab=generate", "Recording cleared", nil)
 }
 
 // iamAzureTail shortens an action to its last three segments: the end says what it does.

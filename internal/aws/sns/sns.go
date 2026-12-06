@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nrndev/pogi/internal/aws/iam"
 	"github.com/nrndev/pogi/internal/aws/pattern"
 	"github.com/nrndev/pogi/internal/core"
 )
@@ -265,6 +266,11 @@ func checkTopicAttr(k, v string, fifo, create bool) error {
 	case "Policy", "DeliveryPolicy", "ArchivePolicy":
 		if v != "" && !json.Valid([]byte(v)) {
 			return invalid("%s: the value is not valid JSON", k)
+		}
+		if k == "Policy" && v != "" {
+			if err := iam.CheckResourcePolicy(v); err != nil {
+				return invalid("Policy: %v", err)
+			}
 		}
 	case "DisplayName", "KmsMasterKeyId", "SignatureVersion", "TracingConfig", "FifoThroughputScope":
 	default:
@@ -968,13 +974,13 @@ func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	topics := core.Table{Name: "Topics", Columns: []string{"Name", "Region", "Account", "Subscriptions", "Type"}}
-	subs := core.Table{Name: "Subscriptions", Columns: []string{"ARN", "Protocol", "Endpoint", "Status"}}
+	subs := core.Table{Name: "Subscriptions", Columns: []string{"ARN", "Protocol", "Endpoint", "Status", "Account"}}
 	for _, arn := range core.SortedKeys(s.st.Topics) {
 		t := s.st.Topics[arn]
 		topics.Rows = append(topics.Rows, []string{t.Name, t.Region, t.Account, strconv.Itoa(len(t.Subs)), map[bool]string{true: "FIFO", false: "Standard"}[t.fifo()]})
 		for _, k := range core.SortedKeys(t.Subs) {
 			sub := t.Subs[k]
-			subs.Rows = append(subs.Rows, []string{sub.ARN, sub.Protocol, sub.Endpoint, map[bool]string{true: "PendingConfirmation", false: "Confirmed"}[sub.Pending]})
+			subs.Rows = append(subs.Rows, []string{sub.ARN, sub.Protocol, sub.Endpoint, map[bool]string{true: "PendingConfirmation", false: "Confirmed"}[sub.Pending], t.Account})
 		}
 	}
 	return []core.Table{topics, subs}
@@ -1009,4 +1015,16 @@ func (s *Service) PublishConsole(account, region, topicArn, subject, message str
 		return "", err
 	}
 	return out.MessageId, nil
+}
+
+// ResourcePolicy is the access policy of the topic with this ARN (the default one when none was set),
+// for IAM enforcement. exists is false for a topic pogi does not have.
+func (s *Service) ResourcePolicy(arn string) (doc string, exists bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.st.Topics[arn]
+	if t == nil {
+		return "", false
+	}
+	return t.attributes()["Policy"], true
 }

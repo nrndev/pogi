@@ -46,7 +46,6 @@ func (s *Service) controlTags(w http.ResponseWriter, r *http.Request, c *core.Ct
 	}
 	switch r.Method {
 	case http.MethodGet:
-		c.Op = "ListTagsForResource"
 		out := struct {
 			XMLName xml.Name `xml:"ListTagsForResourceResult"`
 			Xmlns   string   `xml:"xmlns,attr"`
@@ -57,7 +56,6 @@ func (s *Service) controlTags(w http.ResponseWriter, r *http.Request, c *core.Ct
 		w.Write(append([]byte(xml.Header), b...))
 		return nil
 	case http.MethodPost:
-		c.Op = "TagResource"
 		var in struct {
 			Tags []tagXML `xml:"Tags>Tag"`
 		}
@@ -75,7 +73,6 @@ func (s *Service) controlTags(w http.ResponseWriter, r *http.Request, c *core.Ct
 			}
 		}
 	case http.MethodDelete:
-		c.Op = "UntagResource"
 		drop := r.URL.Query()["tagKeys"]
 		kept := t.TagSet[:0]
 		for _, kv := range t.TagSet {

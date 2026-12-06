@@ -44,7 +44,7 @@ var specials = map[string][]special{
 		Submit: func(ui *UI, sc scope, in map[string]any) error {
 			s, _ := ui.hub.Service("s3").(*s3.Service)
 			name := strings.TrimSpace(str1(in, "Bucket"))
-			err := ui.write("s3", "CreateBucket", name, func() error { return s.CreateBucket(sc.acct(), sc.region(ui.hub.Cfg.Region), name) })
+			err := ui.write(sc.acct(), "s3", "CreateBucket", name, func() error { return s.CreateBucket(sc.acct(), sc.region(ui.hub.Cfg.Region), name) })
 			if err != nil && core.AsError(err).Code == "InvalidBucketName" {
 				return fmt.Errorf("Bucket name is invalid: %q. %s", name, bucketNameHelp)
 			}
@@ -70,7 +70,7 @@ var specials = map[string][]special{
 		s, _ := ui.hub.Service("sns").(*sns.Service)
 		topic := str1(in, "TopicArn")
 		_, region, account, _, _ := core.ParseARN(topic)
-		return ui.write("sns", "Publish", topic, func() error {
+		return ui.write(account, "sns", "Publish", topic, func() error {
 			_, err := s.PublishConsole(account, region, topic, str1(in, "Subject"), str1(in, "Message"))
 			return err
 		})
@@ -89,7 +89,7 @@ var specials = map[string][]special{
 		if !json.Valid([]byte(detail)) {
 			return fmt.Errorf("Detail is not valid JSON")
 		}
-		return ui.write("events", "PutEvents", str1(in, "EventBusName"), func() error {
+		return ui.write(sc.acct(), "events", "PutEvents", str1(in, "EventBusName"), func() error {
 			_, err := e.PutEvent(sc.acct(), sc.region(ui.hub.Cfg.Region), str1(in, "EventBusName"), str1(in, "Source"), str1(in, "DetailType"), detail)
 			return err
 		})

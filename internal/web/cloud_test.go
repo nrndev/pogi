@@ -61,7 +61,7 @@ func TestCloudSelectorFilters(t *testing.T) {
 	want(t, home, "Create a Pub/Sub topic")
 	wantNot(t, c.get("/_pogi/cost"), `action="/_pogi/cost"`) // GCP is priced for one region
 	wantNot(t, c.get("/_pogi/search?q=queue"), "SQS")
-	want(t, c.get("/_pogi/iam"), "Enforcement") // the GCP view: filled in by iam_gcp.go
+	want(t, c.get("/_pogi/iam"), "Default for all accounts") // the GCP view: filled in by iam_gcp.go
 	// a service page of another cloud says so
 	want(t, c.get("/_pogi/resources/s3"), "This service is on AWS; the console is showing <b>Google Cloud</b> only")
 	// the bell is not filtered

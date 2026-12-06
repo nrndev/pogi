@@ -4,10 +4,12 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"time"
 
 	"cloud.google.com/go/iam/apiv1/iampb"
 	"github.com/nrndev/pogi/internal/core"
 	"github.com/nrndev/pogi/internal/gcp/gapi"
+	"github.com/nrndev/pogi/internal/gcp/iamcond"
 )
 
 // IAM enforcement (pogi start --iam soft|strict): a request carrying an access token of a service
@@ -15,8 +17,11 @@ import (
 // policies of the resource and of its project. Requests without such a token (none, the default
 // credentials, pogi-token, an ID token) are never checked, recorded or denied.
 //
-// ponytail: conditions, deny policies, folder and organization policies and legacy members
-// (projectOwner:) are not evaluated; a resource or project pogi cannot tell is allowed.
+// Bindings with a condition (request.time, resource.name, resource.type, resource.service; see package
+// iamcond) count only while the condition holds.
+//
+// ponytail: deny policies, folder and organization policies and legacy members (projectOwner:) are not
+// evaluated; a resource or project pogi cannot tell is allowed.
 
 // defaultUser is who the OAuth endpoint's refresh tokens and authorization codes stand for.
 const defaultUser = "user@example.com"
@@ -66,13 +71,15 @@ func (s *Service) authorize(c *core.Ctx) *core.Error {
 		return nil
 	}
 	resource = scoped(perm, resource)
-	allowed, why := s.decide(member, c.Service, perm, resource, project)
+	d := s.decide(member, c.Service, perm, resource, project, time.Now())
+	allowed, why := d.Allowed, d.Reason
 	verdict := "allowed"
 	if !allowed {
 		verdict = "denied"
 	}
 	s.record(call{member: member, service: c.Service, perm: perm, target: targetOf(c.Service, resource, project), sample: resource, project: project, verdict: verdict, reason: why})
-	if mode := c.Hub.IAMMode(); mode != "soft" && mode != "strict" {
+	c.SetIAMScope(project) // the project's own mode applies, also when only the bucket named it
+	if mode := c.IAMMode(); mode != "soft" && mode != "strict" {
 		return nil // recorded only: the console turns it into bindings
 	}
 	if allowed {
@@ -80,11 +87,7 @@ func (s *Service) authorize(c *core.Ctx) *core.Error {
 		return nil
 	}
 	c.IAM = "deny " + perm + ": " + why
-	host := services[c.Service].prefix
-	if host == "datastore" {
-		host = "firestore"
-	}
-	return core.Errorf(403, "PERMISSION_DENIED", "Permission '%s' denied on resource '//%s.googleapis.com/%s' (or it may not exist).", perm, host, resource)
+	return core.Errorf(403, "PERMISSION_DENIED", "Permission '%s' denied on resource '//%s/%s' (or it may not exist).", perm, hostOf(c.Service), resource)
 }
 
 // scoped is the resource whose policy governs perm: creating X on a resource that names X is
@@ -150,14 +153,20 @@ func targetOf(service, resource, project string) string {
 	return "projects/" + project
 }
 
+// policyAt is a policy and the resource that holds it.
+type policyAt struct {
+	resource string
+	policy   *iampb.Policy
+}
+
 // policiesFor are the policies that apply to a resource: its own and those of the resources
 // above it, then the project's.
-func (s *Service) policiesFor(service, resource, project string) []*iampb.Policy {
-	var out []*iampb.Policy
+func (s *Service) policiesFor(service, resource, project string) []policyAt {
+	var out []policyAt
 	get := func(svc, res string) {
 		if ps := policies(s.hub, svc); ps != nil {
 			if p, err := ps.GetIamPolicy(context.Background(), &iampb.GetIamPolicyRequest{Resource: res}); err == nil {
-				out = append(out, p)
+				out = append(out, policyAt{res, p})
 			}
 		}
 	}
@@ -172,16 +181,57 @@ func (s *Service) policiesFor(service, resource, project string) []*iampb.Policy
 	return out
 }
 
-// decide reports whether member holds perm on resource, and why not.
-func (s *Service) decide(member, service, perm, resource, project string) (bool, string) {
-	for _, p := range s.policiesFor(service, resource, project) {
-		for _, b := range p.Bindings {
-			if (slices.Contains(b.Members, member) || slices.Contains(b.Members, "allAuthenticatedUsers") || slices.Contains(b.Members, "allUsers")) && s.grants(b.Role, perm) {
-				return true, ""
+// Decision is the answer to "may this member do this": Allowed, and the binding that allowed it, or the
+// reason it is not allowed. The 4c admin API shows it as the answer of a simulation.
+type Decision struct {
+	Allowed   bool   `json:"allowed"`
+	Reason    string `json:"reason,omitempty"`    // why not, when it is not allowed
+	Role      string `json:"role,omitempty"`      // the binding that allowed it: its role,
+	Member    string `json:"member,omitempty"`    // the member in it (the caller, or allUsers),
+	Condition string `json:"condition,omitempty"` // its condition expression, if it has one,
+	Resource  string `json:"resource,omitempty"`  // and the resource whose policy holds it
+}
+
+// decide reports whether member holds perm on resource at a time, with the binding that decided. A binding
+// with a condition counts only while the condition holds. authorize and Simulate both come here.
+func (s *Service) decide(member, service, perm, resource, project string, at time.Time) Decision {
+	attrs := attrsOf(service, resource, at)
+	for _, pa := range s.policiesFor(service, resource, project) {
+		for _, b := range pa.policy.Bindings {
+			for _, m := range []string{member, "allAuthenticatedUsers", "allUsers"} {
+				if slices.Contains(b.Members, m) && s.grants(b.Role, perm) && iamcond.Holds(b.Condition, attrs) {
+					return Decision{Allowed: true, Role: b.Role, Member: m, Condition: b.GetCondition().GetExpression(), Resource: pa.resource}
+				}
 			}
 		}
 	}
-	return false, member + " has no role that grants " + perm
+	return Decision{Reason: member + " has no role that grants " + perm}
+}
+
+// attrsOf are the values an IAM condition reads for a call on resource.
+func attrsOf(service, resource string, at time.Time) iamcond.Attrs {
+	typ := "Resource"
+	if n := lastColl(resource); n != "" {
+		typ = strings.ToUpper(n[:1]) + n[1:]
+		typ = strings.TrimSuffix(typ, "s")
+		if strings.HasSuffix(n, "ies") {
+			typ = strings.TrimSuffix(typ, "ie") + "y"
+		}
+	}
+	h := hostOf(service)
+	return iamcond.Attrs{Time: at, Name: resource, Type: h + "/" + typ, Service: h}
+}
+
+// hostOf is the Google API host of a pogi service, such as pubsub.googleapis.com.
+func hostOf(service string) string {
+	host := services[service].prefix
+	switch host {
+	case "datastore":
+		host = "firestore"
+	case "resourcemanager":
+		host = "cloudresourcemanager"
+	}
+	return host + ".googleapis.com"
 }
 
 // grants reports whether a predefined or custom role includes the permission.

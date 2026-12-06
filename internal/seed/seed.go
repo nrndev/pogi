@@ -26,7 +26,10 @@ import (
 // Apply seeds f's identities, then its resources, then its stacks.
 func Apply(h *core.Hub, f *config.File) error {
 	file := cmp.Or(f.Path, "pogi.yaml")
-	if err := identities(h, file, f.Identities.AWS); err != nil {
+	if err := accounts(h, file, f.Accounts); err != nil {
+		return err
+	}
+	if err := identities(h, file, f.Identities); err != nil {
 		return err
 	}
 	if err := apply(h, f.Resources, file, nil); err != nil {
@@ -69,10 +72,33 @@ func reseed(h *core.Hub, f *config.File, services []string) error {
 		return Apply(h, f)
 	}
 	file := cmp.Or(f.Path, "pogi.yaml")
+	// accounts first, from the services that hold them, then the identities in them
+	own := map[string]string{core.AWS: "organizations", core.GCP: "resourcemanager", core.Azure: "arm"}
+	part := config.Accounts{}
+	if slices.Contains(services, own[core.AWS]) {
+		part.AWS = f.Accounts.AWS
+	}
+	if slices.Contains(services, own[core.GCP]) {
+		part.GCP = f.Accounts.GCP
+	}
+	if slices.Contains(services, own[core.Azure]) {
+		part.Azure = f.Accounts.Azure
+	}
+	if err := accounts(h, file, part); err != nil {
+		return err
+	}
+	ids := config.Identities{}
 	if slices.Contains(services, "iam") {
-		if err := identities(h, file, f.Identities.AWS); err != nil {
-			return err
-		}
+		ids.AWS = f.Identities.AWS
+	}
+	if slices.Contains(services, "gcpiam") {
+		ids.GCP = f.Identities.GCP
+	}
+	if slices.Contains(services, "graph") {
+		ids.Azure = f.Identities.Azure
+	}
+	if err := identities(h, file, ids); err != nil {
+		return err
 	}
 	return apply(h, f.Resources, file, services)
 }
@@ -180,8 +206,19 @@ func typedService(typ string) string {
 
 const iamTarget = "AWSIdentityManagementV20100508"
 
-// identities creates IAM users (with fixed access keys) and roles.
-func identities(h *core.Hub, file string, ids config.AWSIdentities) error {
+// identities creates IAM users (with fixed access keys) and roles, Google service accounts and Azure service
+// principals.
+func identities(h *core.Hub, file string, all config.Identities) error {
+	if err := awsIdentities(h, file, all.AWS); err != nil {
+		return err
+	}
+	if err := googleIdentities(h, file, all.GCP); err != nil {
+		return err
+	}
+	return azureIdentities(h, file, all.Azure)
+}
+
+func awsIdentities(h *core.Hub, file string, ids config.AWSIdentities) error {
 	for _, u := range ids.Users {
 		if err := user(h, u); err != nil {
 			return fmt.Errorf("%s: identities.aws.users %s: %w", file, u.Name, err)

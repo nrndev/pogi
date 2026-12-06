@@ -87,6 +87,21 @@ pogi aws s3 ls
 
 `pogi env` sets `STORAGE_EMULATOR_HOST`, `PUBSUB_EMULATOR_HOST`, `FIRESTORE_EMULATOR_HOST`, `DATASTORE_EMULATOR_HOST`, `SPANNER_EMULATOR_HOST`, `BIGTABLE_EMULATOR_HOST` and, for the Firebase Admin SDK, `FIREBASE_AUTH_EMULATOR_HOST`. The client libraries read them. It also sets the `gcloud` settings (`CLOUDSDK_API_ENDPOINT_OVERRIDES_*`, project `pogi`), so `gcloud` talks to pogi.
 
+It also sets a default region and zone (`CLOUDSDK_COMPUTE_REGION` and `CLOUDSDK_COMPUTE_ZONE`) from pogi's `--gcp-region`, `us-central1` unless you change it. The zone is the region's `-a` zone. So `gcloud compute` commands need no `--zone`:
+
+```bash
+gcloud compute instances create web-1 --image-family=debian-12 --image-project=debian-cloud
+```
+
+```text title="Output"
+There is no default service account for project pogi. Instance web-1 will not have scopes.
+Created [https://www.googleapis.com/compute/v1/projects/pogi/zones/us-central1-a/instances/web-1].
+NAME   ZONE           MACHINE_TYPE   PREEMPTIBLE  INTERNAL_IP  EXTERNAL_IP  STATUS
+web-1  us-central1-a  n1-standard-1               10.128.0.2   34.100.0.3   RUNNING
+```
+
+`--zone` still works, and wins over the default. To use another region, start pogi with `--gcp-region europe-west1`, or run `pogi env --gcp-region europe-west1`.
+
 Some Google APIs have the same paths as others. Memorystore and Filestore both use `/v1/projects/<p>/locations/<l>/instances`, for example. pogi tells them apart by a path prefix: the API's name. For these APIs, include the prefix in the endpoint you give a client library:
 
 ```go
@@ -115,7 +130,31 @@ az login --service-principal -u 00000000-0000-0000-0000-000000000001 -p secret \
 
 You can run the block again: it registers the cloud only the first time.
 
+`pogi env` also sets `AZURE_DEFAULTS_LOCATION` from pogi's `--azure-location`, `eastus` unless you change it. So a command that takes a location works without `-l`:
+
+```bash
+az group create -n demo
+```
+
+```text title="Output"
+{
+  "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/demo",
+  "location": "eastus",
+  "managedBy": null,
+  "name": "demo",
+  "properties": {
+    "provisioningState": "Succeeded"
+  },
+  "tags": {},
+  "type": "Microsoft.Resources/resourceGroups"
+}
+```
+
+`-l` still works, and wins over the default.
+
 Any client ID and secret work. The tenant is pogi's own. After that, Azure Resource Manager (ARM) commands such as `az group create`, `az aks create` and `az aks get-credentials` talk to pogi. Your own `~/.azure` doesn't change, so a new shell talks to real Azure again. pogi doesn't serve the browser sign-in, so plain `az login` doesn't work.
+
+To use more than one AWS account, Google Cloud project or Azure subscription on one pogi, see [Use several accounts](use-several-accounts.md).
 
 ### S3 with bucket names in the host
 
@@ -185,7 +224,7 @@ pogi tf --cloud azure > pogi_override.tf
 | Flag | Meaning |
 |---|---|
 | `--cloud` | `aws` (default), `gcp` or `azure`. |
-| `--region` | Region. Default `us-east-1` for AWS, `us-central1` for Google Cloud. |
+| `--region` | Region. Default `us-east-1` for AWS. For Google Cloud it is the running pogi's `--gcp-region` (`us-central1`). |
 | `--project` | Google Cloud project. Default `pogi`. |
 | `--endpoint` | pogi's address. |
 | `--metadata-host` | `host:port` for the `azurerm` provider. |
@@ -233,6 +272,30 @@ The AWS CDK works without a wrapper, and custom resources work, including the CD
 `pogi.Start(t)` runs everything inside the test process, with no container. With `pogi.Start(t, cfg)` and `cfg, _ := pogi.LoadConfig("testdata/pogi.yaml")`, it also creates what the `pogi.yaml` file lists.
 
 With Testcontainers, run the `ghcr.io/nrndev/pogi` image, expose port 7644, and wait for the log line `Ready.` or for `/_localstack/health`.
+
+## CI
+
+With the binary, start pogi in the background, wait until it is ready, then point your tools at it:
+
+```bash
+pogi start --headless &
+pogi wait --timeout 60s
+eval "$(pogi env)"
+aws s3 mb s3://ci-bucket
+```
+
+```text title="Output"
+make_bucket: ci-bucket
+```
+
+With the image, run `ghcr.io/nrndev/pogi` as a service on port 7644. There is no pogi binary to run `pogi wait`, so retry the health endpoint until it answers:
+
+```bash
+curl --fail --silent --retry 30 --retry-connrefused --retry-all-errors --retry-delay 1 \
+  --output /dev/null http://localhost:7644/_localstack/health
+```
+
+`curl` exits with 0 once pogi is ready. To download container images before the tests need them, run `pogi pull --all`.
 
 ## Check that it works
 

@@ -194,6 +194,7 @@ func (s *Service) Reset() {
 	s.mu.Lock()
 	s.st = state{Orgs: map[string]*org{}}
 	s.mu.Unlock()
+	s.syncClosed()
 }
 
 func (s *Service) Save() ([]byte, error) {
@@ -210,6 +211,7 @@ func (s *Service) Load(b []byte) error {
 	s.mu.Lock()
 	s.st = st
 	s.mu.Unlock()
+	s.syncClosed()
 	return nil
 }
 
@@ -217,8 +219,7 @@ func (s *Service) Load(b []byte) error {
 // one list of documents per level from the root down to the account, for
 // IAM's evaluator. It is nil for management accounts, accounts outside any
 // organization and organizations whose root has SCPs disabled.
-// ponytail: IAM never checks root principals, so SCPs do not restrict a
-// member account's root user as they do on AWS.
+// IAM applies them to the account's root user too (a 12-digit access key).
 func (s *Service) SCPs(account string) [][]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -517,6 +518,7 @@ func (s *Service) listParents(c *core.Ctx, in *struct{ ChildId string }) (any, e
 func (s *Service) createAccount(c *core.Ctx, in *struct {
 	Email, AccountName, RoleName string
 	Tags                         []Tag
+	AccountId                    string // not an AWS member: pogi's account center asks for an id this way, in-process only
 }) (any, error) {
 	if in.Email == "" || in.AccountName == "" {
 		return nil, invalid("Email and AccountName are required.")
@@ -527,9 +529,17 @@ func (s *Service) createAccount(c *core.Ctx, in *struct {
 		s.mu.Unlock()
 		return nil, err
 	}
-	id := core.RandString(12, "0123456789")
-	for id == core.DefaultAccount || s.orgOf(id) != nil {
+	id := in.AccountId
+	if id != "" && c.Internal {
+		if len(id) != 12 || strings.Trim(id, "0123456789") != "" || id == core.DefaultAccount || s.orgOf(id) != nil {
+			s.mu.Unlock()
+			return nil, core.Errorf(409, "DuplicateAccountException", "The account id %s is not a free 12-digit account id.", id)
+		}
+	} else {
 		id = core.RandString(12, "0123456789")
+		for id == core.DefaultAccount || s.orgOf(id) != nil {
+			id = core.RandString(12, "0123456789")
+		}
 	}
 	st := &CreateAccountStatus{Id: newID("car-", 32), AccountName: in.AccountName, State: "IN_PROGRESS", RequestedTimestamp: now()}
 	o.Statuses[st.Id] = st
@@ -581,7 +591,7 @@ func (s *Service) describeAccount(c *core.Ctx, in *struct{ AccountId string }) (
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"Account": a}, nil
+		return map[string]any{"Account": s.named(a)}, nil
 	})
 }
 
@@ -598,7 +608,7 @@ func (s *Service) listAccounts(c *core.Ctx, in *struct{ ParentId string }) (any,
 		}
 		out := []*Account{}
 		for _, id := range ids {
-			out = append(out, o.Accounts[id])
+			out = append(out, s.named(o.Accounts[id]))
 		}
 		return map[string]any{"Accounts": out}, nil
 	})
@@ -652,6 +662,7 @@ func (s *Service) closeAccount(c *core.Ctx, in *struct{ AccountId string }) (any
 			return nil, errf("AccountAlreadyClosedException", "You attempted to close an account that is already closed.")
 		}
 		a.Status, a.State = "SUSPENDED", "SUSPENDED"
+		s.hub.SetClosed(core.AWS, s.closedIDs()) // the lock is held: not syncClosed
 		return nil, nil
 	})
 }
@@ -1143,8 +1154,8 @@ func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	at := core.Table{Name: "Accounts", Columns: []string{"Account", "Name", "Email", "Status", "Parent", "Organization"}}
-	ot := core.Table{Name: "Organizational units", Columns: []string{"OU", "Name", "Parent", "Organization"}}
-	pt := core.Table{Name: "Policies", Columns: []string{"Policy", "Name", "Type", "Targets", "Organization"}}
+	ot := core.Table{Name: "Organizational units", Columns: []string{"OU", "Name", "Parent", "Organization", "Account"}}
+	pt := core.Table{Name: "Policies", Columns: []string{"Policy", "Name", "Type", "Targets", "Organization", "Account"}}
 	for _, m := range core.SortedKeys(s.st.Orgs) {
 		o := s.st.Orgs[m]
 		for _, id := range core.SortedKeys(o.Accounts) {
@@ -1152,7 +1163,7 @@ func (s *Service) Resources() []core.Table {
 			at.Rows = append(at.Rows, []string{a.Id, a.Name, a.Email, a.Status, o.Parents[id], o.Id})
 		}
 		for _, id := range core.SortedKeys(o.OUs) {
-			ot.Rows = append(ot.Rows, []string{id, o.OUs[id].Name, o.Parents[id], o.Id})
+			ot.Rows = append(ot.Rows, []string{id, o.OUs[id].Name, o.Parents[id], o.Id, m})
 		}
 		for _, id := range core.SortedKeys(o.Policies) {
 			n := 0
@@ -1162,7 +1173,7 @@ func (s *Service) Resources() []core.Table {
 				}
 			}
 			p := o.Policies[id].PolicySummary
-			pt.Rows = append(pt.Rows, []string{id, p.Name, p.Type, strconv.Itoa(n), o.Id})
+			pt.Rows = append(pt.Rows, []string{id, p.Name, p.Type, strconv.Itoa(n), o.Id, m})
 		}
 	}
 	return []core.Table{at, ot, pt}
@@ -1187,4 +1198,127 @@ func (s *Service) Inspect(table, id string) any {
 		return map[string]any{"resource": v, "parent": o.Parents[id], "policies": o.Attached[id], "tags": maps.Clone(o.Tags[id])}
 	}
 	return nil
+}
+
+// Accounts lists the accounts of every organization, for the account center.
+func (s *Service) Accounts() []core.Account {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []core.Account
+	for _, o := range s.st.Orgs {
+		for _, a := range o.Accounts {
+			status := "active"
+			if a.Status == "SUSPENDED" {
+				status = "closed"
+			}
+			name := a.Name
+			if name == a.Id { // an organization names its management account by its id
+				name = ""
+			}
+			out = append(out, core.Account{ID: a.Id, Name: name, Email: a.Email, Status: status, Created: true, Protected: a.Id == o.MasterAccountId})
+		}
+	}
+	return out
+}
+
+// syncClosed tells the hub which accounts are suspended, so it refuses their calls.
+func (s *Service) syncClosed() {
+	s.mu.Lock()
+	ids := s.closedIDs()
+	s.mu.Unlock()
+	s.hub.SetClosed(core.AWS, ids)
+}
+
+// closedIDs lists the suspended accounts; lock held.
+func (s *Service) closedIDs() []string {
+	var ids []string
+	for _, o := range s.st.Orgs {
+		for _, a := range o.Accounts {
+			if a.Status == "SUSPENDED" {
+				ids = append(ids, a.Id)
+			}
+		}
+	}
+	return ids
+}
+
+const orgTarget = "AWSOrganizationsV20161128"
+
+// CreateAccount makes an account for the account center with CreateAccount, as the default account (the
+// management account of an organization). With no organization it makes one first.
+func (s *Service) CreateAccount(in core.NewAccount) (core.Account, error) {
+	mgmt := core.DefaultAccount
+	s.mu.Lock()
+	o := s.orgOf(mgmt)
+	s.mu.Unlock()
+	note := ""
+	if o == nil {
+		note = "There was no organization, so pogi made one first, with " + mgmt + " as its management account."
+		if err := s.hub.Call(mgmt, s.hub.Cfg.Region, orgTarget, "CreateOrganization", map[string]string{"FeatureSet": "ALL"}, nil); err != nil {
+			return core.Account{}, err
+		}
+	} else if o.MasterAccountId != mgmt {
+		return core.Account{}, core.Errorf(409, "AccessDeniedException", "The default account %s is a member of another organization, so it cannot create accounts.", mgmt)
+	}
+	email := in.Email
+	if email == "" {
+		email = cmp.Or(slug(in.Name), "account") + "@example.com"
+	}
+	var out struct{ CreateAccountStatus CreateAccountStatus }
+	err := s.hub.Call(mgmt, s.hub.Cfg.Region, orgTarget, "CreateAccount",
+		map[string]string{"Email": email, "AccountName": in.Name, "AccountId": in.ID}, &out)
+	if err == nil { // the answer to CreateAccount is IN_PROGRESS; the status has the id
+		err = s.hub.Call(mgmt, s.hub.Cfg.Region, orgTarget, "DescribeCreateAccountStatus",
+			map[string]string{"CreateAccountRequestId": out.CreateAccountStatus.Id}, &out)
+	}
+	if err != nil {
+		return core.Account{}, err
+	}
+	return core.Account{Cloud: core.AWS, ID: out.CreateAccountStatus.AccountId, Name: in.Name, Email: email, Status: "active", Created: true, Note: note}, nil
+}
+
+// slug turns a name into lower-case letters, digits and hyphens.
+func slug(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(name) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case b.Len() > 0 && !strings.HasSuffix(b.String(), "-"):
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// RenameAccount is PutAccountName: the name is kept by the hub, so Organizations and the Account Management
+// API show the same one.
+func (s *Service) RenameAccount(id, name string) error {
+	s.hub.SetAccountName(id, name)
+	return nil
+}
+
+// CloseAccount is CloseAccount, called by the management account of the organization that holds id.
+func (s *Service) CloseAccount(id string) error {
+	s.mu.Lock()
+	o := s.orgOf(id)
+	s.mu.Unlock()
+	if o == nil {
+		return core.Errorf(409, "AccountNotFoundException", "Account %s is not a member of an organization, so it cannot be closed. Create it first.", id)
+	}
+	return s.hub.Call(o.MasterAccountId, s.hub.Cfg.Region, orgTarget, "CloseAccount", map[string]string{"AccountId": id}, nil)
+}
+
+// ReopenAccount is refused: AWS has no reopen for a closed account. A reset clears it.
+func (s *Service) ReopenAccount(id string) error {
+	return core.Errorf(409, "OperationNotSupported", "AWS cannot reopen a closed account (there is no such API). A pogi reset clears it.")
+}
+
+// named is a copy of the account with the name PutAccountName gave it, if any.
+func (s *Service) named(a *Account) *Account {
+	c := *a
+	if n := s.hub.AccountNameSet(a.Id); n != "" {
+		c.Name = n
+	}
+	return &c
 }

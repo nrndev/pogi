@@ -433,7 +433,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h := s.ops[c.Op]
 	if h == nil {
-		fail(w, c, core.Errorf(400, "InvalidAction", "The action %s is not valid for this web service.", c.Op))
+		fail(w, c, core.Errorf(400, "InvalidAction", "pogi does not implement %s.%s yet", c.Service, c.Op))
 		return
 	}
 	if err := c.Intercept(); err != nil {
@@ -1770,9 +1770,9 @@ func (s *Service) Resources() []core.Table {
 	defer s.mu.Unlock()
 	it := core.Table{Name: "Instances", Columns: []string{"Instance", "State", "Type", "Image", "Private IP", "Region", "Account"}}
 	vt := core.Table{Name: "VPCs", Columns: []string{"VPC", "CIDR", "Default", "Region", "Account"}}
-	st := core.Table{Name: "Subnets", Columns: []string{"Subnet", "VPC", "CIDR", "Zone"}}
-	gt := core.Table{Name: "Security groups", Columns: []string{"Group", "Name", "VPC", "Region"}}
-	kt := core.Table{Name: "Key pairs", Columns: []string{"Name", "Type", "Fingerprint", "Region"}}
+	st := core.Table{Name: "Subnets", Columns: []string{"Subnet", "VPC", "CIDR", "Zone", "Account"}}
+	gt := core.Table{Name: "Security groups", Columns: []string{"Group", "Name", "VPC", "Region", "Account"}}
+	kt := core.Table{Name: "Key pairs", Columns: []string{"Name", "Type", "Fingerprint", "Region", "Account"}}
 	for _, k := range core.SortedKeys(s.st.Regions) {
 		r := s.st.Regions[k]
 		for _, id := range core.SortedKeys(r.Instances) {
@@ -1785,15 +1785,15 @@ func (s *Service) Resources() []core.Table {
 		}
 		for _, id := range core.SortedKeys(r.Subnets) {
 			sn := r.Subnets[id]
-			st.Rows = append(st.Rows, []string{sn.SubnetId, sn.VpcId, sn.CidrBlock, sn.AvailabilityZone})
+			st.Rows = append(st.Rows, []string{sn.SubnetId, sn.VpcId, sn.CidrBlock, sn.AvailabilityZone, r.Account})
 		}
 		for _, id := range core.SortedKeys(r.Groups) {
 			g := r.Groups[id]
-			gt.Rows = append(gt.Rows, []string{g.GroupId, g.GroupName, g.VpcId, r.Name})
+			gt.Rows = append(gt.Rows, []string{g.GroupId, g.GroupName, g.VpcId, r.Name, r.Account})
 		}
 		for _, name := range core.SortedKeys(r.Keys) {
 			kp := r.Keys[name]
-			kt.Rows = append(kt.Rows, []string{kp.KeyName, kp.KeyType, kp.KeyFingerprint, r.Name})
+			kt.Rows = append(kt.Rows, []string{kp.KeyName, kp.KeyType, kp.KeyFingerprint, r.Name, r.Account})
 		}
 	}
 	return []core.Table{it, vt, st, gt, kt}

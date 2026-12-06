@@ -1172,11 +1172,11 @@ func (s *Service) Reset() { s.Load([]byte("{}")) }
 func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stores := core.Table{Name: "Stores", Columns: []string{"Name", "Key-values", "Snapshots", "Revisions", "Created"}}
+	stores := core.Table{Name: "Stores", Columns: []string{"Name", "Key-values", "Snapshots", "Revisions", "Created", "Location"}}
 	kvs := core.Table{Name: "Key-values", Columns: []string{"Setting", "Store", "Key", "Label", "Content type", "Value", "Locked", "Last modified"}}
 	for _, n := range core.SortedKeys(s.st.Stores) {
 		st := s.st.Stores[n]
-		stores.Rows = append(stores.Rows, []string{n, strconv.Itoa(len(st.Cur)), strconv.Itoa(len(st.Snapshots)), strconv.Itoa(len(st.History)), st.Created.Format(time.DateTime)})
+		stores.Rows = append(stores.Rows, []string{n, strconv.Itoa(len(st.Cur)), strconv.Itoa(len(st.Snapshots)), strconv.Itoa(len(st.History)), st.Created.Format(time.DateTime), s.st.ARM.LocationOf("Microsoft.AppConfiguration/configurationStores", n)})
 		for _, x := range st.settings(time.Time{}, false) {
 			kvs.Rows = append(kvs.Rows, []string{settingID(n, x), n, x.Key, x.Label, deref(x.ContentType), deref(x.Value), strconv.FormatBool(x.Locked), x.Modified.Format(time.DateTime)})
 		}

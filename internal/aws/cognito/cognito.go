@@ -1824,13 +1824,13 @@ func (s *Service) Resources() []core.Table {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pools := core.Table{Name: "User pools", Columns: []string{"Id", "Name", "Region", "Account", "Users", "Clients"}}
-	users := core.Table{Name: "Users", Columns: []string{"Pool", "Username", "Status", "Enabled", "Email"}}
+	users := core.Table{Name: "Users", Columns: []string{"Pool", "Username", "Status", "Enabled", "Email", "Account"}}
 	for _, id := range core.SortedKeys(s.st.Pools) {
 		p := s.st.Pools[id]
 		pools.Rows = append(pools.Rows, []string{p.ID, p.Name, p.Region, p.Account, strconv.Itoa(len(p.Users)), strconv.Itoa(len(p.Clients))})
 		for _, k := range core.SortedKeys(p.Users) {
 			u := p.Users[k]
-			users.Rows = append(users.Rows, []string{p.ID, u.Username, u.Status, strconv.FormatBool(u.Enabled), u.Attrs["email"]})
+			users.Rows = append(users.Rows, []string{p.ID, u.Username, u.Status, strconv.FormatBool(u.Enabled), u.Attrs["email"], p.Account})
 		}
 	}
 	return []core.Table{pools, users}

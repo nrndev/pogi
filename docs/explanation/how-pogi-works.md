@@ -53,6 +53,34 @@ Every request that reaches a service goes into the request log: the service, the
 
 Each request also gets a trace ID, a label that ties the steps of one chain together. A flow is one chain of calls and deliveries that share a trace ID. pogi's own bookkeeping, such as the trace ID, travels beside each message, never inside the attributes or properties of your message. Your code sees the same message it would see on the real cloud. [Flows and the Map](flows-and-the-map.md) explains how trace IDs become flows.
 
+## Accounts, projects and subscriptions
+
+Each cloud has its own way to keep one environment apart from another. pogi follows it, so dev, staging and test can share one pogi.
+
+| Cloud | Name | Where pogi reads it |
+|---|---|---|
+| AWS | Account | The access key. A key of 12 digits acts as that account. Any other key, such as `test`, acts as the default account, `000000000000`. An assumed role acts as the account in its ARN. |
+| Google Cloud | Project | The project in the request URL, such as `projects/dev-proj/topics/orders`. |
+| Azure | Subscription | The subscription in the resource ID, such as `/subscriptions/<id>/resourceGroups/...`. |
+
+pogi makes an account, project or subscription the first time something uses it. There is no step to create one, except that an Organizations account is made with `CreateAccount`.
+
+**What is kept apart.** A resource made in one account, project or subscription is not in the list of another. Two of them can use the same name. The console shows one at a time, chosen with its scope bar, and Activity, the Map, search and the cost estimate follow that choice. Every generated service (the AWS and Google Cloud long tail and the Azure resource types) is checked for this by a test that makes a resource in one and lists it in another.
+
+**What is shared on purpose,** as on the real clouds:
+
+- S3 bucket names and Cloud Storage bucket names are one set for every account or project. A second one that asks for a taken name is refused.
+- Azure names that are DNS names are held once: storage accounts, Key Vault, Event Hubs and Service Bus namespaces, and App Configuration stores. A second subscription that asks for a taken name gets a conflict.
+- A few AWS services show a resource to other accounts by design, such as a Resource Access Manager share and IAM Identity Center.
+
+**What pogi's limits are today.**
+
+- With IAM off, access across accounts is not checked: a caller who knows another account's ARN or URL can reach it. In `soft` and `strict` mode a call to another account needs both sides to allow it, for S3, SQS, SNS, KMS, Lambda and Secrets Manager. Other services' resource policies are not checked. See [IAM: record, then enforce](iam.md#how-do-calls-between-accounts-work).
+- The IoT broker is one for every account. A message from an MQTT client counts as the default account's, and a subscriber in any account hears a topic.
+- The Cosmos DB data plane (the SDK and the key) has one database namespace for all accounts. A database made through one account's ARM calls stays with it.
+
+[Use several accounts](../how-to/use-several-accounts.md) shows each of these with real commands.
+
 ## Where does state live?
 
 In memory by default, so a restart starts clean. You can write it to disk with a storage mode, or save it under a name with a snapshot. Each service keeps its own state, so you can reset one service or all of them. See [Save and load snapshots](../how-to/save-and-load-snapshots.md).
@@ -70,7 +98,7 @@ pogi replaces several tools with one program that needs nothing else to run. The
 | No account, no token | There is no license check, and pogi does not phone home. |
 | Bind address | pogi listens on `127.0.0.1` (and `::1`) by default. A `--host` that other machines can reach needs `--allow-external`, except inside Docker, where it is implied. |
 
-For what carries over from LocalStack, see [LocalStack mapping](../reference/localstack-mapping.md). For the feature table, see [pogi compared](../reference/compared.md).
+For what carries over from LocalStack, see [LocalStack mapping](../reference/localstack-mapping.md).
 
 ## What pogi does not do
 

@@ -25,6 +25,7 @@ import (
 	"cloud.google.com/go/run/apiv2/runpb"
 	"github.com/nrndev/pogi/internal/core"
 	"github.com/nrndev/pogi/internal/gcp/gapi"
+	"github.com/nrndev/pogi/internal/gcp/iamcond"
 	"github.com/nrndev/pogi/internal/gcp/serverless"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -329,6 +330,9 @@ func (s *Service) GetIamPolicy(_ context.Context, r *iampb.GetIamPolicyRequest) 
 func (s *Service) SetIamPolicy(_ context.Context, r *iampb.SetIamPolicyRequest) (*iampb.Policy, error) {
 	if r.Policy == nil {
 		return nil, gapi.Invalid("The policy is required")
+	}
+	if err := iamcond.Validate(r.Policy); err != nil {
+		return nil, err
 	}
 	p := proto.Clone(r.Policy).(*iampb.Policy)
 	p.Etag = []byte(core.RandHex(4))
