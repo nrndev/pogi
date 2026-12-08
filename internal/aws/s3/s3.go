@@ -496,6 +496,7 @@ func (b *Bucket) latest(key string) *Object {
 
 // put stores a new version according to the bucket's versioning state.
 func (b *Bucket) put(o *Object) {
+	b.defaultEncryption(o)
 	b.applyDefaultRetention(o)
 	switch b.Versioning {
 	case "Enabled":

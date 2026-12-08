@@ -167,7 +167,7 @@ var configs = map[string]struct{ missing, def string }{
 	"publicAccessBlock": {"NoSuchPublicAccessBlockConfiguration", ""}, // new buckets start with defaultPublicAccessBlock
 	"tagging":           {"NoSuchTagSet", ""},
 	"ownershipControls": {"OwnershipControlsNotFoundError", ""}, // new buckets start with defaultOwnership; deleting it makes this error
-	"encryption":        {"", `<ServerSideEncryptionConfiguration xmlns="` + xmlns + `"><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault><BucketKeyEnabled>false</BucketKeyEnabled></Rule></ServerSideEncryptionConfiguration>`},
+	"encryption":        {"", `<ServerSideEncryptionConfiguration xmlns="` + xmlns + `"><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault><BucketKeyEnabled>false</BucketKeyEnabled><BlockedEncryptionTypes><EncryptionType>SSE-C</EncryptionType></BlockedEncryptionTypes></Rule></ServerSideEncryptionConfiguration>`},
 	"logging":           {"", `<BucketLoggingStatus xmlns="` + xmlns + `"></BucketLoggingStatus>`},
 	"accelerate":        {"", `<AccelerateConfiguration xmlns="` + xmlns + `"></AccelerateConfiguration>`},
 	"requestPayment":    {"", `<RequestPaymentConfiguration xmlns="` + xmlns + `"><Payer>BucketOwner</Payer></RequestPaymentConfiguration>`},
@@ -225,6 +225,8 @@ func (s *Service) getConfig(sub string) handler {
 			}
 			if doc == "" {
 				doc = spec.def
+			} else if sub == "encryption" {
+				doc = encryptionDoc(doc)
 			}
 			return nil
 		})

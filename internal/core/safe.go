@@ -46,9 +46,11 @@ func (h *Hub) guard(svc Service, w *recorder, r *http.Request, c *Ctx) {
 		if bw, ok := w.ResponseWriter.(*bufferWriter); ok { // held for persistence: nothing has reached the client yet
 			bw.status = 0
 			bw.buf.Reset()
-			w.status = 0
+			w.status, w.code = 0, 0
 			w.body.Reset()
+			w.held.Reset()
 		}
+		w.commit() // a response held back for its content-length counts as started: send what there is
 		if w.status != 0 {
 			return // the response has started; a second header would be wrong
 		}

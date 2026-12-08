@@ -201,6 +201,7 @@ var queryCodes = map[string]string{
 	"DashboardNotFoundError":               "ResourceNotFound;Sender",
 	"DashboardInvalidInputError":           "InvalidParameterInput;Sender",
 	"InvalidFormatFault":                   "InvalidFormat;Sender",
+	"ValidationException":                  "ValidationError;Sender",
 }
 
 func (s *Service) Info() core.Info {

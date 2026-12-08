@@ -35,7 +35,7 @@ func TestWAFv2(t *testing.T) {
 		t.Fatalf("get ip set: %v %+v", err, g)
 	}
 	// Lock tokens guard updates and change with each one.
-	if _, err := c.UpdateIPSet(ctx, &wafv2.UpdateIPSetInput{Name: aws.String("block"), Scope: types.ScopeRegional, Id: ip.Summary.Id, Addresses: []string{"10.0.0.0/8", "192.168.0.0/16"}, LockToken: aws.String("stale")}); !errors.As(err, new(*types.WAFOptimisticLockException)) {
+	if _, err := c.UpdateIPSet(ctx, &wafv2.UpdateIPSetInput{Name: aws.String("block"), Scope: types.ScopeRegional, Id: ip.Summary.Id, Addresses: []string{"10.0.0.0/8", "192.168.0.0/16"}, LockToken: aws.String("00000000-0000-0000-0000-000000000000")}); !errors.As(err, new(*types.WAFOptimisticLockException)) {
 		t.Fatalf("stale lock token: %T %v", err, err)
 	}
 	up, err := c.UpdateIPSet(ctx, &wafv2.UpdateIPSetInput{Name: aws.String("block"), Scope: types.ScopeRegional, Id: ip.Summary.Id, Addresses: []string{"10.0.0.0/8", "192.168.0.0/16"}, LockToken: g.LockToken})

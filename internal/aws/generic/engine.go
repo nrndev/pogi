@@ -35,7 +35,7 @@ func Services() []Factory {
 var globalServices = map[string]bool{"globalaccelerator": true, "route53": true, "account": true, "shield": true}
 
 // arnSep is the separator after the first segment of an ARN's resource part (default "/").
-var arnSep = map[string]string{"backup": ":"}
+var arnSep = map[string]string{"backup": ":", "lambda-microvms": ":"}
 
 // arnService is the service part of ARNs where it differs from the endpoint prefix.
 var arnService = map[string]string{"bedrock-agent": "bedrock", "bedrock-agent-runtime": "bedrock", "bedrock-runtime": "bedrock", "bedrock-agentcore-control": "bedrock-agentcore", "sagemaker": "sagemaker"}
@@ -253,7 +253,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // run validates a call, then runs its override or the default behaviour, then its hooks.
 func (s *Service) run(c *Call) (map[string]any, error) {
 	if c.op.in != nil {
-		if msg := validate(c.op.in, c.In, true, nil); msg != "" {
+		if msg := validate(c.op.in, c.In, true, nil, limitRules[s.meta.Name], c.Op); msg != "" {
 			return nil, c.m.modelErr(c.op, eInvalid, "", msg)
 		}
 	}

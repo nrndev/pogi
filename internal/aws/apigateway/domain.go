@@ -129,7 +129,7 @@ func (s *Service) domainRoutes() {
 			in.EndpointConfiguration = &EndpointConfiguration{Types: []string{"EDGE"}, IpAddressType: "ipv4"}
 		}
 		if slices.Contains(in.EndpointConfiguration.Types, "REGIONAL") {
-			in.RegionalDomainName = "d-" + core.RandString(10, "abcdefghijklmnopqrstuvwxyz0123456789") + ".execute-api." + c.Region + ".amazonaws.com"
+			in.RegionalDomainName = "d-" + core.RandString(10, "abcdefghijklmnopqrstuvwxyz0123456789") + ".execute-api.localhost" // pogi's own host for a regional domain name, served like the custom domain itself
 			in.RegionalHostedZoneID = "Z1UJRXOUMOOFQ8"
 		} else {
 			now := core.Time(time.Now())
@@ -276,7 +276,7 @@ func (s *Service) httpDomainRoutes() {
 			dc.DomainNameStatus = "AVAILABLE"
 			dc.SecurityPolicy = cmp.Or(dc.SecurityPolicy, "TLS_1_2")
 			dc.IPAddressType = cmp.Or(dc.IPAddressType, "ipv4")
-			dc.APIGatewayDomainName = "d-" + core.RandString(10, "abcdefghijklmnopqrstuvwxyz0123456789") + ".execute-api." + c.Region + ".amazonaws.com"
+			dc.APIGatewayDomainName = "d-" + core.RandString(10, "abcdefghijklmnopqrstuvwxyz0123456789") + ".execute-api.localhost"
 			dc.HostedZoneID = "Z1UJRXOUMOOFQ8"
 		}
 		s.st.HTTPDomains[in.DomainName] = in
@@ -428,12 +428,32 @@ func hostName(host string) string {
 	return strings.ToLower(host)
 }
 
-// customHost reports whether host is a registered custom domain name.
+// domainNameFor is the registered custom domain name that host stands for: the name itself, or the regional
+// domain name API Gateway gave it. It is "" for any other host. Lock held.
+func (s *Service) domainNameFor(host string) string {
+	if s.domainTaken(host) {
+		return host
+	}
+	for name, d := range s.st.Domains {
+		if d.RegionalDomainName == host {
+			return name
+		}
+	}
+	for name, d := range s.st.HTTPDomains {
+		for _, dc := range d.DomainNameConfigurations {
+			if dc.APIGatewayDomainName == host {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// customHost reports whether host is a registered custom domain name or the regional name of one.
 func (s *Service) customHost(host string) bool {
-	host = hostName(host)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.domainTaken(host)
+	return s.domainNameFor(hostName(host)) != ""
 }
 
 // viaDomain resolves a call that arrived on a custom domain: it picks the
@@ -441,7 +461,7 @@ func (s *Service) customHost(host string) bool {
 // the API id and the path as the API's own host sees it (stage first).
 // Lock held.
 func (s *Service) viaDomain(x *call) error {
-	host := hostName(x.r.Host)
+	host := s.domainNameFor(hostName(x.r.Host))
 	type target struct{ key, api, stage string }
 	var cands []target
 	if d := s.st.Domains[host]; d != nil {

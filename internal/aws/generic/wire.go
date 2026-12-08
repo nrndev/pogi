@@ -923,6 +923,31 @@ func (m *model) jsonVersion() string {
 	return "1.0"
 }
 
+// restJSONTypes are the REST-JSON services that AWS answers with another content-type than application/json.
+var restJSONTypes = map[string]string{"amp": "application/x-amz-json-1.1", "rum": "application/x-amz-json-1.1"}
+
+func (m *model) restJSONType() string {
+	if t := restJSONTypes[m.meta.Name]; t != "" {
+		return t
+	}
+	return "application/json"
+}
+
+// messageKey is the member that holds the message of the error code: the one its exception shape
+// declares ("Message" or "message"). A code the model does not know gets "message".
+func (m *model) messageKey(code string) string {
+	for _, sh := range m.errs {
+		if sh.Name == code || (sh.Error != nil && sh.Error.Code == code) {
+			for _, k := range []string{"Message", "message"} {
+				if sh.Members[k] != nil {
+					return k
+				}
+			}
+		}
+	}
+	return "message"
+}
+
 func (s *Service) respondREST(w http.ResponseWriter, m *model, wire int, op *operation, out map[string]any) {
 	status := op.HTTP.ResponseCode
 	if status == 0 {
@@ -930,7 +955,7 @@ func (s *Service) respondREST(w http.ResponseWriter, m *model, wire int, op *ope
 	}
 	sh := op.out
 	var body []byte
-	ct := "application/json"
+	ct := m.restJSONType()
 	if wire == wRestXML {
 		ct = "application/xml"
 	}
@@ -1008,7 +1033,7 @@ func (m *model) writeErr(w http.ResponseWriter, c *core.Ctx, wire int, err error
 	e := core.AsError(err)
 	switch wire {
 	case wJSON:
-		core.WriteJSONError(w, c, m.jsonVersion(), e)
+		core.WriteJSONErrorKey(w, c, m.jsonVersion(), e, m.messageKey(e.Code))
 	case wCBOR:
 		c.ErrCode = e.Code
 		cborReply(w, e.Status, map[string]string{"__type": e.Code, "message": e.Msg})
@@ -1021,7 +1046,7 @@ func (m *model) writeErr(w http.ResponseWriter, c *core.Ctx, wire int, err error
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>`+"\n"+`<Response><Errors><Error><Code>%s</Code><Message>%s</Message></Error></Errors><RequestID>%s</RequestID></Response>`,
 			xmlEsc.Replace(e.Code), xmlEsc.Replace(e.Msg), c.RequestID)
 	case wRestJSON:
-		core.RESTJSONError(w, c, e)
+		core.RESTJSONErrorAs(w, c, e, m.restJSONType())
 	default:
 		c.ErrCode = e.Code
 		kind := "Sender"

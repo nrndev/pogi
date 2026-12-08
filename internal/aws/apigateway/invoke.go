@@ -85,7 +85,7 @@ func (s *Service) invoke(w http.ResponseWriter, r *http.Request) {
 	rest, api := s.st.Rest[x.apiID], s.st.HTTP[x.apiID]
 	ws := api != nil && api.ProtocolType == "WEBSOCKET"
 	var err error
-	if x.apiID == "" { // a custom domain name
+	if x.apiID == "" || s.domainNameFor(hostName(r.Host)) != "" { // a custom domain name, or its regional name
 		if err = s.viaDomain(x); err == nil {
 			rest, api = s.st.Rest[x.apiID], s.st.HTTP[x.apiID]
 			ws = api != nil && api.ProtocolType == "WEBSOCKET"

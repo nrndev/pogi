@@ -187,7 +187,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusOK
 	if err != nil {
 		e := core.AsError(err)
-		body := map[string]any{"__type": e.Code, "message": e.Msg}
+		body := map[string]any{"__type": e.Code, core.JSONMessageKey(c.Service, e.Code): e.Msg}
 		var ae *apiError
 		if errors.As(err, &ae) {
 			maps.Copy(body, ae.extra)

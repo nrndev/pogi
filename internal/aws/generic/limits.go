@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -26,13 +27,59 @@ import (
 type checker struct {
 	required bool
 	skip     map[string]bool
+	omit     bool            // the service leaves the value out of its messages
+	patterns map[string]bool // shapes whose pattern AWS enforces
 	errs     []string
 }
 
+// rules are the model rules AWS was seen to enforce for one service, and how it words them (limitrules.go).
+type rules struct {
+	null     bool            // a missing required member is rejected
+	omit     bool            // "Value at 'x'" instead of "Value 'v' at 'x'"
+	omitOps  map[string]bool // operations that differ from omit
+	nullSkip map[string]bool // operations that answer a missing required member in another way
+	patterns map[string]bool // shapes whose pattern is enforced
+}
+
+func set(names ...string) map[string]bool {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+// omits reports whether the service leaves the value out of the messages of an operation.
+func (r rules) omits(op string) bool {
+	if o, ok := r.omitOps[op]; ok {
+		return o
+	}
+	return r.omit
+}
+
+var (
+	reMu    sync.Mutex
+	reCache = map[string]*regexp.Regexp{}
+)
+
+// matches reports whether s fits a model pattern. AWS reads the pattern as Java does, whole string. A
+// pattern that Go cannot read is not checked.
+func matches(pat, s string) bool {
+	reMu.Lock()
+	re, ok := reCache[pat]
+	if !ok {
+		re, _ = regexp.Compile(`^(?:` + pat + `)$`) // nil when Go cannot read it
+		reCache[pat] = re
+	}
+	reMu.Unlock()
+	return re == nil || re.MatchString(s)
+}
+
 // validate checks the limits of an input, and its required members when required is set. It returns
-// AWS's message ("2 validation errors detected: Value ..."), or "" when the input is fine.
-func validate(sh *shape, in map[string]any, required bool, skip map[string]bool) string {
-	ck := &checker{required: required, skip: skip}
+// AWS's message ("2 validation errors detected: Value ..."), or "" when the input is fine. rl says which
+// patterns to check and how to word the failures.
+func validate(sh *shape, in map[string]any, required bool, skip map[string]bool, rl rules, op string) string {
+	ck := &checker{required: required, skip: skip, omit: rl.omits(op), patterns: rl.patterns}
 	ck.structure(sh, in, "")
 	switch len(ck.errs) {
 	case 0:
@@ -65,7 +112,11 @@ func (ck *checker) structure(sh *shape, v map[string]any, path string) {
 // parameter that is not a number) is left to the service.
 func (ck *checker) value(sh *shape, x any, path string) {
 	fail := func(what string) {
-		ck.errs = append(ck.errs, fmt.Sprintf("Value '%s' at '%s' failed to satisfy constraint: Member must %s", show(x), path, what))
+		v := "'" + show(x) + "' "
+		if ck.omit || sh.Sensitive {
+			v = ""
+		}
+		ck.errs = append(ck.errs, fmt.Sprintf("Value %sat '%s' failed to satisfy constraint: Member must %s", v, path, what))
 	}
 	switch sh.Type {
 	case "structure":
@@ -101,6 +152,9 @@ func (ck *checker) value(sh *shape, x any, path string) {
 			return
 		}
 		checkSize(sh, float64(utf8.RuneCountInString(s)), fail)
+		if sh.Pattern != "" && ck.patterns[sh.Name] && !matches(sh.Pattern, s) {
+			fail("satisfy regular expression pattern: " + sh.Pattern)
+		}
 		if len(sh.Enum) > 0 && !slices.Contains(sh.Enum, s) {
 			fail("satisfy enum value set: [" + strings.Join(sh.Enum, ", ") + "]")
 		}
@@ -275,7 +329,9 @@ func CheckInput(svc core.Service, c *core.Ctx, w http.ResponseWriter, r *http.Re
 		if err != nil || op == nil || op.in == nil {
 			continue
 		}
-		msg := validate(op.in, in, false, limitSkip[svc.Info().Name])
+		rl := limitRules[m.meta.Name]
+
+		msg := validate(op.in, in, rl.null && !rl.nullSkip[op.Name] && (wire == wJSON || wire == wQuery), limitSkip[svc.Info().Name], rl, op.Name)
 		if msg == "" {
 			return false
 		}

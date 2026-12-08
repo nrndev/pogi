@@ -153,7 +153,7 @@ func (p *RPC) writeErr(w http.ResponseWriter, c *Ctx, wire int, err error) {
 		WriteQueryError(w, c, p.XMLNS, e.Status, code, e.Msg)
 	case wireCBOR, wireXCBOR:
 		cborHeaders(w, wire)
-		if qc, ok := p.QueryCodes[e.Code]; ok {
+		if qc := p.queryError(e); qc != "" {
 			w.Header().Set("x-amzn-query-error", qc)
 		}
 		w.Header().Set("x-amzn-RequestId", c.RequestID)
@@ -161,11 +161,27 @@ func (p *RPC) writeErr(w http.ResponseWriter, c *Ctx, wire int, err error) {
 		w.WriteHeader(e.Status)
 		w.Write(EncodeCBOR(map[string]string{"__type": e.Code, "message": e.Msg}))
 	default:
-		if qc, ok := p.QueryCodes[e.Code]; ok {
+		if qc := p.queryError(e); qc != "" {
 			w.Header().Set("x-amzn-query-error", qc)
 		}
 		WriteJSONError(w, c, p.JSONVersion, e)
 	}
+}
+
+// queryError is the x-amzn-query-error header of a JSON error: "<Query code>;<Sender or Receiver>". Only
+// services that are awsQueryCompatible (QueryCodes is set) send it. A code with no entry in QueryCodes is
+// its own Query code.
+func (p *RPC) queryError(e *Error) string {
+	if p.QueryCodes == nil {
+		return ""
+	}
+	if qc, ok := p.QueryCodes[e.Code]; ok {
+		return qc
+	}
+	if e.Status >= 500 {
+		return e.Code + ";Receiver"
+	}
+	return e.Code + ";Sender"
 }
 
 // WriteJSON writes an AWS JSON protocol response.
@@ -185,9 +201,14 @@ func WriteJSON(w http.ResponseWriter, c *Ctx, version string, status int, out an
 
 // WriteJSONError writes an AWS JSON protocol error.
 func WriteJSONError(w http.ResponseWriter, c *Ctx, version string, e *Error) {
+	WriteJSONErrorKey(w, c, version, e, JSONMessageKey(c.Service, e.Code))
+}
+
+// WriteJSONErrorKey is WriteJSONError with the message under the member msgKey ("message" or "Message").
+func WriteJSONErrorKey(w http.ResponseWriter, c *Ctx, version string, e *Error, msgKey string) {
 	c.ErrCode = e.Code
 	w.Header().Set("X-Amzn-ErrorType", e.Code)
-	WriteJSON(w, c, version, e.Status, map[string]string{"__type": e.Code, "message": e.Msg})
+	WriteJSON(w, c, version, e.Status, map[string]string{"__type": e.Code, msgKey: e.Msg})
 }
 
 // WriteQueryError writes an AWS Query protocol error.
@@ -213,9 +234,14 @@ func WriteQueryError(w http.ResponseWriter, c *Ctx, xmlns string, status int, co
 
 // RESTJSONError writes the error format of REST-JSON services (Lambda, API Gateway…).
 func RESTJSONError(w http.ResponseWriter, c *Ctx, err error) {
+	RESTJSONErrorAs(w, c, err, "application/json")
+}
+
+// RESTJSONErrorAs is RESTJSONError with another content-type (a few services answer x-amz-json-1.1).
+func RESTJSONErrorAs(w http.ResponseWriter, c *Ctx, err error, contentType string) {
 	e := AsError(err)
 	c.ErrCode = e.Code
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Amzn-ErrorType", e.Code)
 	w.Header().Set("x-amzn-RequestId", c.RequestID)
 	w.WriteHeader(e.Status)

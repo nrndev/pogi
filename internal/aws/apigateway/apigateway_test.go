@@ -660,6 +660,13 @@ func TestCustomDomains(t *testing.T) {
 	if status, body, _ := call(t, "GET", e.url+"/", host, nil); status != 200 || body != `{"root":true}` {
 		t.Fatalf("root mapping = %d %s", status, body)
 	}
+	// The regional domain name is pogi's own *.execute-api.localhost host, and it serves the same mappings.
+	if !strings.HasSuffix(*d.RegionalDomainName, ".execute-api.localhost") {
+		t.Fatalf("regional domain name %q is not pogi's own host", *d.RegionalDomainName)
+	}
+	if status, body, _ := call(t, "GET", e.url+"/", *d.RegionalDomainName+":"+e.port, nil); status != 200 || body != `{"root":true}` {
+		t.Fatalf("regional domain name = %d %s", status, body)
+	}
 	// An AWS_IAM method needs a signature, which a signed request through the domain has.
 	if status, _, _ := call(t, "GET", e.url+"/v1/pets", host, nil); status != 403 {
 		t.Fatalf("unsigned AWS_IAM request = %d", status)

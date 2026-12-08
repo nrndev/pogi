@@ -39,7 +39,7 @@ func (s *Service) withBucket(name string, write bool, f func(b *Bucket) error) e
 
 var storedHeaders = []string{"Content-Encoding", "Content-Disposition", "Content-Language", "Cache-Control", "Expires",
 	"X-Amz-Website-Redirect-Location", "X-Amz-Server-Side-Encryption", "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id",
-	"X-Amz-Server-Side-Encryption-Bucket-Key-Enabled", "X-Amz-Object-Lock-Mode", "X-Amz-Object-Lock-Retain-Until-Date",
+	"X-Amz-Server-Side-Encryption-Bucket-Key-Enabled", sseCustomerAlg, sseCustomerMD5, "X-Amz-Object-Lock-Mode", "X-Amz-Object-Lock-Retain-Until-Date",
 	"X-Amz-Object-Lock-Legal-Hold"}
 
 // newObject builds an object from request headers (no versioning applied yet).
@@ -170,11 +170,7 @@ func (s *Service) putObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	w.Header().Set("ETag", o.ETag)
 	w.Header().Set("x-amz-checksum-"+strings.ToLower(algo), sum)
 	w.Header().Set("x-amz-checksum-type", "FULL_OBJECT")
-	for _, name := range []string{"X-Amz-Server-Side-Encryption", "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id", "X-Amz-Server-Side-Encryption-Bucket-Key-Enabled"} {
-		if v := o.Headers[name]; v != "" { // the response names the encryption, as Head and Get do (floci #2144)
-			w.Header().Set(name, v)
-		}
-	}
+	encryptionHeaders(w, o.Headers) // the response names the encryption, as Head and Get do (floci #2144)
 	w.WriteHeader(http.StatusOK)
 	return nil
 }
@@ -525,7 +521,19 @@ func (s *Service) copyObject(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	}
 	o := newObject(r.Header, key, src.Data)
 	if !replace {
-		o.ContentType, o.Headers, o.Meta = src.ContentType, src.Headers, src.Meta
+		// the copy takes the source's headers but not its encryption: the request's, else the bucket default
+		headers := map[string]string{}
+		for k, v := range src.Headers {
+			if !strings.HasPrefix(k, sseHeader) {
+				headers[k] = v
+			}
+		}
+		for k, v := range o.Headers {
+			if strings.HasPrefix(k, sseHeader) {
+				headers[k] = v
+			}
+		}
+		o.ContentType, o.Headers, o.Meta = src.ContentType, headers, src.Meta
 	}
 	if r.Header.Get("x-amz-tagging-directive") != "REPLACE" {
 		o.Tags = src.Tags
@@ -557,6 +565,7 @@ func (s *Service) copyObject(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	if versioned {
 		w.Header().Set("x-amz-version-id", o.VersionID)
 	}
+	encryptionHeaders(w, o.Headers)
 	out := struct {
 		XMLName      xml.Name `xml:"CopyObjectResult"`
 		Xmlns        string   `xml:"xmlns,attr"`
@@ -1255,6 +1264,7 @@ func (s *Service) createUpload(w http.ResponseWriter, r *http.Request, c *core.C
 	o.ChecksumAlgo, o.ChecksumType = algo, typ
 	u := &Upload{ID: core.RandString(64, core.AlphaNum), Key: key, Initiated: time.Now().UTC(), Proto: *o, Parts: map[int]*Part{}}
 	err := s.withBucket(bucket, true, func(b *Bucket) error {
+		b.defaultEncryption(&u.Proto)
 		if b.Uploads == nil {
 			b.Uploads = map[string]*Upload{}
 		}
@@ -1269,6 +1279,7 @@ func (s *Service) createUpload(w http.ResponseWriter, r *http.Request, c *core.C
 		w.Header().Set("x-amz-checksum-algorithm", algo)
 		w.Header().Set("x-amz-checksum-type", typ)
 	}
+	encryptionHeaders(w, u.Proto.Headers)
 	return writeXML(w, 200, struct {
 		XMLName  xml.Name `xml:"InitiateMultipartUploadResult"`
 		Xmlns    string   `xml:"xmlns,attr"`
@@ -1309,11 +1320,13 @@ func (s *Service) uploadPart(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	}
 	p := &Part{Data: data, ETag: etag(data), Modified: time.Now().UTC()}
 	var algo string
+	var enc map[string]string
 	err = s.withBucket(bucket, true, func(b *Bucket) error {
 		u := b.Uploads[q.Get("uploadId")]
 		if u == nil {
 			return errNoUpload()
 		}
+		enc = maps.Clone(u.Proto.Headers)
 		if !copyPart {
 			a, sum, err := verifyChecksums(r, trailers, data)
 			if err != nil {
@@ -1333,6 +1346,7 @@ func (s *Service) uploadPart(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	if err != nil {
 		return err
 	}
+	encryptionHeaders(w, enc)
 	if copyPart {
 		return writeXML(w, 200, struct {
 			XMLName      xml.Name `xml:"CopyPartResult"`
@@ -1447,6 +1461,7 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 	if versioned {
 		w.Header().Set("x-amz-version-id", o.VersionID)
 	}
+	encryptionHeaders(w, o.Headers)
 	return writeXML(w, 200, struct {
 		XMLName  xml.Name `xml:"CompleteMultipartUploadResult"`
 		Xmlns    string   `xml:"xmlns,attr"`
@@ -1455,7 +1470,7 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 		Key      string   `xml:"Key"`
 		ETag     string   `xml:"ETag"`
 		checksums
-	}{Xmlns: xmlns, Location: "http://" + r.Host + "/" + bucket + "/" + url.PathEscape(key), Bucket: bucket, Key: key,
+	}{Xmlns: xmlns, Location: "http://" + r.Host + "/" + bucket + "/" + url.QueryEscape(key), Bucket: bucket, Key: key,
 		ETag: o.ETag, checksums: checksumsOf(o.ChecksumAlgo, o.Checksum, o.ChecksumType)})
 }
 

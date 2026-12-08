@@ -247,6 +247,15 @@ func RandHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+// AWSRequestID returns a request ID in the shape the service sends: S3 uses 16 upper-case hex characters,
+// every other AWS service a lower-case UUID.
+func AWSRequestID(service string) string {
+	if service == "s3" {
+		return strings.ToUpper(RandHex(8))
+	}
+	return UUID()
+}
+
 // UUID returns a random v4 UUID.
 func UUID() string {
 	b := make([]byte, 16)

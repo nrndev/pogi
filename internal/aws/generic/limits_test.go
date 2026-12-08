@@ -45,7 +45,38 @@ func TestValidateLimits(t *testing.T) {
 		{"required is not checked for hand-written services", map[string]any{}, false, ""},
 		{"a value of the wrong type is left to the service", map[string]any{"MaxResults": "many"}, false, ""},
 	} {
-		if got := validate(in, c.in, c.required, nil); got != c.want {
+		if got := validate(in, c.in, c.required, nil, rules{}, "Op"); got != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
+		}
+	}
+}
+
+// A pattern is checked only for the shapes AWS was seen to enforce, as a whole-string match; a failed one
+// leaves out the value when the service does.
+func TestValidatePattern(t *testing.T) {
+	id := &shape{Name: "TableName", Type: "string", Pattern: "[a-z]+"}
+	other := &shape{Name: "Other", Type: "string", Pattern: "[a-z]+"}
+	odd := &shape{Name: "Odd", Type: "string", Pattern: "(?<=a)b"} // Go cannot read it: not checked
+	secret := &shape{Name: "Secret", Type: "string", Pattern: "[a-z]+", Sensitive: true}
+	in := &shape{Type: "structure", names: []string{"Id", "Odd", "Other", "Secret"},
+		Members: map[string]*ref{"Id": {sh: id}, "Other": {sh: other}, "Odd": {sh: odd}, "Secret": {sh: secret}}}
+	rl := rules{patterns: set("TableName", "Odd", "Secret"), omitOps: map[string]bool{"Quiet": true}}
+	for _, c := range []struct {
+		name, op string
+		in       map[string]any
+		want     string
+	}{
+		{"fine", "Op", map[string]any{"Id": "abc"}, ""},
+		{"whole string", "Op", map[string]any{"Id": "abc1"},
+			"1 validation error detected: Value 'abc1' at 'id' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-z]+"},
+		{"shape not enforced", "Op", map[string]any{"Other": "ABC"}, ""},
+		{"pattern Go cannot read", "Op", map[string]any{"Odd": "zz"}, ""},
+		{"a sensitive value is left out", "Op", map[string]any{"Secret": "ABC"},
+			"1 validation error detected: Value at 'secret' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-z]+"},
+		{"value left out", "Quiet", map[string]any{"Id": "ABC"},
+			"1 validation error detected: Value at 'id' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-z]+"},
+	} {
+		if got := validate(in, c.in, false, nil, rl, c.op); got != c.want {
 			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
 		}
 	}

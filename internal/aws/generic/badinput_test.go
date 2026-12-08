@@ -44,8 +44,8 @@ func TestBadInput(t *testing.T) {
 			map[string]string{"X-Amz-Target": "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.CreateEventDataStore", "Content-Type": "application/x-amz-json-1.1"},
 			400, "ValidationException"},
 		{"an empty header is checked", "sagemaker", "POST", "/endpoints/ep/async-invocations", "{}",
-			map[string]string{"X-Amzn-SageMaker-InputLocation": ""}, 400, "validation error detected"},
-		{"StartIngestionJob on nothing", "bedrock", "PUT", "/knowledgebases/kb/datasources/ds/ingestionjobs/", "{}", nil, 404, "ResourceNotFoundException"},
+			map[string]string{"X-Amzn-SageMaker-InputLocation": ""}, 400, "validation errors detected"},
+		{"StartIngestionJob on nothing", "bedrock", "PUT", "/knowledgebases/KB12345678/datasources/DS12345678/ingestionjobs/", "{}", nil, 404, "ResourceNotFoundException"},
 	} {
 		status, body := raw(t, url, c.service, c.method, c.path, c.hdr, c.body)
 		if status != c.status || !strings.Contains(body, c.want) {
