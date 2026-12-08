@@ -3,6 +3,8 @@ package apigateway
 import (
 	"bytes"
 	"cmp"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"slices"
@@ -56,14 +59,18 @@ type call struct {
 	params   map[string]string // path parameters
 	auth     map[string]any    // requestContext.authorizer
 	keyID    string            // v1 API key that passed the usage plan check
+	ext      string            // $context.extendedRequestId: minted for each request
 	binary   []string          // v1 binary media types
 
-	method *Method     // v1
-	authz  *Authorizer // v1
-	route  *Route      // v2
-	integ  *HTTPIntegration
-	hauthz *HTTPAuthorizer
-	cors   *Cors
+	check    *requestCheck // v1: the method's request validator, when it has one
+	cacheTTL time.Duration // v1: how long the stage cache keeps this call's answer (0: not cached)
+	cacheKey string
+	method   *Method     // v1
+	authz    *Authorizer // v1
+	route    *Route      // v2
+	integ    *HTTPIntegration
+	hauthz   *HTTPAuthorizer
+	cors     *Cors
 
 	conn   *wsConn                             // WebSocket
 	twoWay bool                                // the route has a route response
@@ -74,18 +81,19 @@ type call struct {
 func (s *Service) invoke(w http.ResponseWriter, r *http.Request) {
 	c := core.C(r)
 	c.Op = "Invoke"
-	x := &call{r: r, c: c, id: core.UUID()}
+	x := &call{r: r, c: c, id: cmp.Or(r.Header.Get("x-amzn-RequestId"), core.UUID()), ext: core.RandString(11, core.AlphaNum) + "="}
 	x.apiID, x.full = invokeTarget(r)
 	if _, conn, ok := strings.Cut(x.full, "/@connections/"); ok {
 		s.manage(w, x, conn)
 		return
 	}
 	w.Header().Set("x-amzn-RequestId", x.id)
+	w.Header().Set("x-amz-apigw-id", x.ext)
 	s.mu.Lock()
 	rest, api := s.st.Rest[x.apiID], s.st.HTTP[x.apiID]
 	ws := api != nil && api.ProtocolType == "WEBSOCKET"
 	var err error
-	if x.apiID == "" { // a custom domain name
+	if x.apiID == "" || s.domainNameFor(hostName(r.Host)) != "" { // a custom domain name, or its regional name
 		if err = s.viaDomain(x); err == nil {
 			rest, api = s.st.Rest[x.apiID], s.st.HTTP[x.apiID]
 			ws = api != nil && api.ProtocolType == "WEBSOCKET"
@@ -205,6 +213,8 @@ func (s *Service) resolveRest(a *restAPI, x *call) error {
 		return errMissingToken
 	}
 	x.method = clone(x.method)
+	x.check = a.requestCheck(x.method)
+	x.cacheTTL, x.cacheKey = st.cacheFor(x)
 	if a.Policy != "" && x.policyDenies(a.Policy) {
 		return errDenied
 	}
@@ -217,11 +227,13 @@ func (s *Service) resolveRest(a *restAPI, x *call) error {
 		return errMissingToken
 	}
 	if x.method.ApiKeyRequired {
-		if x.keyID = s.validKey(x.r.Header.Get("X-Api-Key"), a.ID, stage); x.keyID == "" {
+		var planID string
+		if x.keyID, planID = s.validKey(x.r.Header.Get("X-Api-Key"), a.ID, stage); x.keyID == "" {
 			return errForbidden
 		}
+		return s.admit(a, x, st, planID)
 	}
-	return nil
+	return s.admit(a, x, st, "")
 }
 
 // signed reports whether the request carries a SigV4 signature, in the
@@ -243,19 +255,19 @@ func (x *call) policyDenies(policy string) bool {
 	return iam.ResourcePolicyDenies(policy, x.c.Principal, "execute-api:Invoke", arn, map[string]string{"aws:sourceip": ip})
 }
 
-// validKey returns the id of the enabled API key with this value in a usage plan of the API stage, or ""; lock held.
-func (s *Service) validKey(value, api, stage string) string {
+// validKey returns the id of the enabled API key with this value in a usage plan of the API stage, and the plan's id; lock held.
+func (s *Service) validKey(value, api, stage string) (keyID, planID string) {
 	for id, p := range s.st.Plans {
 		if !slices.ContainsFunc(p.ApiStages, func(as ApiStage) bool { return as.ApiID == api && as.Stage == stage }) {
 			continue
 		}
 		for _, k := range s.st.PlanKeys[id] {
 			if key := s.st.Keys[k]; key != nil && key.Enabled && value != "" && key.Value == value {
-				return key.ID
+				return key.ID, id
 			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // resolve picks the stage and route of an HTTP API call; lock held. The
@@ -322,21 +334,30 @@ func (s *Service) runRest(w http.ResponseWriter, x *call) error {
 			return err
 		}
 	}
+	if err := x.check.run(x); err != nil {
+		return err
+	}
 	// Like AWS, never pass a SigV4 signature (or any Authorization header on an
 	// AWS_IAM method) on to the integration.
 	if h := x.r.Header.Get("Authorization"); x.method.AuthorizationType == "AWS_IAM" || strings.HasPrefix(h, "AWS4-HMAC-SHA256") {
 		x.r.Header.Del("Authorization")
 	}
-	switch in := x.method.MethodIntegration; {
-	case in == nil:
-		return errInternal
-	case in.Type == "AWS_PROXY":
-		return s.proxy(w, x, in.URI, restEvent(x, ""), false)
-	case in.Type == "HTTP_PROXY":
-		return x.forward(w, in.HTTPMethod, in.URI)
-	default:
-		return s.transform(w, x, in)
+	run := func(w http.ResponseWriter) error {
+		switch in := x.method.MethodIntegration; {
+		case in == nil:
+			return errInternal
+		case in.Type == "AWS_PROXY":
+			return s.proxy(w, x, in.URI, restEvent(x, ""), false)
+		case in.Type == "HTTP_PROXY":
+			return x.forward(w, in.HTTPMethod, in.URI)
+		default:
+			return s.transform(w, x, in)
+		}
 	}
+	if x.cacheTTL > 0 {
+		return s.cached(w, x, run)
+	}
+	return run(w)
 }
 
 func (s *Service) runHTTP(w http.ResponseWriter, x *call) error {
@@ -510,7 +531,7 @@ func restEvent(x *call, version string) []byte {
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	now := time.Now().UTC()
 	rc := map[string]any{"resourceId": x.resID, "resourcePath": x.resource, "httpMethod": r.Method, "path": x.full,
-		"stage": x.stage, "requestId": x.id, "extendedRequestId": x.id, "accountId": x.account, "apiId": x.apiID,
+		"stage": x.stage, "requestId": x.id, "extendedRequestId": x.ext, "accountId": x.account, "apiId": x.apiID,
 		"domainName": r.Host, "domainPrefix": x.apiID, "protocol": r.Proto, "requestTimeEpoch": now.UnixMilli(),
 		"requestTime": now.Format("02/Jan/2006:15:04:05 -0700"), "identity": map[string]any{"sourceIp": ip, "userAgent": r.UserAgent()}}
 	if x.auth != nil {
@@ -572,6 +593,26 @@ func httpEvent(x *call) []byte {
 var backend = &http.Client{Timeout: 30 * time.Second,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
+// backendFor picks the client for a request to u: for an https *.localhost address (an integration that calls an API
+// on pogi itself) it also trusts pogi's local CA; other addresses are verified as usual.
+func backendFor(hub *core.Hub, u *url.URL) *http.Client {
+	if u.Scheme != "https" || hub == nil || (u.Hostname() != "localhost" && !strings.HasSuffix(u.Hostname(), ".localhost")) {
+		return backend
+	}
+	ca, _, _ := hub.CertPaths()
+	pem, err := os.ReadFile(ca)
+	if err != nil {
+		return backend
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	pool.AppendCertsFromPEM(pem)
+	return &http.Client{Timeout: backend.Timeout, CheckRedirect: backend.CheckRedirect,
+		Transport: &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}
+}
+
 // forward proxies the call to an HTTP backend and streams the answer back.
 func (x *call) forward(w http.ResponseWriter, method, uri string) error {
 	resp, err := x.send(method, uri, core.Body(x.r))
@@ -604,7 +645,7 @@ func (x *call) send(method, uri string, body []byte) (*http.Response, error) {
 		return nil, errInternal
 	}
 	req.Header = x.r.Header.Clone()
-	resp, err := backend.Do(req)
+	resp, err := backendFor(x.c.Hub, u).Do(req)
 	if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
 		return nil, errTimeout
 	} else if err != nil {
@@ -812,7 +853,7 @@ func (x *call) context(k string) string {
 	if x.conn != nil {
 		conn = x.conn.id
 	}
-	return map[string]string{"requestId": x.id, "extendedRequestId": x.id, "stage": x.stage, "httpMethod": x.r.Method,
+	return map[string]string{"requestId": x.id, "extendedRequestId": x.ext, "stage": x.stage, "httpMethod": x.r.Method,
 		"resourcePath": x.resource, "resourceId": x.resID, "apiId": x.apiID, "accountId": x.account, "path": x.full,
 		"domainName": x.r.Host, "protocol": x.r.Proto, "routeKey": x.routeKey, "identity.sourceIp": ip,
 		"identity.userAgent": x.r.UserAgent(), "connectionId": conn}[k]

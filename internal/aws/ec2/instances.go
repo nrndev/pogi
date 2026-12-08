@@ -274,6 +274,7 @@ type blockDevice struct {
 
 // runInput is RunInstances' input, and the launch template data it inherits.
 type runInput struct {
+	DryRun                                                                            bool
 	ImageId, InstanceType, KeyName, SubnetId, PrivateIpAddress, UserData, ClientToken string
 	InstanceInitiatedShutdownBehavior                                                 string
 	MinCount, MaxCount                                                                int
@@ -365,6 +366,9 @@ func (s *Service) runInstances(c *core.Ctx, in *runInput) (any, error) {
 		}
 	}
 	if made := r.x().Images[in.ImageId]; made != nil { // an image CreateImage made
+		if made.ImageState == "disabled" {
+			return nil, core.Errorf(400, "InvalidAMIID.Unavailable", "AMI '%s' is disabled, and cannot be run", in.ImageId)
+		}
 		img = made
 	} else if images[in.ImageId] == nil {
 		s.hub.Log.Info("ec2: unknown AMI, its instances run "+img.Docker, "ami", in.ImageId)
@@ -372,6 +376,9 @@ func (s *Service) runInstances(c *core.Ctx, in *runInput) (any, error) {
 	az := ""
 	if in.Placement != nil {
 		az = in.Placement.AvailabilityZone
+	}
+	if az != "" && !slices.Contains(zones(c.Region), az) {
+		return nil, invalid("Invalid availability zone: [%s]", az)
 	}
 	sn, err := r.subnetFor(cmp.Or(in.SubnetId, ni.SubnetId), az)
 	if err != nil {
@@ -381,12 +388,23 @@ func (s *Service) runInstances(c *core.Ctx, in *runInput) (any, error) {
 	if len(ids) == 0 {
 		ids = ni.Groups
 	}
+	if len(in.SecurityGroups) > 0 && cmp.Or(in.SubnetId, ni.SubnetId) != "" {
+		return nil, core.Errorf(400, "InvalidParameterCombination", "The parameter groupName cannot be used with the parameter subnet")
+	}
+	for _, id := range ids {
+		if g := r.Groups[id]; g != nil && g.VpcId != sn.VpcId {
+			return nil, core.Errorf(400, "InvalidParameter", "Security group %s and subnet %s belong to different networks.", id, sn.SubnetId)
+		}
+	}
 	groups, err := r.groupsFor(sn.VpcId, ids, in.SecurityGroups)
 	if err != nil {
 		return nil, err
 	}
 	if in.KeyName != "" && r.Keys[in.KeyName] == nil {
 		return nil, core.Errorf(400, "InvalidKeyPair.NotFound", "The key pair '%s' does not exist", in.KeyName)
+	}
+	if in.DryRun {
+		return nil, core.Errorf(412, "DryRunOperation", "Request would have succeeded, but DryRun flag is set.")
 	}
 	meta := MetadataOptions{"applied", "optional", 1, "enabled", "disabled", "disabled"}
 	if m := in.MetadataOptions; m != nil {
@@ -678,6 +696,7 @@ func (s *Service) describeInstances(c *core.Ctx, in *struct {
 		if k < 0 {
 			out.Reservations, k = append(out.Reservations, reservation{ReservationId: i.ReservationId, OwnerId: r.Account}), len(out.Reservations)
 		}
+		i.NetworkInterfaces = append(i.NetworkInterfaces, r.attachedNics(i.InstanceId)...)
 		out.Reservations[k].Instances = append(out.Reservations[k].Instances, i)
 	}
 	return out, nil
@@ -927,6 +946,7 @@ func (s *Service) end(r *region, i *Instance, why *StateReason) {
 	delete(s.creds, i.InstanceId+"/identity")
 	i.StateReason, i.Ended = why, time.Now()
 	r.dropInstanceAddresses(i.InstanceId)
+	r.releaseEnis(i.InstanceId)
 	for _, b := range i.BlockDeviceMappings {
 		if v := r.Volumes[b.Ebs.VolumeId]; v != nil && b.Ebs.DeleteOnTermination {
 			delete(r.Volumes, v.VolumeId)
@@ -1426,6 +1446,11 @@ func (s *Service) describeInstanceTypes(c *core.Ctx, in *struct {
 
 // ---- launch templates ----
 
+// ltOperator is the managing service of a launch template; the templates users make have none (managed: false).
+type ltOperator struct {
+	Managed bool `xml:"managed"`
+}
+
 // LaunchTemplate is a launch template and its versions.
 type LaunchTemplate struct {
 	LaunchTemplateId     string             `xml:"launchTemplateId"`
@@ -1434,6 +1459,7 @@ type LaunchTemplate struct {
 	CreatedBy            string             `xml:"createdBy"`
 	DefaultVersionNumber int                `xml:"defaultVersionNumber"`
 	LatestVersionNumber  int                `xml:"latestVersionNumber"`
+	Operator             ltOperator         `xml:"operator"`
 	TagSet               []Tag              `xml:"tagSet>item" json:"-"`
 	Versions             []*TemplateVersion `xml:"-"`
 }
@@ -1446,14 +1472,15 @@ func (lt *LaunchTemplate) view() (string, *[]Tag, map[string][]string) {
 // Query keys it came with (ImageId, SecurityGroupId.1, …): RunInstances
 // decodes them, responses render them (see ltData).
 type TemplateVersion struct {
-	LaunchTemplateId   string `xml:"launchTemplateId"`
-	LaunchTemplateName string `xml:"launchTemplateName"`
-	VersionNumber      int    `xml:"versionNumber"`
-	VersionDescription string `xml:"versionDescription,omitempty"`
-	CreateTime         string `xml:"createTime"`
-	CreatedBy          string `xml:"createdBy"`
-	DefaultVersion     bool   `xml:"defaultVersion"`
-	LaunchTemplateData ltData `xml:"launchTemplateData"`
+	LaunchTemplateId   string     `xml:"launchTemplateId"`
+	LaunchTemplateName string     `xml:"launchTemplateName"`
+	VersionNumber      int        `xml:"versionNumber"`
+	VersionDescription string     `xml:"versionDescription,omitempty"`
+	CreateTime         string     `xml:"createTime"`
+	CreatedBy          string     `xml:"createdBy"`
+	DefaultVersion     bool       `xml:"defaultVersion"`
+	Operator           ltOperator `xml:"operator"`
+	LaunchTemplateData ltData     `xml:"launchTemplateData"`
 }
 
 // ltData is launch template data as Query keys.
@@ -1882,7 +1909,18 @@ func (s *Service) createVolume(c *core.Ctx, in *struct {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.reg(c)
-	v := r.newVolume(in.AvailabilityZone, cmp.Or(in.Size, 8), in.VolumeType, in.Iops, in.Throughput, in.Encrypted, in.KmsKeyId, in.SnapshotId)
+	size, kms, enc := cmp.Or(in.Size, 8), in.KmsKeyId, in.Encrypted
+	if in.SnapshotId != "" {
+		sn := r.x().Snapshots[in.SnapshotId]
+		if sn == nil {
+			return nil, core.Errorf(400, "InvalidSnapshot.NotFound", "Snapshot does not exist")
+		}
+		if in.Size != 0 && in.Size < sn.VolumeSize {
+			return nil, invalid("Volume of %dGiB is smaller than snapshot '%s', expect size >= %dGiB", in.Size, sn.SnapshotId, sn.VolumeSize)
+		}
+		size, kms, enc = cmp.Or(in.Size, sn.VolumeSize), cmp.Or(kms, sn.KmsKeyId), enc || sn.Encrypted
+	}
+	v := r.newVolume(in.AvailabilityZone, size, in.VolumeType, in.Iops, in.Throughput, enc, kms, in.SnapshotId)
 	v.MultiAttachEnabled = in.MultiAttachEnabled
 	r.tag(v.VolumeId, typed(in.TagSpecifications, "volume"))
 	return &struct {

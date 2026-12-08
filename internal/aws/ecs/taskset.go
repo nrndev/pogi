@@ -37,11 +37,11 @@ type TaskSet struct {
 	PlatformFamily           string          `json:"platformFamily,omitempty"`
 	NetworkConfiguration     *NetConf        `json:"networkConfiguration,omitempty"`
 	LoadBalancers            []LB            `json:"loadBalancers"`
-	ServiceRegistries        json.RawMessage `json:"serviceRegistries,omitempty"`
+	ServiceRegistries        json.RawMessage `json:"serviceRegistries"`
 	Scale                    Scale           `json:"scale"`
 	StabilityStatus          string          `json:"stabilityStatus"` // STEADY_STATE | STABILIZING
 	StabilityStatusAt        core.Time       `json:"stabilityStatusAt"`
-	Tags                     []Tag           `json:"tags,omitempty"`
+	Tags                     []Tag           `json:"tags"`
 
 	failed   int       // tasks that failed to start, for backing off
 	failedAt time.Time // the last one
@@ -58,6 +58,13 @@ func codeDeploy(sv *Svc) bool {
 	var dc struct{ Type string }
 	json.Unmarshal(sv.DeploymentController, &dc)
 	return dc.Type == "CODE_DEPLOY"
+}
+
+// usesTaskSets says whether the service runs task sets: CodeDeploy and external controllers do.
+func usesTaskSets(sv *Svc) bool {
+	var dc struct{ Type string }
+	json.Unmarshal(sv.DeploymentController, &dc)
+	return dc.Type == "CODE_DEPLOY" || dc.Type == "EXTERNAL"
 }
 
 func (sv *Svc) taskSet(id string) *TaskSet {
@@ -77,7 +84,10 @@ func addSet(sv *Svc, ts *TaskSet, now time.Time) {
 	ts.ServiceArn, ts.ClusterArn = sv.ServiceArn, sv.ClusterArn
 	ts.CreatedAt, ts.UpdatedAt, ts.StabilityStatus, ts.StabilityStatusAt = core.Time(now), core.Time(now), "STABILIZING", core.Time(now)
 	ts.Status = cmp.Or(ts.Status, "ACTIVE")
-	ts.LoadBalancers = orEmpty(ts.LoadBalancers)
+	ts.LoadBalancers, ts.Tags = orEmpty(ts.LoadBalancers), orEmpty(ts.Tags)
+	if len(ts.ServiceRegistries) == 0 {
+		ts.ServiceRegistries = json.RawMessage("[]")
+	}
 	sv.TaskSets = append(sv.TaskSets, ts)
 }
 
@@ -90,19 +100,25 @@ func (s *Service) setOf(c *core.Ctx, cluster, svc, ref string) (*Svc, *TaskSet, 
 	if err != nil {
 		return nil, nil, err
 	}
-	if !codeDeploy(sv) {
-		return nil, nil, invalid("pogi supports task sets only for services with the CODE_DEPLOY deployment controller.")
+	if !usesTaskSets(sv) {
+		return nil, nil, invalid("Amazon ECS only supports task set management on services configured to use external deployment controllers.")
 	}
 	for _, ts := range sv.TaskSets {
 		if ts.Id == ref || ts.TaskSetArn == ref {
 			return sv, ts, nil
 		}
 	}
-	return sv, nil, core.Errorf(400, "TaskSetNotFoundException", "The specified task set was not found. You can view your available task sets with DescribeTaskSets.")
+	if c.Op == "UpdateTaskSet" {
+		return sv, nil, core.Errorf(400, "TaskSetNotFoundException", "TaskSet: %s does not exist in Service: %s.", ref, sv.ServiceName)
+	}
+	return sv, nil, core.Errorf(400, "TaskSetNotFoundException", "Unable to find task set with id %s on service %s.", ref, sv.ServiceName)
 }
 
 func checkScale(sc *Scale) error {
 	if sc.Unit = cmp.Or(sc.Unit, "PERCENT"); sc.Unit != "PERCENT" || sc.Value < 0 || sc.Value > 100 {
+		if sc.Unit == "PERCENT" && sc.Value > 100 {
+			return invalid("TaskSet Scale value for percent can not be greater than 100.0")
+		}
 		return invalid("scale must be a PERCENT value from 0 to 100.")
 	}
 	return nil
@@ -159,7 +175,7 @@ func (s *Service) createTaskSet(c *core.Ctx, in *struct {
 	now := time.Now()
 	addSet(sv, ts, now)
 	s.reconcile(sv, now)
-	return snap(map[string]any{"taskSet": ts}), nil
+	return changed(ts), nil
 }
 
 func (s *Service) describeTaskSets(c *core.Ctx, in *struct {
@@ -216,12 +232,12 @@ func (s *Service) updateTaskSet(c *core.Ctx, in *struct {
 		return nil, err
 	}
 	if ts.Status == "DRAINING" {
-		return nil, invalid("The task set is draining.")
+		return nil, invalid("Unable to update taskset with status = DRAINING")
 	}
 	now := time.Now()
 	ts.Scale, ts.UpdatedAt = *in.Scale, core.Time(now)
 	s.reconcile(sv, now)
-	return snap(map[string]any{"taskSet": ts}), nil
+	return changed(ts), nil
 }
 
 func (s *Service) updateServicePrimaryTaskSet(c *core.Ctx, in *struct{ Cluster, Service, PrimaryTaskSet string }) (any, error) {
@@ -243,7 +259,7 @@ func (s *Service) updateServicePrimaryTaskSet(c *core.Ctx, in *struct{ Cluster, 
 	ts.Status, ts.UpdatedAt = "PRIMARY", core.Time(now)
 	sv.TaskDefinition, sv.LoadBalancers = ts.TaskDefinition, ts.LoadBalancers
 	s.reconcile(sv, now)
-	return snap(map[string]any{"taskSet": ts}), nil
+	return changed(ts), nil
 }
 
 func (s *Service) deleteTaskSet(c *core.Ctx, in *struct {
@@ -256,12 +272,15 @@ func (s *Service) deleteTaskSet(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	if ts.Status == "PRIMARY" && !in.Force {
+		return nil, invalid("Primary TaskSet cannot be deleted")
+	}
 	if ts.Status != "DRAINING" && ts.Scale.Value > 0 && !in.Force {
 		return nil, invalid("The task set is not scaled down to 0: scale it down or use force.")
 	}
 	now := time.Now()
 	ts.Status, ts.ComputedDesiredCount, ts.UpdatedAt = "DRAINING", 0, core.Time(now)
-	out := snap(map[string]any{"taskSet": ts}) // DRAINING, even when no task is left to stop
+	out := changed(ts) // DRAINING, even when no task is left to stop
 	s.reconcile(sv, now)
 	return out, nil
 }
@@ -348,4 +367,12 @@ func (s *Service) reconcileSets(sv *Svc, now time.Time) {
 	if len(started) > 0 {
 		sv.event(now, "has started %d tasks: %s.", len(started), strings.Join(started, " "))
 	}
+}
+
+// changed is the answer to a call that changed ts: AWS says STABILIZING until the
+// next describe. It shows a copy, so the stored status is left to reconcile.
+func changed(ts *TaskSet) json.RawMessage {
+	c := *ts
+	c.StabilityStatus = "STABILIZING"
+	return snap(map[string]any{"taskSet": &c})
 }

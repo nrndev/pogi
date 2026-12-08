@@ -91,10 +91,14 @@ func TestGroupsStreamsAndEvents(t *testing.T) {
 	}
 
 	base := time.Now().Add(-time.Minute).UnixMilli()
-	// Out of order on purpose: pogi accepts that and stores events sorted.
+	// AWS refuses a batch that is not in time order.
+	if _, err := c.PutLogEvents(ctx, &cwl.PutLogEventsInput{LogGroupName: aws.String("/app/api"), LogStreamName: aws.String("a"), LogEvents: []types.InputLogEvent{
+		{Timestamp: aws.Int64(base + 2), Message: aws.String("m2")}, {Timestamp: aws.Int64(base), Message: aws.String("m0")}}}); err == nil || !strings.Contains(err.Error(), "chronological order") {
+		t.Fatalf("out-of-order put: %v", err)
+	}
 	out := must(c.PutLogEvents(ctx, &cwl.PutLogEventsInput{LogGroupName: aws.String("/app/api"), LogStreamName: aws.String("a"), LogEvents: []types.InputLogEvent{
-		{Timestamp: aws.Int64(base + 2), Message: aws.String("m2")}, {Timestamp: aws.Int64(base), Message: aws.String("m0")},
-		{Timestamp: aws.Int64(base + 1), Message: aws.String("m1")}}}))
+		{Timestamp: aws.Int64(base), Message: aws.String("m0")}, {Timestamp: aws.Int64(base + 1), Message: aws.String("m1")},
+		{Timestamp: aws.Int64(base + 2), Message: aws.String("m2")}}}))
 	if out.NextSequenceToken == nil || out.RejectedLogEventsInfo != nil {
 		t.Fatalf("put = %+v", out)
 	}
@@ -169,7 +173,7 @@ func TestGroupsStreamsAndEvents(t *testing.T) {
 	if messages(kept.Events, msg) != "fresh" {
 		t.Fatalf("after retention = %s", messages(kept.Events, msg))
 	}
-	if g := must(c.DescribeLogGroups(ctx, &cwl.DescribeLogGroupsInput{LogGroupNamePrefix: aws.String("other")})).LogGroups[0]; aws.ToInt32(g.RetentionInDays) != 1 || aws.ToInt64(g.StoredBytes) != int64(len("fresh")+26) {
+	if g := must(c.DescribeLogGroups(ctx, &cwl.DescribeLogGroupsInput{LogGroupNamePrefix: aws.String("other")})).LogGroups[0]; aws.ToInt32(g.RetentionInDays) != 1 || aws.ToInt64(g.StoredBytes) != 0 { // AWS fills in the size about an hour after the group is made
 		t.Fatalf("group after retention = %+v", g)
 	}
 	must(c.DeleteRetentionPolicy(ctx, &cwl.DeleteRetentionPolicyInput{LogGroupName: aws.String("other")}))
@@ -243,8 +247,10 @@ func TestFilterPatterns(t *testing.T) {
 	}
 	page := must(c.FilterLogEvents(ctx, &cwl.FilterLogEventsInput{LogGroupName: aws.String("app"), Limit: aws.Int32(4)}))
 	next := must(c.FilterLogEvents(ctx, &cwl.FilterLogEventsInput{LogGroupName: aws.String("app"), Limit: aws.Int32(4), NextToken: page.NextToken}))
-	if len(page.Events) != 4 || page.NextToken == nil || len(next.Events) != 3 || next.NextToken != nil || aws.ToString(page.Events[0].EventId) == "" {
-		t.Fatalf("pagination = %d %v / %d %v", len(page.Events), page.NextToken, len(next.Events), next.NextToken)
+	// Like AWS, a search that found events answers with a token; the token after the last event leads to an empty page.
+	last := must(c.FilterLogEvents(ctx, &cwl.FilterLogEventsInput{LogGroupName: aws.String("app"), Limit: aws.Int32(4), NextToken: next.NextToken}))
+	if len(page.Events) != 4 || page.NextToken == nil || len(next.Events) != 3 || next.NextToken == nil || len(last.Events) != 0 || last.NextToken != nil || len(aws.ToString(page.Events[0].EventId)) != 56 {
+		t.Fatalf("pagination = %d %v / %d %v / %d", len(page.Events), page.NextToken, len(next.Events), next.NextToken, len(last.Events))
 	}
 	var bad *types.InvalidParameterException
 	if _, err := c.FilterLogEvents(ctx, &cwl.FilterLogEventsInput{LogGroupName: aws.String("app"), FilterPattern: aws.String(`{ $.level = }`)}); !errors.As(err, &bad) {
@@ -286,7 +292,7 @@ func TestInsightsAndFilters(t *testing.T) {
 		t.Fatalf("not like = %+v", r.Results)
 	}
 	var malformed *types.MalformedQueryException
-	if _, err := c.StartQuery(ctx, &cwl.StartQueryInput{LogGroupName: aws.String("svc"), QueryString: aws.String("stats count(*) by bin(5m)"),
+	if _, err := c.StartQuery(ctx, &cwl.StartQueryInput{LogGroupName: aws.String("svc"), QueryString: aws.String("nosuchcmd x"),
 		StartTime: aws.Int64(0), EndTime: aws.Int64(now.Unix())}); !errors.As(err, &malformed) {
 		t.Fatalf("unsupported query: %v", err)
 	}
@@ -338,7 +344,7 @@ import base64, gzip, json
 def handler(event, context):
     data = json.loads(gzip.decompress(base64.b64decode(event["awslogs"]["data"])))
     for e in data["logEvents"]:
-        print("got", data["logGroup"], data["logStream"], data["subscriptionFilters"][0], e["message"])
+        print("got", data["logGroup"], data["logStream"], data["subscriptionFilters"][0], e["message"], e["id"])
 `
 
 func TestLambdaLogsAndSubscriptions(t *testing.T) {
@@ -383,8 +389,10 @@ func TestLambdaLogsAndSubscriptions(t *testing.T) {
 		FilterPattern: aws.String("ERROR"), DestinationArn: sinkARN}))
 	put(c, "app", "s", time.Now().UnixMilli(), "INFO fine", "ERROR boom")
 	got := waitFor("/aws/lambda/sink", `"got app"`)
-	if len(got) != 1 || !strings.Contains(aws.ToString(got[0].Message), "got app s ship ERROR boom") {
-		t.Fatalf("sink saw %+v", got)
+	// The delivered event carries the id the stored event has, so a consumer can match the two.
+	stored := waitFor("app", `"ERROR boom"`)
+	if len(got) != 1 || !strings.Contains(aws.ToString(got[0].Message), "got app s ship ERROR boom "+aws.ToString(stored[0].EventId)) {
+		t.Fatalf("sink saw %+v, stored event %+v", got, stored)
 	}
 }
 
@@ -433,5 +441,116 @@ func TestMetricFilterPublishesMetrics(t *testing.T) {
 	a := must(m.DescribeAlarms(ctx, &cloudwatch.DescribeAlarmsInput{AlarmNames: []string{"errors-high"}})).MetricAlarms[0]
 	if a.StateValue != cwtypes.StateValueAlarm {
 		t.Fatalf("alarm = %s", aws.ToString(a.StateReason))
+	}
+}
+
+func TestDeliveryPipeline(t *testing.T) {
+	c, _ := setup(t)
+	must(c.PutDeliverySource(ctx, &cwl.PutDeliverySourceInput{Name: aws.String("src"), LogType: aws.String("S3_SERVER_ACCESS_LOGS"), ResourceArn: aws.String("arn:aws:s3:::b")}))
+	dd := must(c.PutDeliveryDestination(ctx, &cwl.PutDeliveryDestinationInput{Name: aws.String("dst"),
+		DeliveryDestinationConfiguration: &types.DeliveryDestinationConfiguration{DestinationResourceArn: aws.String("arn:aws:logs:us-east-1:000000000000:log-group:g")}}))
+	d := must(c.CreateDelivery(ctx, &cwl.CreateDeliveryInput{DeliverySourceName: aws.String("src"), DeliveryDestinationArn: dd.DeliveryDestination.Arn})).Delivery
+	if len(d.RecordFields) == 0 {
+		t.Fatal("a delivery of S3 access logs carries the default fields")
+	}
+	// a source in use cannot go
+	if _, err := c.DeleteDeliverySource(ctx, &cwl.DeleteDeliverySourceInput{Name: aws.String("src")}); err == nil || !strings.Contains(err.Error(), "ConflictException") {
+		t.Fatalf("delete of a source in use: %v", err)
+	}
+	// a field the log type does not have is refused
+	if _, err := c.CreateDelivery(ctx, &cwl.CreateDeliveryInput{DeliverySourceName: aws.String("src"), DeliveryDestinationArn: dd.DeliveryDestination.Arn, RecordFields: []string{"nope"}}); err == nil {
+		t.Fatal("a bad record field was accepted")
+	}
+	must(c.DeleteDelivery(ctx, &cwl.DeleteDeliveryInput{Id: d.Id}))
+	must(c.DeleteDeliverySource(ctx, &cwl.DeleteDeliverySourceInput{Name: aws.String("src")}))
+	if _, err := c.GetDelivery(ctx, &cwl.GetDeliveryInput{Id: d.Id}); err == nil {
+		t.Fatal("a deleted delivery was found")
+	}
+}
+
+func TestTransformerRunsProcessors(t *testing.T) {
+	c, _ := setup(t)
+	out := must(c.TestTransformer(ctx, &cwl.TestTransformerInput{
+		TransformerConfig: []types.Processor{
+			{ParseJSON: &types.ParseJSON{}},
+			{UpperCaseString: &types.UpperCaseString{WithKeys: []string{"level"}}},
+			{AddKeys: &types.AddKeys{Entries: []types.AddKeyEntry{{Key: aws.String("env"), Value: aws.String("x")}}}},
+		},
+		LogEventMessages: []string{`{"level":"info","n":1}`},
+	}))
+	if got := aws.ToString(out.TransformedLogs[0].TransformedEventMessage); got != `{"level":"INFO","n":1,"env":"x"}` {
+		t.Fatalf("transformed message %s", got)
+	}
+	// a transformer must start with a parser
+	_, err := c.TestTransformer(ctx, &cwl.TestTransformerInput{
+		TransformerConfig: []types.Processor{{UpperCaseString: &types.UpperCaseString{WithKeys: []string{"a"}}}},
+		LogEventMessages:  []string{"{}"}})
+	if err == nil || !strings.Contains(err.Error(), "should begin with parser") {
+		t.Fatalf("no parser first: %v", err)
+	}
+}
+
+func TestScheduledQueryLifecycle(t *testing.T) {
+	c, _ := setup(t)
+	must(c.CreateLogGroup(ctx, &cwl.CreateLogGroupInput{LogGroupName: aws.String("sq")}))
+	in := &cwl.CreateScheduledQueryInput{Name: aws.String("q"), QueryLanguage: types.QueryLanguageCwli, QueryString: aws.String("fields @message"),
+		LogGroupIdentifiers: []string{"sq"}, ScheduleExpression: aws.String("cron(0 * * * ? *)"), StartTimeOffset: aws.Int64(3600),
+		ExecutionRoleArn: aws.String("arn:aws:iam::000000000000:role/r")}
+	created := must(c.CreateScheduledQuery(ctx, in))
+	if created.State != types.ScheduledQueryStateEnabled {
+		t.Fatalf("state %v", created.State)
+	}
+	if _, err := c.CreateScheduledQuery(ctx, in); err == nil || !strings.Contains(err.Error(), "ConflictException") {
+		t.Fatalf("a second query of that name: %v", err)
+	}
+	// the query is found by name and by ARN
+	must(c.GetScheduledQuery(ctx, &cwl.GetScheduledQueryInput{Identifier: aws.String("q")}))
+	must(c.DeleteScheduledQuery(ctx, &cwl.DeleteScheduledQueryInput{Identifier: created.ScheduledQueryArn}))
+	if _, err := c.GetScheduledQuery(ctx, &cwl.GetScheduledQueryInput{Identifier: aws.String("q")}); err == nil {
+		t.Fatal("a deleted query was found")
+	}
+	// a log group that does not exist is refused
+	in.Name, in.LogGroupIdentifiers = aws.String("q2"), []string{"nope"}
+	if _, err := c.CreateScheduledQuery(ctx, in); err == nil || !strings.Contains(err.Error(), "ResourceNotFoundException") {
+		t.Fatalf("missing log group: %v", err)
+	}
+}
+
+func TestAnomalyDetectorLifecycle(t *testing.T) {
+	c, _ := setup(t)
+	must(c.CreateLogGroup(ctx, &cwl.CreateLogGroupInput{LogGroupName: aws.String("ad")}))
+	g := must(c.DescribeLogGroups(ctx, &cwl.DescribeLogGroupsInput{})).LogGroups[0]
+	d := must(c.CreateLogAnomalyDetector(ctx, &cwl.CreateLogAnomalyDetectorInput{LogGroupArnList: []string{aws.ToString(g.LogGroupArn)}}))
+	got := must(c.GetLogAnomalyDetector(ctx, &cwl.GetLogAnomalyDetectorInput{AnomalyDetectorArn: d.AnomalyDetectorArn}))
+	if got.EvaluationFrequency != types.EvaluationFrequencyFiveMin || aws.ToInt64(got.AnomalyVisibilityTime) != 7 {
+		t.Fatalf("defaults: %v %v", got.EvaluationFrequency, aws.ToInt64(got.AnomalyVisibilityTime))
+	}
+	must(c.UpdateLogAnomalyDetector(ctx, &cwl.UpdateLogAnomalyDetectorInput{AnomalyDetectorArn: d.AnomalyDetectorArn, Enabled: aws.Bool(false)}))
+	if s := must(c.GetLogAnomalyDetector(ctx, &cwl.GetLogAnomalyDetectorInput{AnomalyDetectorArn: d.AnomalyDetectorArn})).AnomalyDetectorStatus; s != types.AnomalyDetectorStatusPaused {
+		t.Fatalf("status %v", s)
+	}
+	if _, err := c.GetLogAnomalyDetector(ctx, &cwl.GetLogAnomalyDetectorInput{AnomalyDetectorArn: aws.String("x")}); err == nil || !strings.Contains(err.Error(), "Invalid ARN") {
+		t.Fatalf("a bad ARN: %v", err)
+	}
+	must(c.DeleteLogAnomalyDetector(ctx, &cwl.DeleteLogAnomalyDetectorInput{AnomalyDetectorArn: d.AnomalyDetectorArn}))
+	if _, err := c.DeleteLogAnomalyDetector(ctx, &cwl.DeleteLogAnomalyDetectorInput{AnomalyDetectorArn: d.AnomalyDetectorArn}); err == nil {
+		t.Fatal("a second delete worked")
+	}
+}
+
+func TestSyslogAndIntegrationsAnswerNothingThere(t *testing.T) {
+	c, _ := setup(t)
+	must(c.CreateLogGroup(ctx, &cwl.CreateLogGroupInput{LogGroupName: aws.String("sys")}))
+	if _, err := c.PutSyslogConfiguration(ctx, &cwl.PutSyslogConfigurationInput{LogGroupIdentifier: aws.String("sys"), VpcEndpointId: aws.String("vpce-0abc")}); err == nil || !strings.Contains(err.Error(), "failed validation") {
+		t.Fatalf("syslog put: %v", err)
+	}
+	if _, err := c.DeleteSyslogConfiguration(ctx, &cwl.DeleteSyslogConfigurationInput{LogGroupIdentifier: aws.String("sys"), VpcEndpointId: aws.String("vpce-0abc")}); err == nil || !strings.Contains(err.Error(), "is not associated") {
+		t.Fatalf("syslog delete: %v", err)
+	}
+	if _, err := c.GetIntegration(ctx, &cwl.GetIntegrationInput{IntegrationName: aws.String("none")}); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("get integration: %v", err)
+	}
+	if got := must(c.ListIntegrations(ctx, &cwl.ListIntegrationsInput{})); len(got.IntegrationSummaries) != 0 {
+		t.Fatalf("integrations: %v", got.IntegrationSummaries)
 	}
 }

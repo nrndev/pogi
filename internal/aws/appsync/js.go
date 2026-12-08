@@ -242,17 +242,29 @@ func evalContext(s string) (*rctx, error) {
 	return rc, nil
 }
 
-// evaluated is the output of EvaluateCode and EvaluateMappingTemplate.
-func evaluated(rc *rctx, result string, err error) map[string]any {
-	out := map[string]any{"stash": toJSON(rc.stash), "outErrors": "[]", "logs": []string{}}
+// evaluated is the output of EvaluateCode and EvaluateMappingTemplate: every key is present, null when
+// it has no value. A VTL template (js false) lists its log lines even when empty; JS leaves them null.
+func evaluated(rc *rctx, result string, err error, js bool) map[string]any {
+	out := map[string]any{"stash": toJSON(rc.stash), "outErrors": "[]", "logs": nil, "evaluationResult": nil, "error": nil}
 	if rc.errors != nil {
-		out["outErrors"] = toJSON(rc.errors)
+		var errs []any
+		for _, e := range rc.errors {
+			errs = append(errs, o{{"message", e.Message}, {"type", nilIfEmpty(e.Type)}, {"data", e.Data}, {"info", e.Info}})
+		}
+		out["outErrors"] = toJSON(errs)
 	}
-	if rc.logs != nil {
+	switch {
+	case len(rc.logs) > 0:
 		out["logs"] = rc.logs
+	case !js && err == nil:
+		out["logs"] = []string{}
 	}
 	if err != nil {
-		out["error"] = map[string]any{"message": err.Error()}
+		e := map[string]any{"message": err.Error()}
+		if js {
+			e["codeErrors"] = nil
+		}
+		out["error"] = e
 	} else {
 		out["evaluationResult"] = result
 	}
@@ -277,7 +289,7 @@ func (s *Service) evaluateCode(r *http.Request, c *core.Ctx) (any, error) {
 		return nil, err
 	}
 	v, _, err := runJS(in.Code, cmp.Or(in.Function, "request"), rc)
-	return evaluated(rc, toJSON(v), err), nil
+	return evaluated(rc, toJSON(v), err, true), nil
 }
 
 func (s *Service) evaluateTemplate(r *http.Request, c *core.Ctx) (any, error) {
@@ -296,5 +308,5 @@ func (s *Service) evaluateTemplate(r *http.Request, c *core.Ctx) (any, error) {
 	if returned {
 		text = toJSON(ret)
 	}
-	return evaluated(rc, text, err), nil
+	return evaluated(rc, text, err, false), nil
 }

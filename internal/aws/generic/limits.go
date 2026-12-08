@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -24,15 +25,101 @@ import (
 // checker collects the failures of one input. skip names members (by model name, at any depth) that a
 // service checks itself, with its own error.
 type checker struct {
-	required bool
-	skip     map[string]bool
-	errs     []string
+	required    bool
+	skip        map[string]bool
+	omit        bool            // the service leaves the value out of its messages
+	patterns    map[string]bool // shapes whose pattern AWS enforces
+	bare        map[string]bool // "Op.member" pairs worded "Value at 'Name'", the model's own spelling
+	reverse     map[string]bool // structures whose members AWS checks last to first
+	op          string
+	raw         []byte // the request body
+	enums       map[string][]string
+	reveal      map[string]bool     // sensitive shapes whose value AWS shows in its messages anyway
+	input       bool                // API Gateway's spelling: a body member is "<op>Input.name", a path or query member just "name"
+	coll        bool                // CloudWatch Logs' spelling for the members of a list or map (see collection)
+	halt        bool                // an error that AWS reports alone: stop checking
+	java        bool                // print a structure in a message as Java does: Name(member=v, other=null)
+	patFirst    map[string]bool     // shapes whose pattern failure comes before their length failure
+	patFirstAll bool                // every string that breaks its pattern and its length fails the pattern first
+	lenFirst    bool                // ... except that in this operation a string that is too long fails the length first
+	zeroMin     map[string]bool     // string shapes that AWS lists with "length greater than or equal to 0" (the model leaves a 0 out)
+	unchecked   map[string]bool     // shapes whose rules AWS does not enforce
+	order       map[string][]string // structures printed in a message in this member order, not the model's sorted one
+	anchorless  bool                // patterns are printed without their ^ and $
+	emptyBare   bool                // an empty string in a list is worded "Value at", without the value
+	errs        []string
+}
+
+// rules are the model rules AWS was seen to enforce for one service, and how it words them (limitrules.go).
+type rules struct {
+	null        bool                // a missing required member is rejected
+	omit        bool                // "Value at 'x'" instead of "Value 'v' at 'x'"
+	omitOps     map[string]bool     // operations that differ from omit
+	nullSkip    map[string]bool     // operations that answer a missing required member in another way
+	patterns    map[string]bool     // shapes whose pattern is enforced
+	bare        map[string]bool     // "Op.member" pairs worded "Value at 'Name'", the model's own spelling
+	reverse     map[string]bool     // structures whose members AWS checks last to first
+	input       bool                // API Gateway's spelling of member paths (see checker.input)
+	coll        bool                // CloudWatch Logs' spelling for the members of a list or map (see checker.collection)
+	enums       map[string][]string // enum shape → the order AWS lists its values in, when that is not the model's
+	reveal      map[string]bool     // sensitive shapes whose value AWS shows in its messages anyway
+	java        bool                // EventBridge prints a structure in a message as Java does (see checker.java)
+	patFirst    map[string]bool     // shapes whose pattern failure comes before their length failure
+	patFirstAll bool                // EventBridge words every string's pattern error before its length error
+	lenFirst    map[string]bool     // ... except, for a string that is too long, in these operations
+	zeroMin     map[string]bool     // see checker.zeroMin
+	unchecked   map[string]bool     // see checker.unchecked
+	order       map[string][]string // see checker.order
+	anchorless  bool                // see checker.anchorless
+	emptyBare   bool                // see checker.emptyBare
+	raw         []byte              // the request body, for messages that print it (set per request)
+}
+
+// bareNull are the "Op.member" pairs whose "must not be null" message does not say "null".
+var bareNull = map[string]bool{"GetMetricData.Period": true, "PutStorageTierPolicy.storageTier": true, "GetLogFields.dataSourceType": true}
+
+func set(names ...string) map[string]bool {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+// omits reports whether the service leaves the value out of the messages of an operation.
+func (r rules) omits(op string) bool {
+	if o, ok := r.omitOps[op]; ok {
+		return o
+	}
+	return r.omit
+}
+
+var (
+	reMu    sync.Mutex
+	reCache = map[string]*regexp.Regexp{}
+)
+
+// matches reports whether s fits a model pattern. AWS reads the pattern as Java does, whole string. A
+// pattern that Go cannot read is not checked.
+func matches(pat, s string) bool {
+	if pat == `^(?!\s*$).+` { // Java's "not blank"; Go has no lookahead
+		return strings.TrimSpace(s) != ""
+	}
+	reMu.Lock()
+	re, ok := reCache[pat]
+	if !ok {
+		re, _ = regexp.Compile(`^(?:` + pat + `)$`) // nil when Go cannot read it
+		reCache[pat] = re
+	}
+	reMu.Unlock()
+	return re == nil || re.MatchString(s)
 }
 
 // validate checks the limits of an input, and its required members when required is set. It returns
-// AWS's message ("2 validation errors detected: Value ..."), or "" when the input is fine.
-func validate(sh *shape, in map[string]any, required bool, skip map[string]bool) string {
-	ck := &checker{required: required, skip: skip}
+// AWS's message ("2 validation errors detected: Value ..."), or "" when the input is fine. rl says which
+// patterns to check and how to word the failures.
+func validate(sh *shape, in map[string]any, required bool, skip map[string]bool, rl rules, op string) string {
+	ck := &checker{required: required, skip: skip, omit: rl.omits(op), patterns: rl.patterns, bare: rl.bare, reverse: rl.reverse, op: op, raw: rl.raw, input: rl.input, coll: rl.coll, enums: rl.enums, reveal: rl.reveal, java: rl.java, patFirst: rl.patFirst, patFirstAll: rl.patFirstAll, lenFirst: rl.lenFirst[op], zeroMin: rl.zeroMin, unchecked: rl.unchecked, order: rl.order, anchorless: rl.anchorless, emptyBare: rl.emptyBare}
 	ck.structure(sh, in, "")
 	switch len(ck.errs) {
 	case 0:
@@ -46,26 +133,97 @@ func validate(sh *shape, in map[string]any, required bool, skip map[string]bool)
 // structure checks the members of a structure. path is the member path so far, in AWS's
 // "list.1.member.name" style.
 func (ck *checker) structure(sh *shape, v map[string]any, path string) {
+	req, names := sh.Required, sh.names
+	at := func(n string) string { return path + lowerFirst(n) }
+	if ck.input && path == "" {
+		at = func(n string) string {
+			if m := sh.Members[n]; m != nil && m.Location != "" {
+				return lowerFirst(n)
+			}
+			return lowerFirst(ck.op) + "Input." + lowerFirst(n)
+		}
+	}
+	if ck.reverse[sh.Name] {
+		req, names = slices.Clone(req), slices.Clone(names)
+		slices.Reverse(req)
+		slices.Reverse(names)
+	}
 	if ck.required {
-		for _, n := range sh.Required {
+		for _, n := range req {
 			if v[n] == nil {
-				ck.errs = append(ck.errs, fmt.Sprintf("Value null at '%s' failed to satisfy constraint: Member must not be null", path+lowerFirst(n)))
+				null := "Value null at"
+				if bareNull[ck.op+"."+n] {
+					null = "Value at" // AWS leaves the word out for these members
+				}
+				ck.errs = append(ck.errs, fmt.Sprintf("%s '%s' failed to satisfy constraint: Member must not be null", null, at(n)))
 			}
 		}
 	}
-	for _, n := range sh.names {
-		if x, ok := v[n]; ok && !ck.skip[n] {
+	for _, n := range names {
+		if ck.halt {
+			break
+		}
+		if x, ok := v[n]; ok && !ck.skip[n] && !ck.skip[ck.op+"."+n] {
 			mr := sh.Members[n]
+			if ck.batch() && strings.HasPrefix(path, "RequestItems.") { // a table's list of keys or attributes
+				ck.value(mr.sh, x, path+"member."+n)
+				continue
+			}
+			if ck.input && path == "" {
+				ck.value(mr.sh, x, at(n))
+				continue
+			}
 			ck.value(mr.sh, x, path+lowerFirst(locName(n, mr)))
 		}
 	}
+}
+
+// pattern is a model pattern as the service words it in a message.
+func (ck *checker) pattern(p string) string {
+	if !ck.anchorless {
+		return p
+	}
+	p = strings.TrimSuffix(strings.TrimPrefix(p, "^"), "$")
+	if strings.Contains(p, "$|^") { // two anchored alternatives: AWS shows the pattern as it is
+		return p
+	}
+	depth := 0
+	for _, r := range p { // an alternation of the whole pattern is shown in parentheses
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case '|':
+			if depth == 0 {
+				return "(" + p + ")"
+			}
+		}
+	}
+	return p
 }
 
 // value checks one value against its shape. A value of another type than the shape says (a query
 // parameter that is not a number) is left to the service.
 func (ck *checker) value(sh *shape, x any, path string) {
 	fail := func(what string) {
-		ck.errs = append(ck.errs, fmt.Sprintf("Value '%s' at '%s' failed to satisfy constraint: Member must %s", show(x), path, what))
+		v := "'" + show(x) + "' "
+		if ck.java {
+			v = "'" + ck.javaShow(sh, x) + "' "
+		}
+		if ck.omit || sh.Sensitive && !ck.reveal[sh.Name] || ck.batch() && strings.HasPrefix(path, "RequestItems.") {
+			v = ""
+		}
+		if ck.emptyBare && show(x) == "" && strings.Contains(path, ".member.") {
+			v = ""
+		}
+		if ck.bare[ck.op+"."+path] {
+			v, path = "", strings.ToUpper(path[:1])+path[1:]
+		}
+		ck.errs = append(ck.errs, fmt.Sprintf("Value %sat '%s' failed to satisfy constraint: Member must %s", v, path, what))
+	}
+	if ck.unchecked[sh.Name] {
+		return
 	}
 	switch sh.Type {
 	case "structure":
@@ -78,6 +236,17 @@ func (ck *checker) value(sh *shape, x any, path string) {
 			return
 		}
 		checkSize(sh, float64(len(l)), fail)
+		if ck.coll && ck.collection(sh.Member.sh, path, "Member", x, fail, func(i int) (string, bool) { s, ok := l[i].(string); return s, ok }, len(l)) {
+			return
+		}
+		if m := sh.Member.sh; ck.input && m.Type == "string" && len(m.Enum) > 0 { // AWS reports the whole list
+			for _, e := range l {
+				if s, ok := e.(string); ok && !slices.Contains(m.Enum, s) {
+					fail("satisfy constraint: [Member must satisfy enum value set: [" + strings.Join(m.Enum, ", ") + "]]")
+					return
+				}
+			}
+		}
 		for i, e := range l {
 			ck.value(sh.Member.sh, e, fmt.Sprintf("%s.%d.member", path, i+1))
 		}
@@ -92,6 +261,16 @@ func (ck *checker) value(sh *shape, x any, path string) {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
+		if ck.coll {
+			if ck.collection(sh.Key.sh, path, "Map keys", x, fail, func(i int) (string, bool) { return keys[i], true }, len(keys)) ||
+				ck.collection(sh.Value.sh, path, "Map value", x, fail, func(i int) (string, bool) { s, ok := m[keys[i]].(string); return s, ok }, len(keys)) {
+				return
+			}
+		}
+		if ck.batch() && path == "requestItems" {
+			ck.batchItems(sh, m, keys, x)
+			return
+		}
 		for _, k := range keys {
 			ck.value(sh.Value.sh, m[k], path+"."+k)
 		}
@@ -100,9 +279,20 @@ func (ck *checker) value(sh *shape, x any, path string) {
 		if !ok {
 			return
 		}
-		checkSize(sh, float64(utf8.RuneCountInString(s)), fail)
-		if len(sh.Enum) > 0 && !slices.Contains(sh.Enum, s) {
-			fail("satisfy enum value set: [" + strings.Join(sh.Enum, ", ") + "]")
+		n := float64(utf8.RuneCountInString(s))
+		badPat := sh.Pattern != "" && ck.patterns[sh.Name] && !matches(sh.Pattern, s)
+		tooLong := sh.Max != nil && n > *sh.Max
+		first := badPat && (ck.patFirst[sh.Name] || ck.patFirstAll && !(ck.lenFirst && tooLong))
+		if first {
+			fail("satisfy regular expression pattern: " + ck.pattern(sh.Pattern))
+		}
+		checkSize(sh, n, fail)
+		if badPat && !first {
+			fail("satisfy regular expression pattern: " + ck.pattern(sh.Pattern))
+		}
+		set, listed := ck.enums[sh.Name]
+		if set = cmpOr(set, sh.Enum); len(set) > 0 && !slices.Contains(set, s) && !(listed && ck.enums[sh.Name] == nil) { // a nil entry: the service words this one itself
+			fail("satisfy enum value set: [" + strings.Join(set, ", ") + "]")
 		}
 	case "integer", "long", "float", "double":
 		f, ok := number(x)
@@ -114,6 +304,83 @@ func (ck *checker) value(sh *shape, x any, path string) {
 		}
 		if sh.Max != nil && f > *sh.Max {
 			fail("have value less than or equal to " + num(*sh.Max))
+		}
+	}
+}
+
+// collection is CloudWatch Logs' way of failing a list or map whose members break a rule: one error at the
+// collection's own path that lists every rule of the member shape ("Member must satisfy constraint: [length
+// at most 128, length at least 1, pattern]"), not the member that broke it. It reports whether it failed.
+// at gives the i-th string; what names the part ("Member", "Map keys", "Map value").
+func (ck *checker) collection(m *shape, path, what string, whole any, fail func(string), at func(int) (string, bool), n int) bool {
+	if m.Type != "string" || ck.unchecked[m.Name] {
+		return false
+	}
+	enum := cmpOr(ck.enums[m.Name], m.Enum)
+	bad := false
+	for i := 0; i < n && !bad; i++ {
+		s, ok := at(i)
+		if !ok {
+			continue
+		}
+		size := float64(utf8.RuneCountInString(s))
+		bad = m.Min != nil && size < *m.Min || m.Max != nil && size > *m.Max ||
+			m.Pattern != "" && !matches(m.Pattern, s) || len(enum) > 0 && !slices.Contains(enum, s)
+	}
+	if !bad {
+		return false
+	}
+	var rules []string
+	if m.Max != nil {
+		rules = append(rules, "Member must have length less than or equal to "+num(*m.Max))
+	}
+	if m.Min != nil {
+		rules = append(rules, "Member must have length greater than or equal to "+num(*m.Min))
+	} else if ck.zeroMin[m.Name] {
+		rules = append(rules, "Member must have length greater than or equal to 0")
+	}
+	if m.Pattern != "" {
+		rules = append(rules, "Member must satisfy regular expression pattern: "+ck.pattern(m.Pattern))
+	}
+	if len(enum) > 0 {
+		rules = append(rules, "Member must satisfy enum value set: ["+strings.Join(enum, ", ")+"]")
+	}
+	v := "Value at"
+	if !ck.omit { // a service that shows values shows the whole list or map here
+		v = "Value '" + show(whole) + "' at"
+	}
+	ck.errs = append(ck.errs, fmt.Sprintf("%s '%s' failed to satisfy constraint: %s must satisfy constraint: [%s]", v, path, what, strings.Join(rules, ", ")))
+	return true
+}
+
+func (ck *checker) batch() bool { return ck.op == "BatchGetItem" || ck.op == "BatchWriteItem" }
+
+// batchItems checks RequestItems of a batch call. AWS words a bad per-table list as "Value at
+// 'RequestItems.<table>.member...'" and reports a bad table name only when the lists are fine.
+func (ck *checker) batchItems(sh *shape, m map[string]any, keys []string, whole any) {
+	before := len(ck.errs)
+	for _, k := range keys {
+		p := "RequestItems." + k
+		if _, isList := m[k].([]any); isList {
+			p += ".member"
+		}
+		ck.value(sh.Value.sh, m[k], p)
+	}
+	if len(ck.errs) > before {
+		ck.halt = true
+		return
+	}
+	for _, k := range keys {
+		if n := utf8.RuneCountInString(k); n < 3 || n > 255 || !matches("[a-zA-Z0-9_.-]+", k) { // the table name rules
+			var req struct{ RequestItems json.RawMessage }
+			var j bytes.Buffer
+			if json.Unmarshal(ck.raw, &req) != nil || json.Compact(&j, req.RequestItems) != nil {
+				j.Reset()
+				b, _ := json.Marshal(whole)
+				j.Write(b)
+			}
+			ck.errs = append(ck.errs, fmt.Sprintf("Value '%s' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]", j.String()))
+			return
 		}
 	}
 }
@@ -144,6 +411,49 @@ func number(x any) (float64, bool) {
 }
 
 func num(f float64) string { return strconv.FormatFloat(f, 'f', -1, 64) }
+
+// javaShow prints a value as Java's toString does for the shapes of a model: a structure as
+// Name(member=value, other=null), its members in the model's order.
+func (ck *checker) javaShow(sh *shape, x any) string {
+	switch v := x.(type) {
+	case map[string]any:
+		switch sh.Type {
+		case "structure":
+			names := cmpOr(ck.order[sh.Name], sh.names)
+			parts := make([]string, 0, len(names))
+			for _, n := range names {
+				s := "null"
+				if e, ok := v[n]; ok {
+					s = ck.javaShow(sh.Members[n].sh, e)
+				} else if t := sh.Members[n].sh.Type; t == "integer" || t == "long" { // Java's number defaults
+					s = "0"
+				}
+				parts = append(parts, lowerFirst(n)+"="+s)
+			}
+			return sh.Name + "(" + strings.Join(parts, ", ") + ")"
+		case "map":
+			keys := make([]string, 0, len(v))
+			for k := range v {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			parts := make([]string, len(keys))
+			for i, k := range keys {
+				parts[i] = k + "=" + ck.javaShow(sh.Value.sh, v[k])
+			}
+			return "{" + strings.Join(parts, ", ") + "}"
+		}
+	case []any:
+		if sh.Type == "list" {
+			parts := make([]string, len(v))
+			for i, e := range v {
+				parts[i] = ck.javaShow(sh.Member.sh, e)
+			}
+			return "[" + strings.Join(parts, ", ") + "]"
+		}
+	}
+	return show(x)
+}
 
 // show prints a value the way AWS does in its message: a list as [a, b], a map as {k=v}.
 func show(x any) string {
@@ -246,19 +556,84 @@ func loadLimits(dir string) (*model, error) {
 }
 
 // restXMLCode is the code a rest-xml service answers a bad input with.
-var restXMLCode = map[string]string{"route53": "InvalidInput", "cloudfront": "InvalidArgument"}
+var restXMLCode = map[string]string{"route53": "InvalidInput", "cloudfront": "MalformedXML"}
 
 // limitCode is the code of the validation error of the json and rest-json services that do not use
-// ValidationException.
-var limitCode = map[string]string{"cognito-idp": "InvalidParameterException", "lambda": "InvalidParameterValueException"}
+// ValidationException (Lambda does).
+var limitCode = map[string]string{"cognito-idp": "InvalidParameterException", "logs": "InvalidParameterException", "ecs": "InvalidParameterException", "appsync": "BadRequestException",
+	// IoT answers a bad input with InvalidRequestException, and names it with its XML namespace as the rest of its errors.
+	"iot": "InvalidRequestException:http://iot.amazonaws.com/doc/2015-10-02/",
+	// Athena answers a bad input InvalidRequestException (see limitExtra).
+	"athena": "InvalidRequestException"}
+
+// limitExtra are the members a service adds to the body of its validation error: Athena's InvalidRequestException
+// carries the AthenaErrorCode and ErrorCode of its cause.
+var limitExtra = map[string]map[string]any{"athena": {"AthenaErrorCode": "INVALID_INPUT", "ErrorCode": "INVALID_INPUT"}}
+
+// queryLimitCode is the code of the validation error of the Query services that do not use ValidationError (RDS).
+var queryLimitCode = map[string]string{"rds": "InvalidParameterValue"}
+
+// limitOpCode are the operations that answer with another code than their service's: CloudWatch Logs
+// uses ValidationException for the delivery, scheduled query, S3 table and configuration template calls.
+var limitOpCode = map[string]string{}
+
+func init() {
+	for _, op := range []string{"CreateDelivery", "DeleteDelivery", "GetDelivery", "DescribeDeliveries", "PutDeliveryDestination", "PutDeliveryDestinationPolicy",
+		"DeleteDeliveryDestinationPolicy", "DeleteDeliverySource", "PutDeliverySource", "DescribeDeliverySources", "DescribeDeliveryDestinations",
+		"UpdateDeliveryConfiguration", "CreateScheduledQuery", "DeleteScheduledQuery", "ListScheduledQueries", "GetScheduledQueryHistory",
+		"AssociateSourceToS3TableIntegration", "DisassociateSourceFromS3TableIntegration", "ListSourcesForS3TableIntegration", "DescribeConfigurationTemplates"} {
+		limitOpCode["logs/"+op] = "ValidationException"
+	}
+	// ECS refuses a bad capacity provider with a ClientException.
+	// AppSync's GraphQL calls answer a bad input BadRequestException; its Event API calls ValidationException.
+	for _, op := range []string{"CreateApi", "UpdateApi", "GetApi", "DeleteApi", "ListApis", "CreateChannelNamespace", "UpdateChannelNamespace",
+		"GetChannelNamespace", "DeleteChannelNamespace", "ListChannelNamespaces"} {
+		limitOpCode["appsync/"+op] = "ValidationException"
+	}
+	limitOpCode["ecs/CreateCapacityProvider"] = "ClientException"
+	limitOpCode["ecs/UpdateCapacityProvider"] = "ClientException"
+}
 
 // limitSkip are the members a hand-written service checks itself and answers with its own AWS error
 // (IAM's LimitExceeded for tags, Cognito's NotAuthorizedException for an unknown session), and the
 // enums AWS reads without case (Amazon MQ takes ActiveMQ and ACTIVEMQ).
 var limitSkip = map[string]map[string]bool{
-	"cognito-idp":              {"Session": true},
-	"iam":                      {"Tags": true},
-	"mq":                       {"EngineType": true},
+	// CloudWatch's older operations answer these with their own InvalidParameterValue errors.
+	"cloudwatch": {"GetMetricStatistics.Statistics": true, "GetMetricStatistics.Unit": true, "GetMetricStatistics.Period": true,
+		"GetMetricStatistics.Dimensions": true, "PutMetricData.MetricData": true, "ListMetrics.RecentlyActive": true, "ListMetrics.Dimensions": true,
+		"DescribeAlarms.StateValue": true, "DescribeAlarms.AlarmTypes": true, "SetAlarmState.StateValue": true, "DescribeAlarmHistory.HistoryItemType": true,
+		"DescribeAlarmHistory.ScanBy": true, "DescribeAlarmsForMetric.Statistic": true, "PutMetricAlarm.ComparisonOperator": true, "DescribeAlarms.AlarmNames": true, "PutMetricStream.OutputFormat": true, "DescribeInsightRules.MaxResults": true},
+	"cognito-idp": {"Session": true},
+	// Athena checks the size of a capacity reservation itself ("Capacity must be requested in increments of 4.").
+	"athena": {"CreateCapacityReservation.TargetDpus": true, "UpdateCapacityReservation.TargetDpus": true},
+	// AWS does not enforce the 50-character bound on the keys of a TargetMaps map.
+	"ssm": {"TargetMaps": true},
+	// CloudWatch Logs checks these members itself and words their errors its own way (an empty or malformed ARN, say).
+	"logs": {"PutSubscriptionFilter.destinationArn": true, "CreateScheduledQuery.lookupTableName": true, "UpdateScheduledQuery.lookupTableName": true, "ListTagsForResource.resourceArn": true,
+		"DeleteDelivery.id": true, "PutIntegration.retentionDays": true, "PutIntegration.dataSourceRoleArn": true, "PutSyslogConfiguration.vpcEndpointId": true, "DeleteSyslogConfiguration.vpcEndpointId": true, "ListAggregateLogGroupSummaries.limit": true, "ListAggregateLogGroupSummaries.dataSources": true, "ListAggregateLogGroupSummaries.logGroupNamePattern": true, "GetLogAnomalyDetector.anomalyDetectorArn": true, "DeleteLogAnomalyDetector.anomalyDetectorArn": true, "UpdateLogAnomalyDetector.anomalyDetectorArn": true,
+		"UpdateAnomaly.anomalyDetectorArn": true, "ListAnomalies.anomalyDetectorArn": true, "ListAnomalies.limit": true, "ListLogAnomalyDetectors.filterLogGroupArn": true, "DeleteScheduledQuery.identifier": true, "CreateDelivery.suffixPath": true, "UpdateDeliveryConfiguration.suffixPath": true, "GetDelivery.id": true, "UpdateDeliveryConfiguration.id": true, "DeleteDeliverySource.name": true, "DeleteDeliveryDestination.name": true, "DeleteDeliveryDestinationPolicy.deliveryDestinationName": true,
+		"DescribeDeliveries.deliverySourceNames": true, "DescribeDeliveryDestinations.names": true, "DescribeDeliverySources.names": true, "DescribeDeliverySources.resourceArns": true},
+	// EventBridge answers an empty dead-letter ARN with its own "not in correct format" error.
+	"events": {"CreateEventBus.Arn": true, "UpdateEventBus.Arn": true},
+	"iam":    {"Tags": true, "RoleName": true, "AccountAlias": true},
+	"mq":     {"EngineType": true},
+	// AppSync words these rules itself (its own BadRequestException messages), not as a model validation error.
+	"appsync": {"CreateGraphqlApi.queryDepthLimit": true, "CreateGraphqlApi.resolverCountLimit": true, "CreateGraphqlApi.enhancedMetricsConfig": true,
+		"CreateGraphqlApi.lambdaAuthorizerConfig": true, "CreateGraphqlApi.additionalAuthenticationProviders": true, "CreateGraphqlApi.openIDConnectConfig": true,
+		"UpdateGraphqlApi.queryDepthLimit": true, "UpdateGraphqlApi.resolverCountLimit": true, "UpdateGraphqlApi.enhancedMetricsConfig": true,
+		"UpdateGraphqlApi.lambdaAuthorizerConfig": true, "UpdateGraphqlApi.additionalAuthenticationProviders": true, "UpdateGraphqlApi.openIDConnectConfig": true,
+		"ListGraphqlApis.apiType": true, "ListGraphqlApis.owner": true, "ListGraphqlApis.maxResults": true, "ListDataSources.maxResults": true,
+		"CreateDataSource.type": true, "UpdateDataSource.type": true, "CreateDataSource.metricsConfig": true, "UpdateDataSource.metricsConfig": true,
+		"CreateDataSource.relationalDatabaseConfig": true, "UpdateDataSource.relationalDatabaseConfig": true, "CreateDataSource.httpConfig": true, "UpdateDataSource.httpConfig": true,
+		"CreateResolver.maxBatchSize": true, "UpdateResolver.maxBatchSize": true, "CreateResolver.metricsConfig": true, "UpdateResolver.metricsConfig": true,
+		"CreateResolver.kind": true, "UpdateResolver.kind": true, "CreateResolver.syncConfig": true, "UpdateResolver.syncConfig": true,
+		"CreateResolver.cachingConfig": true, "UpdateResolver.cachingConfig": true, "CreateResolver.runtime": true, "UpdateResolver.runtime": true,
+		"CreateFunction.maxBatchSize": true, "UpdateFunction.maxBatchSize": true, "CreateFunction.syncConfig": true, "UpdateFunction.syncConfig": true,
+		"CreateFunction.runtime": true, "UpdateFunction.runtime": true, "PutGraphqlApiEnvironmentVariables.environmentVariables": true,
+		"AssociateSourceGraphqlApi.sourceApiAssociationConfig": true, "AssociateMergedGraphqlApi.sourceApiAssociationConfig": true, "UpdateSourceApiAssociation.sourceApiAssociationConfig": true,
+		"TagResource.resourceArn": true, "UntagResource.resourceArn": true, "ListTagsForResource.resourceArn": true,
+		"CreateApiCache.ttl": true, "UpdateApiCache.ttl": true, "CreateApiCache.type": true, "UpdateApiCache.type": true,
+		"GetDataSourceIntrospection.maxResults": true, "GetType.format": true, "ListTypes.format": true, "ListTypesByAssociation.format": true, "CreateApi.tags": true, "CreateApi.eventConfig": true, "UpdateApi.eventConfig": true, "CreateChannelNamespace.handlerConfigs": true, "UpdateChannelNamespace.handlerConfigs": true},
 	"resourcegroupstaggingapi": {"Tags": true},
 }
 
@@ -275,7 +650,10 @@ func CheckInput(svc core.Service, c *core.Ctx, w http.ResponseWriter, r *http.Re
 		if err != nil || op == nil || op.in == nil {
 			continue
 		}
-		msg := validate(op.in, in, false, limitSkip[svc.Info().Name])
+		rl := limitRules[m.meta.Name]
+
+		rl.raw = body
+		msg := validate(op.in, in, rl.null && !rl.nullSkip[op.Name] && (wire == wJSON || wire == wQuery), limitSkip[svc.Info().Name], rl, op.Name)
 		if msg == "" {
 			return false
 		}
@@ -283,17 +661,42 @@ func CheckInput(svc core.Service, c *core.Ctx, w http.ResponseWriter, r *http.Re
 		if c := limitCode[svc.Info().Name]; c != "" {
 			code = c
 		}
+		if c := limitOpCode[svc.Info().Name+"/"+op.Name]; c != "" {
+			code = c
+		}
 		switch wire {
 		case wQuery:
-			code = "ValidationError"
+			if code = queryLimitCode[svc.Info().Name]; code == "" {
+				code = "ValidationError"
+			}
 		case wRestXML:
 			if code = restXMLCode[svc.Info().Name]; code == "" {
 				code = "ValidationError"
 			}
 		}
 		c.Op = op.Name
+		if wire == wJSON && r.Header.Get("x-amzn-query-mode") == "true" {
+			// A service that is awsQueryCompatible also names the legacy Query code (SQS, SNS, CloudWatch).
+			legacy := code
+			if legacy == "ValidationException" {
+				legacy = "ValidationError"
+			}
+			w.Header().Set("x-amzn-query-error", legacy+";Sender")
+		}
+		if x := limitExtra[svc.Info().Name]; x != nil && wire == wJSON {
+			core.WriteJSONErrorExtra(w, c, m.jsonVersion(), core.Errorf(http.StatusBadRequest, code, "%s", msg), core.JSONMessageKey(svc.Info().Name, code), x)
+			return true
+		}
 		m.writeErr(w, c, wire, core.Errorf(http.StatusBadRequest, code, "%s", msg))
 		return true
 	}
 	return false
+}
+
+// cmpOr is a, or b when a is empty.
+func cmpOr(a, b []string) []string {
+	if len(a) > 0 {
+		return a
+	}
+	return b
 }

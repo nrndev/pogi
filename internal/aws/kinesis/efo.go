@@ -1,9 +1,7 @@
 package kinesis
 
 import (
-	"encoding/binary"
 	"encoding/json"
-	"hash/crc32"
 	"net/http"
 	"time"
 
@@ -23,24 +21,6 @@ const (
 // pollEvery is how often a subscription looks for new records.
 // ponytail: polling; a notify channel per shard if the delay matters.
 var pollEvery = 100 * time.Millisecond
-
-// eventFrame is one event-stream message: prelude, headers, JSON payload, CRCs.
-func eventFrame(kind string, payload []byte) []byte {
-	var hdr []byte
-	for _, h := range [][2]string{{":event-type", kind}, {":content-type", "application/json"}, {":message-type", "event"}} {
-		hdr = append(hdr, byte(len(h[0])))
-		hdr = append(hdr, h[0]...)
-		hdr = append(hdr, 7) // string
-		hdr = binary.BigEndian.AppendUint16(hdr, uint16(len(h[1])))
-		hdr = append(hdr, h[1]...)
-	}
-	b := binary.BigEndian.AppendUint32(nil, uint32(12+len(hdr)+len(payload)+4))
-	b = binary.BigEndian.AppendUint32(b, uint32(len(hdr)))
-	b = binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
-	b = append(b, hdr...)
-	b = append(b, payload...)
-	return binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
-}
 
 type subscribeInput struct {
 	ConsumerARN      string
@@ -84,7 +64,7 @@ func (s *Service) subscribe(w http.ResponseWriter, r *http.Request) {
 	flush, _ := w.(http.Flusher)
 	write := func(kind string, ev any) bool {
 		b, _ := json.Marshal(ev)
-		if _, err := w.Write(eventFrame(kind, b)); err != nil {
+		if _, err := w.Write(core.EventFrame(kind, "application/json", b)); err != nil {
 			return false
 		}
 		if flush != nil {

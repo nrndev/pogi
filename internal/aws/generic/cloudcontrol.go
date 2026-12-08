@@ -315,6 +315,11 @@ func ccCreate(c *Call) (map[string]any, error) {
 		}
 		return ccDone(c, "CREATE", typeName, "", nil, err)
 	}
+	// CloudFormation only reports an endpoint done once it is InService, so it does not wait out the settle delay.
+	if typeName == "AWS::SageMaker::Endpoint" && tc.Res != nil {
+		tc.Res.Data["EndpointStatus"] = "InService"
+		tc.Put(tc.Res)
+	}
 	return ccDone(c, "CREATE", typeName, ccIdentifier(tc.Res), ccProperties(tc.Res), nil)
 }
 

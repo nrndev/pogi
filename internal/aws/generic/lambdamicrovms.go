@@ -127,7 +127,7 @@ func init() {
 }
 
 func endsWithName(arn, name string) bool {
-	return len(arn) > len(name) && arn[len(arn)-len(name)-1:] == "/"+name
+	return len(arn) > len(name) && strings.HasSuffix(arn, name) && strings.ContainsRune("/:", rune(arn[len(arn)-len(name)-1]))
 }
 
 // vmOut is a microVM as GetMicrovm shows it.

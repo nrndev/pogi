@@ -66,6 +66,29 @@ func familyOf(id string) *family {
 	return nil
 }
 
+// retired models answer 404, as AWS does once a model version has reached the end of its life.
+var retiredModels = map[string]bool{"anthropic.claude-v2": true, "anthropic.claude-v2:1": true, "anthropic.claude-instant-v1": true, "amazon.titan-text-express-v1": true}
+
+// checkModelID refuses a model id that is retired or that no family answers for.
+func checkModelID(c *Call, id string) error {
+	k := modelKey(id)
+	if retiredModels[k] {
+		return core.Errorf(http.StatusNotFound, "ResourceNotFoundException", "This model version has reached the end of its life. Please refer to the AWS documentation for more details.")
+	}
+	if _, async := asyncModels[k]; (familyOf(id) == nil && !isEmbedding(id) && !async && !extraModels[k]) || !(async || knownModel(k) || extraModels[k]) {
+		return c.Invalid("The provided model identifier is invalid.")
+	}
+	return nil
+}
+
+// extraModels are real models that the control plane catalog does not list but that answer here.
+var extraModels = map[string]bool{
+	"anthropic.claude-haiku-4-5-20251001-v1:0": true, "anthropic.claude-sonnet-4-5-20250929-v1:0": true, "anthropic.claude-opus-4-1-20250805-v1:0": true,
+	"anthropic.claude-3-opus-20240229-v1:0": true, "amazon.nova-premier-v1:0": true, "amazon.nova-2-lite-v1:0": true, "amazon.nova-2-multimodal-embeddings-v1:0": true,
+	"amazon.titan-embed-image-v1": true, "amazon.titan-embed-g1-text-02": true, "meta.llama3-2-1b-instruct-v1:0": true, "meta.llama3-2-3b-instruct-v1:0": true,
+	"meta.llama3-3-70b-instruct-v1:0": true, "mistral.mistral-small-2402-v1:0": true, "cohere.embed-v4:0": true, "cohere.embed-english-v3": true, "moonshotai.kimi-k2.5": true,
+}
+
 func isEmbedding(id string) bool {
 	k := modelKey(id)
 	return strings.HasPrefix(k, "amazon.titan-embed") || strings.HasPrefix(k, "cohere.embed") || strings.HasPrefix(k, "amazon.nova-2-multimodal-embed")
@@ -127,6 +150,15 @@ func ask(c *Call, id string, q aimodel.Request) (aimodel.Response, error) {
 func init() {
 	Override("bedrock-runtime", "InvokeModel", func(c *Call) (map[string]any, error) {
 		id := str(c.In["modelId"])
+		if err := checkModelID(c, id); err != nil {
+			return nil, err
+		}
+		if ct := str(c.In["contentType"]); ct != "" && !strings.HasPrefix(ct, "application/json") && ct != "application/octet-stream" { // the SDK sends octet-stream when none is set
+			return nil, c.Invalid("The provided Content Type is invalid or not supported for this model")
+		}
+		if err := invokeGuard(c); err != nil {
+			return nil, err
+		}
 		in, ok := aiBlobJSON(c.In["body"])
 		if !ok {
 			return nil, c.Invalid("%v", errMalformed)
@@ -142,6 +174,9 @@ func init() {
 		if err != nil {
 			return nil, c.Invalid("%v", err)
 		}
+		if tooLong(q) {
+			return nil, c.Invalid("%s", tokensExceeded)
+		}
 		r, err := ask(c, id, q)
 		if err != nil {
 			return nil, err
@@ -151,6 +186,21 @@ func init() {
 
 	Override("bedrock-runtime", "InvokeModelWithResponseStream", func(c *Call) (map[string]any, error) {
 		id := str(c.In["modelId"])
+		if err := checkModelID(c, id); err != nil {
+			return nil, err
+		}
+		if isEmbedding(id) {
+			return nil, c.Invalid("The model is unsupported for streaming.")
+		}
+		if t := str(c.In["trace"]); t != "" && t != "ENABLED" && t != "ENABLED_FULL" && t != "DISABLED" {
+			return nil, c.Invalid("1 validation error detected: Value '%s' at 'trace' failed to satisfy constraint: Member must satisfy enum value set: [ENABLED, ENABLED_FULL, DISABLED]", t)
+		}
+		if ct := str(c.In["contentType"]); ct != "" && !strings.HasPrefix(ct, "application/json") && ct != "application/octet-stream" { // the SDK sends octet-stream when none is set
+			return nil, c.Invalid("The provided Content Type is invalid or not supported for this model")
+		}
+		if err := invokeGuard(c); err != nil {
+			return nil, err
+		}
 		in, ok := aiBlobJSON(c.In["body"])
 		if !ok {
 			return nil, c.Invalid("%v", errMalformed)
@@ -163,6 +213,9 @@ func init() {
 		if err != nil {
 			return nil, c.Invalid("%v", err)
 		}
+		if tooLong(q) {
+			return nil, c.Invalid("%s", tokensExceeded)
+		}
 		r, err := ask(c, id, q)
 		if err != nil {
 			return nil, err
@@ -173,16 +226,31 @@ func init() {
 			evs = append(evs, aiEvent{"chunk", map[string]any{"bytes": b}}) // []byte marshals as base64
 		}
 		c.Stream = func(w http.ResponseWriter) {
-			aiWriteEvents(w, map[string]string{"X-Amzn-Bedrock-Content-Type": "application/json"}, evs)
+			aiWriteEvents(w, map[string]string{"X-Amzn-Bedrock-Content-Type": "application/json"}, padded(evs))
 		}
 		return nil, nil
 	})
 
 	Override("bedrock-runtime", "Converse", func(c *Call) (map[string]any, error) {
 		id := str(c.In["modelId"])
+		if err := checkModelID(c, id); err != nil {
+			return nil, err
+		}
 		q, err := converseReq(c, id)
 		if err != nil {
 			return nil, err
+		}
+		if tooLong(q) {
+			return nil, c.Invalid("The model returned the following errors: %s", tokensExceeded)
+		}
+		g, in, err := guardInput(c, q)
+		if err != nil {
+			return nil, err
+		}
+		if in.blocked {
+			return map[string]any{"output": map[string]any{"message": map[string]any{"role": "assistant", "content": []any{map[string]any{"text": in.blockedMsg}}}},
+				"stopReason": "guardrail_intervened", "usage": map[string]any{"inputTokens": 0, "outputTokens": 0, "totalTokens": 0},
+				"metrics": map[string]any{"latencyMs": 1.0}, "trace": guardTrace(c, g, in)}, nil
 		}
 		r, err := ask(c, id, q)
 		if err != nil {
@@ -198,9 +266,28 @@ func init() {
 
 	Override("bedrock-runtime", "ConverseStream", func(c *Call) (map[string]any, error) {
 		id := str(c.In["modelId"])
+		if err := checkModelID(c, id); err != nil {
+			return nil, err
+		}
 		q, err := converseReq(c, id)
 		if err != nil {
 			return nil, err
+		}
+		if tooLong(q) {
+			return nil, c.Invalid("The model returned the following errors: %s", tokensExceeded)
+		}
+		g, in, err := guardInput(c, q)
+		if err != nil {
+			return nil, err
+		}
+		if in.blocked {
+			evs := []aiEvent{{"messageStart", map[string]any{"role": "assistant"}},
+				{"contentBlockDelta", map[string]any{"contentBlockIndex": 0, "delta": map[string]any{"text": in.blockedMsg}}},
+				{"contentBlockStop", map[string]any{"contentBlockIndex": 0}},
+				{"messageStop", map[string]any{"stopReason": "guardrail_intervened"}},
+				{"metadata", map[string]any{"usage": map[string]any{"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}, "metrics": map[string]any{"latencyMs": 1}, "trace": guardTrace(c, g, in)}}}
+			c.Stream = func(w http.ResponseWriter) { aiWriteEvents(w, nil, padded(evs)) }
+			return nil, nil
 		}
 		r, err := ask(c, id, q)
 		if err != nil {
@@ -225,21 +312,74 @@ func init() {
 		evs = append(evs,
 			aiEvent{"messageStop", map[string]any{"stopReason": r.Stop}},
 			aiEvent{"metadata", map[string]any{"usage": usage(r), "metrics": map[string]any{"latencyMs": 1}}})
-		c.Stream = func(w http.ResponseWriter) { aiWriteEvents(w, nil, evs) }
+		c.Stream = func(w http.ResponseWriter) { aiWriteEvents(w, nil, padded(evs)) }
 		return nil, nil
 	})
 
-	// The guardrail is not evaluated: every input passes.
-	Override("bedrock-runtime", "ApplyGuardrail", func(c *Call) (map[string]any, error) {
-		return map[string]any{"action": "NONE", "outputs": []any{}, "assessments": []any{},
-			"usage": map[string]any{"topicPolicyUnits": 0.0, "contentPolicyUnits": 0.0, "wordPolicyUnits": 0.0,
-				"sensitiveInformationPolicyUnits": 0.0, "sensitiveInformationPolicyFreeUnits": 0.0, "contextualGroundingPolicyUnits": 0.0}}, nil
-	})
-
 	Override("bedrock-runtime", "CountTokens", func(c *Call) (map[string]any, error) {
+		id := str(c.In["modelId"])
+		if err := checkModelID(c, id); err != nil {
+			return nil, err
+		}
+		if !strings.HasPrefix(modelKey(id), "anthropic.") {
+			return nil, c.Invalid("The provided model doesn't support counting tokens.")
+		}
 		b, _ := json.Marshal(c.In["input"])
 		return map[string]any{"inputTokens": float64(aimodel.Tokens(string(b)))}, nil
 	})
+}
+
+// padded adds the "p" member that Bedrock puts in every stream frame (filler that hides the frame length).
+func padded(evs []aiEvent) []aiEvent {
+	for _, e := range evs {
+		if m, ok := e.Body.(map[string]any); ok {
+			m["p"] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+		}
+	}
+	return evs
+}
+
+// jsonKind names a JSON value's type the way AWS's schema checker does.
+func jsonKind(v any) string {
+	switch v.(type) {
+	case string:
+		return "String"
+	case float64:
+		return "Number"
+	case bool:
+		return "Boolean"
+	case map[string]any:
+		return "JSONObject"
+	case []any:
+		return "JSONArray"
+	}
+	return "Null"
+}
+
+// tooLong refuses a prompt that is beyond any model's window; Nova's is 300K tokens.
+func tooLong(q aimodel.Request) bool {
+	n := len(q.System)
+	for _, m := range q.Messages {
+		n += len(m.Content)
+	}
+	return n > 1_000_000 && aimodel.Tokens(q.System+joinMessages(q)) > 300_000
+}
+
+func joinMessages(q aimodel.Request) string {
+	var b strings.Builder
+	for _, m := range q.Messages {
+		b.WriteString(m.Content)
+		b.WriteByte(' ')
+	}
+	return b.String()
+}
+
+const tokensExceeded = "Input Tokens Exceeded: Number of input tokens exceeds maximum length. Please update the input to try again."
+
+// withCache adds the prompt-cache counters that Nova's InvokeModel usage carries.
+func withCache(u map[string]any) map[string]any {
+	u["cacheReadInputTokenCount"], u["cacheWriteInputTokenCount"] = 0, 0
+	return u
 }
 
 func usage(r aimodel.Response) map[string]any {
@@ -273,6 +413,17 @@ func converseReq(c *Call, id string) (aimodel.Request, error) {
 		}
 	}
 	q.System = strings.Join(sys, "\n")
+	for i, m := range asList(c.In["messages"]) {
+		if len(asList(aiAmap(m)["content"])) == 0 {
+			return q, c.Invalid("The content field in the Message object at messages.%d is empty. Add a ContentBlock object to the content field and try again.", i)
+		}
+	}
+	if k, ok := aiAmap(aiAmap(c.In["additionalModelRequestFields"])["inferenceConfig"])["topK"].(float64); ok && (k < 1 || k > 128) {
+		return q, c.Invalid("The model returned the following errors: Malformed input request: the provided topK must be between 1 and 128, please reformat your input and try again.")
+	}
+	if ms := asList(c.In["messages"]); len(ms) == 0 || str(aiAmap(ms[0])["role"]) != "user" {
+		return q, c.Invalid("A conversation must start with a user message. Try again with a conversation that starts with a user message.")
+	}
 	for _, m := range asList(c.In["messages"]) {
 		mm := aiAmap(m)
 		msg := aimodel.Message{Role: str(mm["role"])}
@@ -469,6 +620,18 @@ var titanFamily = &family{
 var novaFamily = &family{
 	req: func(in map[string]any) (aimodel.Request, error) {
 		var q aimodel.Request
+		if in["messages"] == nil {
+			return q, fmt.Errorf("Malformed input request: #: required key [messages] not found, please reformat your input and try again.")
+		}
+		if _, ok := in["messages"].([]any); !ok {
+			return q, fmt.Errorf("Malformed input request: #/messages: expected type: JSONArray, found: %s, please reformat your input and try again.", jsonKind(in["messages"]))
+		}
+		if t, ok := aiAmap(in["inferenceConfig"])["temperature"].(float64); ok && (t < 0 || t > 1) {
+			return q, fmt.Errorf("Malformed input request: the provided temperature must be between 0.0 and 1.0, please reformat your input and try again.")
+		}
+		if k, ok := aiAmap(in["inferenceConfig"])["topK"].(float64); ok && (k < 1 || k > 128) {
+			return q, fmt.Errorf("Malformed input request: the provided topK must be between 1 and 128, please reformat your input and try again.")
+		}
 		q.System = blocksText(in["system"])
 		for _, m := range asList(in["messages"]) {
 			mm := aiAmap(m)
@@ -478,12 +641,12 @@ var novaFamily = &family{
 			return q, errMalformed
 		}
 		ic := aiAmap(in["inferenceConfig"])
-		q.MaxTokens, q.Temperature, q.TopP, q.Stop = int(aiNum(ic["max_new_tokens"])), aiOptNum(ic["temperature"]), aiOptNum(ic["top_p"]), aiStrList(ic["stopSequences"])
+		q.MaxTokens, q.Temperature, q.TopP, q.Stop = int(max(aiNum(ic["max_new_tokens"]), aiNum(ic["maxTokens"]))), aiOptNum(ic["temperature"]), aiOptNum(ic["top_p"]), aiStrList(ic["stopSequences"])
 		return q, nil
 	},
 	resp: func(t turn) map[string]any {
 		return map[string]any{"output": map[string]any{"message": map[string]any{"role": "assistant", "content": []any{map[string]any{"text": t.r.Text}}}},
-			"stopReason": t.r.Stop, "usage": usage(t.r)}
+			"stopReason": t.r.Stop, "usage": withCache(usage(t.r))}
 	},
 	chunks: func(t turn) []map[string]any {
 		out := []map[string]any{{"messageStart": map[string]any{"role": "assistant"}}}

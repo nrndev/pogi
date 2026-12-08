@@ -147,7 +147,9 @@ func TestNegativeDesiredCount(t *testing.T) {
 		ContainerDefinitions: []types.ContainerDefinition{{Name: aws.String("app"), Image: aws.String("alpine"), Memory: aws.Int32(64)}}})).TaskDefinition
 	_, err := c.CreateService(ctx, &ecs.CreateServiceInput{Cluster: aws.String("c"), ServiceName: aws.String("neg"), TaskDefinition: td.TaskDefinitionArn, DesiredCount: aws.Int32(-5)})
 	wantErr(t, err, "InvalidParameterException")
-	must(c.CreateService(ctx, &ecs.CreateServiceInput{Cluster: aws.String("c"), ServiceName: aws.String("ok"), TaskDefinition: td.TaskDefinitionArn}))
+	must(c.CreateService(ctx, &ecs.CreateServiceInput{Cluster: aws.String("c"), ServiceName: aws.String("ok"), TaskDefinition: td.TaskDefinitionArn, DesiredCount: aws.Int32(0)}))
+	_, err = c.CreateService(ctx, &ecs.CreateServiceInput{Cluster: aws.String("c"), ServiceName: aws.String("none"), TaskDefinition: td.TaskDefinitionArn})
+	wantErr(t, err, "InvalidParameterException") // a replica service needs desiredCount
 	_, err = c.UpdateService(ctx, &ecs.UpdateServiceInput{Cluster: aws.String("c"), Service: aws.String("ok"), DesiredCount: aws.Int32(-1)})
 	wantErr(t, err, "InvalidParameterException")
 }
@@ -446,7 +448,7 @@ func TestMetadataOnly(t *testing.T) {
 		t.Fatalf("tags = %+v", tags)
 	}
 	_, err = c.ListTagsForResource(ctx, &ecs.ListTagsForResourceInput{ResourceArn: aws.String("arn:aws:ecs:us-east-1:000000000000:cluster/nope")})
-	wantErr(t, err, "ResourceNotFoundException")
+	wantErr(t, err, "ClusterNotFoundException")
 	must(c.PutAccountSetting(ctx, &ecs.PutAccountSettingInput{Name: types.SettingNameContainerInsights, Value: aws.String("enabled")}))
 	if set := must(c.ListAccountSettings(ctx, &ecs.ListAccountSettingsInput{Name: types.SettingNameContainerInsights, EffectiveSettings: true})).Settings; len(set) != 1 || *set[0].Value != "enabled" {
 		t.Fatalf("settings = %+v", set)
@@ -459,7 +461,7 @@ func TestMetadataOnly(t *testing.T) {
 	}
 	_, err = c.CreateCapacityProvider(ctx, &ecs.CreateCapacityProviderInput{Name: aws.String("fargate-mine"),
 		AutoScalingGroupProvider: &types.AutoScalingGroupProvider{AutoScalingGroupArn: aws.String("arn:aws:autoscaling:us-east-1:000000000000:autoScalingGroup:x")}})
-	wantErr(t, err, "InvalidParameterException")
+	wantErr(t, err, "ClientException")
 	must(c.PutClusterCapacityProviders(ctx, &ecs.PutClusterCapacityProvidersInput{Cluster: aws.String("dev"), CapacityProviders: []string{"FARGATE"},
 		DefaultCapacityProviderStrategy: []types.CapacityProviderStrategyItem{{CapacityProvider: aws.String("FARGATE"), Weight: 1}}}))
 	ci := must(c.RegisterContainerInstance(ctx, &ecs.RegisterContainerInstanceInput{Cluster: aws.String("dev"),

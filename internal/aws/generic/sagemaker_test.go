@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/sagemaker"
 	"github.com/aws/aws-sdk-go-v2/service/sagemaker/types"
 	"github.com/aws/aws-sdk-go-v2/service/sagemakerruntime"
@@ -18,10 +19,25 @@ import (
 
 const smRole = "arn:aws:iam::000000000000:role/sagemaker"
 
-// aiNotFound checks the error SageMaker gives for a missing resource: a ValidationException (RecordNotFound for a notebook instance).
+// smStart starts pogi with the IAM role SageMaker calls name (SageMaker refuses a role it cannot assume).
+func smStart(t *testing.T, cfg pogi.Config) aws.Config {
+	t.Helper()
+	ac := aiStart(t, cfg)
+	trust := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"sagemaker.amazonaws.com"},"Action":"sts:AssumeRole"}]}`
+	if _, err := iam.NewFromConfig(ac).CreateRole(context.Background(), &iam.CreateRoleInput{RoleName: aws.String("sagemaker"), AssumeRolePolicyDocument: aws.String(trust)}); err != nil {
+		t.Fatal(err)
+	}
+	return ac
+}
+
+// aiNotFound checks the error SageMaker gives for a missing resource: a ValidationException (RecordNotFound for a
+// notebook instance) or ResourceNotFound.
 func aiNotFound(t *testing.T, err error) {
 	t.Helper()
 	var ae smithy.APIError
+	if errors.As(err, &ae) && ae.ErrorCode() == "ResourceNotFound" && strings.HasSuffix(ae.ErrorMessage(), "does not exist.") {
+		return
+	}
 	if !errors.As(err, &ae) || ae.ErrorCode() != "ValidationException" || !strings.Contains(ae.ErrorMessage(), "Could not find") && ae.ErrorMessage() != "RecordNotFound" {
 		t.Fatalf("want a 'Could not find' or RecordNotFound ValidationException: %T %v", err, err)
 	}
@@ -29,7 +45,7 @@ func aiNotFound(t *testing.T, err error) {
 
 func TestSageMakerModelEndpointConfigEndpoint(t *testing.T) {
 	ctx := context.Background()
-	c := sagemaker.NewFromConfig(aiStart(t, pogi.Config{}))
+	c := sagemaker.NewFromConfig(smStart(t, pogi.Config{}))
 
 	m, err := c.CreateModel(ctx, &sagemaker.CreateModelInput{ModelName: aws.String("m1"), ExecutionRoleArn: aws.String(smRole),
 		PrimaryContainer: &types.ContainerDefinition{Image: aws.String("123.dkr.ecr.us-east-1.amazonaws.com/img:1"), ModelDataUrl: aws.String("s3://b/model.tar.gz")},
@@ -151,7 +167,7 @@ func TestSageMakerModelEndpointConfigEndpoint(t *testing.T) {
 
 func TestSageMakerTrainingNotebookDomain(t *testing.T) {
 	ctx := context.Background()
-	c := sagemaker.NewFromConfig(aiStart(t, pogi.Config{}))
+	c := sagemaker.NewFromConfig(smStart(t, pogi.Config{}))
 
 	tj, err := c.CreateTrainingJob(ctx, &sagemaker.CreateTrainingJobInput{TrainingJobName: aws.String("train-1"), RoleArn: aws.String(smRole),
 		OutputDataConfig:       &types.OutputDataConfig{S3OutputPath: aws.String("s3://bucket/out")},
@@ -226,7 +242,7 @@ func TestSageMakerTrainingNotebookDomain(t *testing.T) {
 func TestSageMakerRuntime(t *testing.T) {
 	ctx := context.Background()
 	fm := aiNewFakeModel(t)
-	cfg := aiStart(t, pogi.Config{AIEndpoint: fm.URL, AIModels: map[string]string{"chat-*": "m"}})
+	cfg := smStart(t, pogi.Config{AIEndpoint: fm.URL, AIModels: map[string]string{"chat-*": "m"}})
 	c, rt := sagemaker.NewFromConfig(cfg), sagemakerruntime.NewFromConfig(cfg)
 	if _, err := c.CreateModel(ctx, &sagemaker.CreateModelInput{ModelName: aws.String("m"), ExecutionRoleArn: aws.String(smRole), PrimaryContainer: &types.ContainerDefinition{Image: aws.String("img")}}); err != nil {
 		t.Fatal(err)
@@ -265,5 +281,60 @@ func TestSageMakerRuntime(t *testing.T) {
 	var ae smithy.APIError
 	if !errors.As(err, &ae) || ae.ErrorCode() != "ValidationError" {
 		t.Fatalf("missing endpoint: %T %v", err, err)
+	}
+}
+
+// SageMaker's errors: a role it cannot assume, a missing resource (ResourceNotFound or ValidationException,
+// by resource), a duplicate, and a call that refers to a resource that is not there.
+func TestSageMakerErrors(t *testing.T) {
+	ctx := context.Background()
+	ac := smStart(t, pogi.Config{})
+	c := sagemaker.NewFromConfig(ac)
+	code := func(err error) (string, string) {
+		var ae smithy.APIError
+		if !errors.As(err, &ae) {
+			t.Fatalf("not an API error: %v", err)
+		}
+		return ae.ErrorCode(), ae.ErrorMessage()
+	}
+	img := &types.ContainerDefinition{Image: aws.String("img")}
+
+	// an IAM role that does not trust SageMaker is refused, one that does is taken
+	trust := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}`
+	if _, err := iam.NewFromConfig(ac).CreateRole(ctx, &iam.CreateRoleInput{RoleName: aws.String("lam"), AssumeRolePolicyDocument: aws.String(trust)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"arn:aws:iam::000000000000:role/lam", "arn:aws:iam::000000000000:role/none"} {
+		_, err := c.CreateModel(ctx, &sagemaker.CreateModelInput{ModelName: aws.String("m"), ExecutionRoleArn: aws.String(role), PrimaryContainer: img})
+		if cd, msg := code(err); cd != "ValidationException" || !strings.HasPrefix(msg, `The execution role ARN "`+role+`" is invalid.`) {
+			t.Fatalf("role %s: %s %s", role, cd, msg)
+		}
+	}
+
+	_, err := c.DescribeAction(ctx, &sagemaker.DescribeActionInput{ActionName: aws.String("a1")})
+	if cd, msg := code(err); cd != "ResourceNotFound" || msg != "Action 'arn:aws:sagemaker:us-east-1:000000000000:action/a1' does not exist." {
+		t.Fatalf("describe action: %s %s", cd, msg)
+	}
+	_, err = c.DescribeModel(ctx, &sagemaker.DescribeModelInput{ModelName: aws.String("m")})
+	if cd, msg := code(err); cd != "ValidationException" || msg != `Could not find model "m".` {
+		t.Fatalf("describe model: %s %s", cd, msg)
+	}
+	// a stop call for a job that is not there is refused
+	_, err = c.StopAutoMLJob(ctx, &sagemaker.StopAutoMLJobInput{AutoMLJobName: aws.String("j1")})
+	if cd, msg := code(err); cd != "ResourceNotFound" || msg != "Amazon SageMaker can't find an AutoML job called j1." {
+		t.Fatalf("stop automl: %s %s", cd, msg)
+	}
+	// a duplicate
+	if _, err := c.CreateExperiment(ctx, &sagemaker.CreateExperimentInput{ExperimentName: aws.String("e1")}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.CreateExperiment(ctx, &sagemaker.CreateExperimentInput{ExperimentName: aws.String("e1")})
+	if cd, msg := code(err); cd != "ValidationException" || !strings.Contains(msg, "Experiment with name (e1) already exists.") {
+		t.Fatalf("duplicate experiment: %s %s", cd, msg)
+	}
+	// a space needs its domain
+	_, err = c.CreateSpace(ctx, &sagemaker.CreateSpaceInput{DomainId: aws.String("d-abc"), SpaceName: aws.String("s")})
+	if cd, msg := code(err); cd != "ValidationException" || msg != "Domain [d-abc] does not exist" {
+		t.Fatalf("space without domain: %s %s", cd, msg)
 	}
 }

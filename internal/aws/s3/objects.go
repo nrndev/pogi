@@ -39,7 +39,7 @@ func (s *Service) withBucket(name string, write bool, f func(b *Bucket) error) e
 
 var storedHeaders = []string{"Content-Encoding", "Content-Disposition", "Content-Language", "Cache-Control", "Expires",
 	"X-Amz-Website-Redirect-Location", "X-Amz-Server-Side-Encryption", "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id",
-	"X-Amz-Server-Side-Encryption-Bucket-Key-Enabled", "X-Amz-Object-Lock-Mode", "X-Amz-Object-Lock-Retain-Until-Date",
+	"X-Amz-Server-Side-Encryption-Bucket-Key-Enabled", sseCustomerAlg, sseCustomerMD5, "X-Amz-Object-Lock-Mode", "X-Amz-Object-Lock-Retain-Until-Date",
 	"X-Amz-Object-Lock-Legal-Hold"}
 
 // newObject builds an object from request headers (no versioning applied yet).
@@ -99,21 +99,22 @@ func etagMatch(header, etag string) bool {
 	return false
 }
 
-func errPrecondition() error {
-	return core.Errorf(412, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+// errPrecondition is the 412 answer; cond names the header that did not hold.
+func errPrecondition(cond string) error {
+	return withExtra(core.Errorf(412, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold"), "Condition", cond)
 }
 
 // writePrecondition implements conditional writes (If-None-Match: *, If-Match).
 func writePrecondition(h http.Header, key string, cur *Object) error {
 	if h.Get("If-None-Match") == "*" && cur != nil {
-		return errPrecondition()
+		return errPrecondition("If-None-Match")
 	}
 	if im := h.Get("If-Match"); im != "" {
 		if cur == nil {
 			return errNoKey(key)
 		}
 		if !etagMatch(im, cur.ETag) {
-			return errPrecondition()
+			return errPrecondition("If-Match")
 		}
 	}
 	return nil
@@ -170,11 +171,7 @@ func (s *Service) putObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	w.Header().Set("ETag", o.ETag)
 	w.Header().Set("x-amz-checksum-"+strings.ToLower(algo), sum)
 	w.Header().Set("x-amz-checksum-type", "FULL_OBJECT")
-	for _, name := range []string{"X-Amz-Server-Side-Encryption", "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id", "X-Amz-Server-Side-Encryption-Bucket-Key-Enabled"} {
-		if v := o.Headers[name]; v != "" { // the response names the encryption, as Head and Get do (floci #2144)
-			w.Header().Set(name, v)
-		}
-	}
+	encryptionHeaders(w, o.Headers) // the response names the encryption, as Head and Get do (floci #2144)
 	w.WriteHeader(http.StatusOK)
 	return nil
 }
@@ -184,7 +181,7 @@ func lookup(w http.ResponseWriter, b *Bucket, key, versionID string) (*Object, e
 	if versionID != "" {
 		o := b.version(key, versionID)
 		if o == nil {
-			return nil, core.Errorf(404, "NoSuchVersion", "The specified version does not exist.")
+			return nil, withExtra(core.Errorf(404, "NoSuchVersion", "The specified version does not exist."), "Key", key, "VersionId", versionID)
 		}
 		if o.DeleteMarker {
 			w.Header().Set("x-amz-delete-marker", "true")
@@ -235,9 +232,9 @@ func (s *Service) getObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	h.Set("Last-Modified", o.Modified.Format(http.TimeFormat))
 	mod := o.Modified.Truncate(time.Second)
 	if im := r.Header.Get("If-Match"); im != "" && !etagMatch(im, o.ETag) {
-		return errPrecondition()
+		return errPrecondition("If-Match")
 	} else if t, err := http.ParseTime(r.Header.Get("If-Unmodified-Since")); im == "" && err == nil && mod.After(t) {
-		return errPrecondition()
+		return errPrecondition("If-Unmodified-Since")
 	}
 	if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatch(inm, o.ETag) {
 		return core.Errorf(304, "NotModified", "Not Modified")
@@ -496,10 +493,10 @@ func (s *Service) source(w http.ResponseWriter, r *http.Request) (Object, string
 	}
 	h := r.Header
 	if v := h.Get("x-amz-copy-source-if-match"); v != "" && !etagMatch(v, o.ETag) {
-		return o, "", errPrecondition()
+		return o, "", errPrecondition("x-amz-copy-source-If-Match")
 	}
 	if v := h.Get("x-amz-copy-source-if-none-match"); v != "" && etagMatch(v, o.ETag) {
-		return o, "", errPrecondition()
+		return o, "", errPrecondition("x-amz-copy-source-If-None-Match")
 	}
 	if versioned {
 		w.Header().Set("x-amz-copy-source-version-id", o.VersionID)
@@ -518,6 +515,9 @@ func (s *Service) copyObject(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	if err != nil {
 		return err
 	}
+	if d := r.Header.Get("x-amz-object-annotation-directive"); d != "" && d != "COPY" && d != "EXCLUDE" {
+		return argErr("x-amz-object-annotation-directive", d, "The annotation directive is not valid. Valid values are COPY and EXCLUDE.")
+	}
 	replace := r.Header.Get("x-amz-metadata-directive") == "REPLACE"
 	// a source version of its own (a rollback) is not a copy onto itself (floci #748)
 	if srcName == bucket+"/"+key && !replace && r.Header.Get("x-amz-storage-class") == "" && !strings.Contains(r.Header.Get("x-amz-copy-source"), "?versionId=") {
@@ -525,10 +525,25 @@ func (s *Service) copyObject(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	}
 	o := newObject(r.Header, key, src.Data)
 	if !replace {
-		o.ContentType, o.Headers, o.Meta = src.ContentType, src.Headers, src.Meta
+		// the copy takes the source's headers but not its encryption: the request's, else the bucket default
+		headers := map[string]string{}
+		for k, v := range src.Headers {
+			if !strings.HasPrefix(k, sseHeader) {
+				headers[k] = v
+			}
+		}
+		for k, v := range o.Headers {
+			if strings.HasPrefix(k, sseHeader) {
+				headers[k] = v
+			}
+		}
+		o.ContentType, o.Headers, o.Meta = src.ContentType, headers, src.Meta
 	}
 	if r.Header.Get("x-amz-tagging-directive") != "REPLACE" {
 		o.Tags = src.Tags
+	}
+	if o.Annotations = maps.Clone(src.Annotations); r.Header.Get("x-amz-object-annotation-directive") == "EXCLUDE" {
+		o.Annotations = nil
 	}
 	if o.StorageClass == "" && r.Header.Get("x-amz-storage-class") == "" {
 		o.StorageClass = src.StorageClass
@@ -557,6 +572,7 @@ func (s *Service) copyObject(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	if versioned {
 		w.Header().Set("x-amz-version-id", o.VersionID)
 	}
+	encryptionHeaders(w, o.Headers)
 	out := struct {
 		XMLName      xml.Name `xml:"CopyObjectResult"`
 		Xmlns        string   `xml:"xmlns,attr"`
@@ -648,13 +664,11 @@ func (s *Service) putObjectTagging(w http.ResponseWriter, r *http.Request, c *co
 	if err != nil {
 		return err
 	}
+	if err := validateTagging(body, 10); err != nil {
+		return err
+	}
 	var in taggingXML
-	if err := xml.Unmarshal(body, &in); err != nil {
-		return core.Errorf(400, "MalformedXML", "The XML you provided was not well-formed")
-	}
-	if len(in.TagSet) > 10 {
-		return core.Errorf(400, "BadRequest", "Object tags cannot be greater than 10")
-	}
+	xml.Unmarshal(body, &in)
 	return s.withBucket(bucket, true, func(b *Bucket) error {
 		o, err := lookup(w, b, key, r.URL.Query().Get("versionId"))
 		if err != nil {
@@ -1010,37 +1024,57 @@ type prefixXML struct {
 }
 
 // listObjects serves ListObjects (v1) and ListObjectsV2.
+// listLimits reads max-keys: the number to list (at most 1000, as S3 caps it) and the number to show in the answer (as asked).
+func listLimits(q url.Values) (limit, shown int) {
+	limit, shown = 1000, 1000
+	if v := q.Get("max-keys"); v != "" {
+		n, _ := strconv.Atoi(v) // checkPaging has refused a bad number
+		limit, shown = min(n, 1000), n
+	}
+	return
+}
+
+// encoder returns the function that encodes the keys of a listing: only encoding-type=url is allowed.
+func encoder(q url.Values) (func(string) string, error) {
+	switch strings.ToLower(q.Get("encoding-type")) {
+	case "":
+		return func(s string) string { return s }, nil
+	case "url":
+		return urlEncode, nil
+	}
+	return nil, argErr("encoding-type", q.Get("encoding-type"), "Invalid Encoding Method specified in Request")
+}
+
 func (s *Service) listObjects(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, _ string) error {
 	q := r.URL.Query()
 	v2 := q.Get("list-type") == "2"
 	prefix, delim := q.Get("prefix"), q.Get("delimiter")
-	maxKeys := 1000
-	if v := q.Get("max-keys"); v != "" {
-		n, _ := strconv.Atoi(v) // checkPaging has refused a bad number
-		maxKeys = min(n, 1000)
-	}
-	enc := func(s string) string { return s }
-	if q.Get("encoding-type") == "url" {
-		enc = urlEncode
+	maxKeys, shown := listLimits(q)
+	enc, err := encoder(q)
+	if err != nil {
+		return err
 	}
 	start, resume := q.Get("marker"), true
 	if v2 {
 		start, resume = q.Get("start-after"), false
 		if tok := q.Get("continuation-token"); tok != "" {
 			b, err := base64.RawURLEncoding.DecodeString(tok)
-			if err != nil {
-				return core.Errorf(400, "InvalidArgument", "The continuation token provided is incorrect")
+			if err != nil || !strings.HasPrefix(string(b), tokenPrefix) {
+				return withExtra(core.Errorf(400, "InvalidArgument", "The continuation token provided is incorrect"), "ArgumentName", "continuation-token", "ArgumentValue", tok)
 			}
-			start, resume = string(b), true
+			start, resume = strings.TrimPrefix(string(b), tokenPrefix), true
 		}
 	}
 	withOwner := !v2 || q.Get("fetch-owner") == "true"
 	var contents []contentXML
 	var prefixes []prefixXML
 	truncated, next, count := false, "", 0
-	err := s.withBucket(bucket, false, func(b *Bucket) error {
+	err = s.withBucket(bucket, false, func(b *Bucket) error {
 		lastCP := ""
 		for _, k := range sortedKeys(b.Objects) {
+			if maxKeys == 0 {
+				break
+			}
 			if !strings.HasPrefix(k, prefix) || start != "" && (k <= start || resume && delim != "" && strings.HasSuffix(start, delim) && strings.HasPrefix(k, start)) {
 				continue
 			}
@@ -1102,11 +1136,11 @@ func (s *Service) listObjects(w http.ResponseWriter, r *http.Request, c *core.Ct
 			StartAfter            string       `xml:"StartAfter,omitempty"`
 			Contents              []contentXML `xml:"Contents"`
 			CommonPrefixes        []prefixXML  `xml:"CommonPrefixes"`
-		}{Xmlns: xmlns, Name: bucket, Prefix: enc(prefix), Delimiter: enc(delim), MaxKeys: maxKeys, EncodingType: encType,
+		}{Xmlns: xmlns, Name: bucket, Prefix: enc(prefix), Delimiter: enc(delim), MaxKeys: shown, EncodingType: encType,
 			KeyCount: count, IsTruncated: truncated, ContinuationToken: q.Get("continuation-token"), StartAfter: enc(q.Get("start-after")),
 			Contents: contents, CommonPrefixes: prefixes}
 		if truncated {
-			out.NextContinuationToken = base64.RawURLEncoding.EncodeToString([]byte(next))
+			out.NextContinuationToken = base64.RawURLEncoding.EncodeToString([]byte(tokenPrefix + next))
 		}
 		return writeXML(w, 200, out)
 	}
@@ -1123,7 +1157,7 @@ func (s *Service) listObjects(w http.ResponseWriter, r *http.Request, c *core.Ct
 		IsTruncated    bool         `xml:"IsTruncated"`
 		Contents       []contentXML `xml:"Contents"`
 		CommonPrefixes []prefixXML  `xml:"CommonPrefixes"`
-	}{Xmlns: xmlns, Name: bucket, Prefix: enc(prefix), Marker: enc(q.Get("marker")), Delimiter: enc(delim), MaxKeys: maxKeys,
+	}{Xmlns: xmlns, Name: bucket, Prefix: enc(prefix), Marker: enc(q.Get("marker")), Delimiter: enc(delim), MaxKeys: shown,
 		EncodingType: encType, IsTruncated: truncated, Contents: contents, CommonPrefixes: prefixes}
 	if truncated {
 		out.NextMarker = enc(next)
@@ -1135,13 +1169,20 @@ func (s *Service) listVersions(w http.ResponseWriter, r *http.Request, c *core.C
 	q := r.URL.Query()
 	prefix, delim := q.Get("prefix"), q.Get("delimiter")
 	keyMarker, vidMarker := q.Get("key-marker"), q.Get("version-id-marker")
-	maxKeys := 1000
-	if n, err := strconv.Atoi(q.Get("max-keys")); err == nil && n >= 0 {
-		maxKeys = min(n, 1000)
+	maxKeys, shown := listLimits(q)
+	enc, err := encoder(q)
+	if err != nil {
+		return err
 	}
-	enc := func(s string) string { return s }
-	if q.Get("encoding-type") == "url" {
-		enc = urlEncode
+	if vidMarker != "" && keyMarker == "" {
+		return argErr("version-id-marker", vidMarker, "A version-id marker cannot be specified without a key marker.")
+	}
+	if a := q.Get("x-amz-optional-object-attributes"); a != "" {
+		for _, x := range strings.Split(a, ",") {
+			if x = strings.TrimSpace(x); x != "RestoreStatus" {
+				return argErr("x-amz-optional-object-attributes", x, "Invalid attribute name specified.")
+			}
+		}
 	}
 	type version struct {
 		Key               string `xml:"Key"`
@@ -1149,9 +1190,10 @@ func (s *Service) listVersions(w http.ResponseWriter, r *http.Request, c *core.C
 		IsLatest          bool   `xml:"IsLatest"`
 		LastModified      string `xml:"LastModified"`
 		ETag              string `xml:"ETag,omitempty"`
+		ChecksumAlgorithm string `xml:"ChecksumAlgorithm,omitempty"`
+		ChecksumType      string `xml:"ChecksumType,omitempty"`
 		Size              *int   `xml:"Size,omitempty"`
 		StorageClass      string `xml:"StorageClass,omitempty"`
-		ChecksumAlgorithm string `xml:"ChecksumAlgorithm,omitempty"`
 		Owner             *owner `xml:"Owner"`
 	}
 	out := struct {
@@ -1170,20 +1212,30 @@ func (s *Service) listVersions(w http.ResponseWriter, r *http.Request, c *core.C
 		Versions            []version   `xml:"Version"`
 		DeleteMarkers       []version   `xml:"DeleteMarker"`
 		CommonPrefixes      []prefixXML `xml:"CommonPrefixes"`
-	}{Xmlns: xmlns, Name: bucket, Prefix: enc(prefix), KeyMarker: keyMarker, VersionIDMarker: vidMarker, MaxKeys: maxKeys,
+	}{Xmlns: xmlns, Name: bucket, Prefix: enc(prefix), KeyMarker: keyMarker, VersionIDMarker: vidMarker, MaxKeys: shown,
 		Delimiter: enc(delim), EncodingType: q.Get("encoding-type")}
-	err := s.withBucket(bucket, false, func(b *Bucket) error {
+	err = s.withBucket(bucket, false, func(b *Bucket) error {
 		count, skipping, lastCP := 0, vidMarker != "", ""
 		for _, k := range sortedKeys(b.Objects) {
+			if maxKeys == 0 {
+				return nil
+			}
 			if !strings.HasPrefix(k, prefix) || keyMarker != "" && (k < keyMarker || k == keyMarker && !skipping) {
 				continue
 			}
 			if delim != "" {
 				if i := strings.Index(k[len(prefix):], delim); i >= 0 {
-					if cp := k[:len(prefix)+i+len(delim)]; cp != lastCP {
-						out.CommonPrefixes = append(out.CommonPrefixes, prefixXML{enc(cp)})
-						lastCP = cp
+					cp := k[:len(prefix)+i+len(delim)]
+					if cp == lastCP || cp == keyMarker { // the marker is a prefix already listed
+						continue
 					}
+					if count == maxKeys {
+						out.IsTruncated = true
+						return nil
+					}
+					out.CommonPrefixes = append(out.CommonPrefixes, prefixXML{enc(cp)})
+					lastCP, out.NextKeyMarker, out.NextVersionIDMarker = cp, enc(cp), ""
+					count++
 					continue
 				}
 			}
@@ -1206,6 +1258,9 @@ func (s *Service) listVersions(w http.ResponseWriter, r *http.Request, c *core.C
 				} else {
 					size := len(o.Data)
 					v.ETag, v.Size, v.StorageClass, v.ChecksumAlgorithm = o.ETag, &size, storageClass(o.StorageClass), o.ChecksumAlgo
+					if o.ChecksumAlgo != "" {
+						v.ChecksumType = o.ChecksumType
+					}
 					out.Versions = append(out.Versions, v)
 				}
 				out.NextKeyMarker, out.NextVersionIDMarker = enc(k), o.VersionID
@@ -1255,6 +1310,7 @@ func (s *Service) createUpload(w http.ResponseWriter, r *http.Request, c *core.C
 	o.ChecksumAlgo, o.ChecksumType = algo, typ
 	u := &Upload{ID: core.RandString(64, core.AlphaNum), Key: key, Initiated: time.Now().UTC(), Proto: *o, Parts: map[int]*Part{}}
 	err := s.withBucket(bucket, true, func(b *Bucket) error {
+		b.defaultEncryption(&u.Proto)
 		if b.Uploads == nil {
 			b.Uploads = map[string]*Upload{}
 		}
@@ -1269,6 +1325,7 @@ func (s *Service) createUpload(w http.ResponseWriter, r *http.Request, c *core.C
 		w.Header().Set("x-amz-checksum-algorithm", algo)
 		w.Header().Set("x-amz-checksum-type", typ)
 	}
+	encryptionHeaders(w, u.Proto.Headers)
 	return writeXML(w, 200, struct {
 		XMLName  xml.Name `xml:"InitiateMultipartUploadResult"`
 		Xmlns    string   `xml:"xmlns,attr"`
@@ -1309,11 +1366,13 @@ func (s *Service) uploadPart(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	}
 	p := &Part{Data: data, ETag: etag(data), Modified: time.Now().UTC()}
 	var algo string
+	var enc map[string]string
 	err = s.withBucket(bucket, true, func(b *Bucket) error {
 		u := b.Uploads[q.Get("uploadId")]
 		if u == nil {
 			return errNoUpload()
 		}
+		enc = maps.Clone(u.Proto.Headers)
 		if !copyPart {
 			a, sum, err := verifyChecksums(r, trailers, data)
 			if err != nil {
@@ -1333,6 +1392,7 @@ func (s *Service) uploadPart(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	if err != nil {
 		return err
 	}
+	encryptionHeaders(w, enc)
 	if copyPart {
 		return writeXML(w, 200, struct {
 			XMLName      xml.Name `xml:"CopyPartResult"`
@@ -1447,6 +1507,7 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 	if versioned {
 		w.Header().Set("x-amz-version-id", o.VersionID)
 	}
+	encryptionHeaders(w, o.Headers)
 	return writeXML(w, 200, struct {
 		XMLName  xml.Name `xml:"CompleteMultipartUploadResult"`
 		Xmlns    string   `xml:"xmlns,attr"`
@@ -1455,7 +1516,7 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 		Key      string   `xml:"Key"`
 		ETag     string   `xml:"ETag"`
 		checksums
-	}{Xmlns: xmlns, Location: "http://" + r.Host + "/" + bucket + "/" + url.PathEscape(key), Bucket: bucket, Key: key,
+	}{Xmlns: xmlns, Location: "http://" + r.Host + "/" + bucket + "/" + url.QueryEscape(key), Bucket: bucket, Key: key,
 		ETag: o.ETag, checksums: checksumsOf(o.ChecksumAlgo, o.Checksum, o.ChecksumType)})
 }
 
@@ -1536,28 +1597,46 @@ func (s *Service) listParts(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 
 func (s *Service) listUploads(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, _ string) error {
 	q := r.URL.Query()
+	enc, err := encoder(q)
+	if err != nil {
+		return err
+	}
+	limit, shown := 1000, 1000
+	if v := q.Get("max-uploads"); v != "" {
+		n, _ := strconv.Atoi(v) // checkPaging has refused a bad number
+		limit, shown = min(n, 1000), n
+	}
 	type uploadXML struct {
 		Key          string `xml:"Key"`
 		UploadID     string `xml:"UploadId"`
-		Initiated    string `xml:"Initiated"`
-		StorageClass string `xml:"StorageClass"`
 		Initiator    *owner `xml:"Initiator"`
 		Owner        *owner `xml:"Owner"`
+		StorageClass string `xml:"StorageClass"`
+		Initiated    string `xml:"Initiated"`
 	}
+	prefix, delim, keyMarker, idMarker := q.Get("prefix"), q.Get("delimiter"), q.Get("key-marker"), q.Get("upload-id-marker")
 	out := struct {
-		XMLName     xml.Name    `xml:"ListMultipartUploadsResult"`
-		Xmlns       string      `xml:"xmlns,attr"`
-		Bucket      string      `xml:"Bucket"`
-		KeyMarker   string      `xml:"KeyMarker"`
-		Prefix      string      `xml:"Prefix"`
-		MaxUploads  int         `xml:"MaxUploads"`
-		IsTruncated bool        `xml:"IsTruncated"`
-		Uploads     []uploadXML `xml:"Upload"`
-	}{Xmlns: xmlns, Bucket: bucket, KeyMarker: q.Get("key-marker"), Prefix: q.Get("prefix"), MaxUploads: 1000}
-	err := s.withBucket(bucket, false, func(b *Bucket) error {
+		XMLName            xml.Name    `xml:"ListMultipartUploadsResult"`
+		Xmlns              string      `xml:"xmlns,attr"`
+		Bucket             string      `xml:"Bucket"`
+		KeyMarker          string      `xml:"KeyMarker"`
+		UploadIDMarker     string      `xml:"UploadIdMarker"`
+		NextKeyMarker      string      `xml:"NextKeyMarker,omitempty"`
+		NextUploadIDMarker string      `xml:"NextUploadIdMarker,omitempty"`
+		Delimiter          string      `xml:"Delimiter,omitempty"`
+		Prefix             string      `xml:"Prefix"`
+		MaxUploads         int         `xml:"MaxUploads"`
+		IsTruncated        bool        `xml:"IsTruncated"`
+		EncodingType       string      `xml:"EncodingType,omitempty"`
+		Uploads            []uploadXML `xml:"Upload"`
+		CommonPrefixes     []prefixXML `xml:"CommonPrefixes"`
+	}{Xmlns: xmlns, Bucket: bucket, KeyMarker: enc(keyMarker), UploadIDMarker: idMarker, Delimiter: enc(delim), Prefix: enc(prefix), MaxUploads: shown,
+		EncodingType: q.Get("encoding-type")}
+	var all []*Upload
+	err = s.withBucket(bucket, false, func(b *Bucket) error {
 		for _, u := range b.Uploads {
-			if strings.HasPrefix(u.Key, out.Prefix) {
-				out.Uploads = append(out.Uploads, uploadXML{u.Key, u.ID, u.Initiated.Format(core.ISO), storageClass(u.Proto.StorageClass), ownerOf(b.Account), ownerOf(b.Account)})
+			if strings.HasPrefix(u.Key, prefix) {
+				all = append(all, u)
 			}
 		}
 		return nil
@@ -1565,8 +1644,38 @@ func (s *Service) listUploads(w http.ResponseWriter, r *http.Request, c *core.Ct
 	if err != nil {
 		return err
 	}
-	sort.Slice(out.Uploads, func(i, j int) bool {
-		return out.Uploads[i].Key < out.Uploads[j].Key || out.Uploads[i].Key == out.Uploads[j].Key && out.Uploads[i].Initiated < out.Uploads[j].Initiated
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].Key < all[j].Key || all[i].Key == all[j].Key && all[i].Initiated.Before(all[j].Initiated)
 	})
+	count, lastCP := 0, ""
+	for _, u := range all {
+		if keyMarker != "" && (u.Key < keyMarker || u.Key == keyMarker && (idMarker == "" || u.ID <= idMarker)) {
+			continue
+		}
+		cp := ""
+		if delim != "" {
+			if i := strings.Index(u.Key[len(prefix):], delim); i >= 0 {
+				cp = u.Key[:len(prefix)+i+len(delim)]
+				if cp == lastCP || cp == keyMarker {
+					continue
+				}
+			}
+		}
+		if count == limit {
+			out.IsTruncated = true
+			break
+		}
+		count++
+		if cp != "" {
+			out.CommonPrefixes = append(out.CommonPrefixes, prefixXML{enc(cp)})
+			lastCP, out.NextKeyMarker, out.NextUploadIDMarker = cp, enc(cp), ""
+			continue
+		}
+		out.Uploads = append(out.Uploads, uploadXML{enc(u.Key), u.ID, ownerOf(c.Account), ownerOf(c.Account), storageClass(u.Proto.StorageClass), u.Initiated.Format(core.ISO)})
+		out.NextKeyMarker, out.NextUploadIDMarker = enc(u.Key), u.ID
+	}
+	if !out.IsTruncated {
+		out.NextKeyMarker, out.NextUploadIDMarker = "", ""
+	}
 	return writeXML(w, 200, out)
 }

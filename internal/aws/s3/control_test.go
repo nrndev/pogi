@@ -87,7 +87,7 @@ func TestS3ExpressSigningIsS3s(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 || !strings.Contains(string(b), "ListAllMyBucketsResult") {
+	if resp.StatusCode != 200 || !strings.Contains(string(b), "ListAllMyDirectoryBucketsResult") {
 		t.Fatalf("%d %s", resp.StatusCode, b)
 	}
 }

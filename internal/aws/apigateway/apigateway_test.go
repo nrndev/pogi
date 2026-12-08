@@ -211,7 +211,7 @@ func TestRestAPI(t *testing.T) {
 		t.Fatalf("mock = %d %s %v", status, body, hdr)
 	}
 
-	got := must(e.gw.GetResources(ctx, &apigateway.GetResourcesInput{RestApiId: api.Id}))
+	got := must(e.gw.GetResources(ctx, &apigateway.GetResourcesInput{RestApiId: api.Id, Embed: []string{"methods"}}))
 	var paths []string
 	for _, r := range got.Items {
 		paths = append(paths, *r.Path)
@@ -660,6 +660,13 @@ func TestCustomDomains(t *testing.T) {
 	if status, body, _ := call(t, "GET", e.url+"/", host, nil); status != 200 || body != `{"root":true}` {
 		t.Fatalf("root mapping = %d %s", status, body)
 	}
+	// The regional domain name is pogi's own *.execute-api.localhost host, and it serves the same mappings.
+	if !strings.HasSuffix(*d.RegionalDomainName, ".execute-api.localhost") {
+		t.Fatalf("regional domain name %q is not pogi's own host", *d.RegionalDomainName)
+	}
+	if status, body, _ := call(t, "GET", e.url+"/", *d.RegionalDomainName+":"+e.port, nil); status != 200 || body != `{"root":true}` {
+		t.Fatalf("regional domain name = %d %s", status, body)
+	}
 	// An AWS_IAM method needs a signature, which a signed request through the domain has.
 	if status, _, _ := call(t, "GET", e.url+"/v1/pets", host, nil); status != 403 {
 		t.Fatalf("unsigned AWS_IAM request = %d", status)
@@ -762,16 +769,16 @@ func TestStageMethodSettings(t *testing.T) {
 		{Op: types.OpReplace, Path: aws.String("/*/*/throttling/burstLimit"), Value: aws.String("20")},
 		{Op: types.OpReplace, Path: aws.String("/*/*/logging/loglevel"), Value: aws.String("INFO")}}}))
 	st := must(e.gw.GetStage(ctx, &apigateway.GetStageInput{RestApiId: id, StageName: aws.String("dev")}))
-	if !st.MethodSettings["pets/GET"].MetricsEnabled || !st.MethodSettings["pets~promo/GET"].MetricsEnabled ||
+	if !st.MethodSettings["~1pets/GET"].MetricsEnabled || !st.MethodSettings["~1pets~0promo/GET"].MetricsEnabled ||
 		st.MethodSettings["*/*"].ThrottlingBurstLimit != 20 ||
-		*st.MethodSettings["*/*"].LoggingLevel != "INFO" || *st.MethodSettings["pets/GET"].LoggingLevel != "OFF" {
+		*st.MethodSettings["*/*"].LoggingLevel != "INFO" || *st.MethodSettings["~1pets/GET"].LoggingLevel != "OFF" {
 		t.Fatalf("methodSettings = %+v", st.MethodSettings)
 	}
 	// Terraform removes a method's settings with the whole key as one escaped segment.
 	must(e.gw.UpdateStage(ctx, &apigateway.UpdateStageInput{RestApiId: id, StageName: aws.String("dev"), PatchOperations: []types.PatchOperation{
-		{Op: types.OpRemove, Path: aws.String("/pets~1GET")}}}))
+		{Op: types.OpRemove, Path: aws.String("/~1pets/GET")}}}))
 	st = must(e.gw.GetStage(ctx, &apigateway.GetStageInput{RestApiId: id, StageName: aws.String("dev")}))
-	if _, there := st.MethodSettings["pets/GET"]; there || len(st.MethodSettings) != 2 {
+	if _, there := st.MethodSettings["~1pets/GET"]; there || len(st.MethodSettings) != 2 {
 		t.Fatalf("after remove: %+v", st.MethodSettings)
 	}
 }

@@ -116,20 +116,24 @@ func New(hub *core.Hub) *Service {
 
 // queryCodes maps JSON error codes to the legacy Query codes SDKs expect.
 var queryCodes = map[string]string{
-	"QueueDoesNotExist":              "AWS.SimpleQueueService.NonExistentQueue;Sender",
-	"QueueNameExists":                "QueueAlreadyExists;Sender",
-	"ReceiptHandleIsInvalid":         "ReceiptHandleIsInvalid;Sender",
-	"PurgeQueueInProgress":           "AWS.SimpleQueueService.PurgeQueueInProgress;Sender",
-	"BatchEntryIdsNotDistinct":       "AWS.SimpleQueueService.BatchEntryIdsNotDistinct;Sender",
-	"EmptyBatchRequest":              "AWS.SimpleQueueService.EmptyBatchRequest;Sender",
-	"TooManyEntriesInBatchRequest":   "AWS.SimpleQueueService.TooManyEntriesInBatchRequest;Sender",
-	"BatchRequestTooLong":            "AWS.SimpleQueueService.BatchRequestTooLong;Sender",
-	"InvalidAttributeName":           "InvalidAttributeName;Sender",
-	"InvalidAttributeValue":          "InvalidAttributeValue;Sender",
-	"MessageNotInflight":             "AWS.SimpleQueueService.MessageNotInflight;Sender",
-	"InvalidParameterValueException": "InvalidParameterValue;Sender",
-	"MissingParameter":               "MissingParameter;Sender",
-	"ResourceNotFoundException":      "ResourceNotFoundException;Sender",
+	"QueueDoesNotExist":                 "AWS.SimpleQueueService.NonExistentQueue;Sender",
+	"QueueNameExists":                   "QueueAlreadyExists;Sender",
+	"ReceiptHandleIsInvalid":            "ReceiptHandleIsInvalid;Sender",
+	"PurgeQueueInProgress":              "AWS.SimpleQueueService.PurgeQueueInProgress;Sender",
+	"BatchEntryIdsNotDistinct":          "AWS.SimpleQueueService.BatchEntryIdsNotDistinct;Sender",
+	"EmptyBatchRequest":                 "AWS.SimpleQueueService.EmptyBatchRequest;Sender",
+	"TooManyEntriesInBatchRequest":      "AWS.SimpleQueueService.TooManyEntriesInBatchRequest;Sender",
+	"BatchRequestTooLong":               "AWS.SimpleQueueService.BatchRequestTooLong;Sender",
+	"InvalidAttributeName":              "InvalidAttributeName;Sender",
+	"InvalidAttributeValue":             "InvalidAttributeValue;Sender",
+	"MessageNotInflight":                "AWS.SimpleQueueService.MessageNotInflight;Sender",
+	"InvalidParameterValueException":    "InvalidParameterValue;Sender",
+	"MissingParameter":                  "MissingParameter;Sender",
+	"ResourceNotFoundException":         "ResourceNotFoundException;Sender",
+	"InvalidBatchEntryId":               "AWS.SimpleQueueService.InvalidBatchEntryId;Sender",
+	"SerializationException":            "MalformedInput;Sender",
+	"AccessDeniedException":             "AccessDenied;Sender",
+	"MissingRequiredParameterException": "MissingParameter;Sender",
 }
 
 func (s *Service) Info() core.Info {

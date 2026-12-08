@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +25,11 @@ type Service struct {
 	mu    sync.Mutex
 	st    state
 	conns map[string]*wsConn // open WebSocket connections by id
+
+	cacheMu sync.Mutex
+	cache   map[string]*cacheEntry // stage cache entries (not saved)
+	buckets map[string]*bucket     // throttle buckets (not saved; guarded by mu)
+	usage   map[string]*usage      // quota counters by plan and key (not saved; guarded by mu)
 }
 
 type state struct {
@@ -35,6 +41,11 @@ type state struct {
 	KeyOwner  map[string]string     `json:"keyOwner"`  // API key id → account
 	PlanOwner map[string]string     `json:"planOwner"` // usage plan id → account
 
+	Accounts  map[string]*accountSettings `json:"accounts,omitempty"`  // v1 account settings by account
+	Certs     map[string]*certEntry       `json:"certs"`               // client certificates by id
+	VpcLinks  map[string]*vpcEntry        `json:"vpcLinks"`            // VPC links by id
+	Remaining map[string]map[string]int   `json:"remaining,omitempty"` // usage plan id → API key id → remaining quota
+
 	Domains     map[string]*domain     `json:"domains"`     // v1 custom domain names by name
 	HTTPDomains map[string]*httpDomain `json:"httpDomains"` // v2 custom domain names by name
 }
@@ -42,6 +53,7 @@ type state struct {
 func newState() state {
 	return state{Rest: map[string]*restAPI{}, HTTP: map[string]*httpAPI{}, Keys: map[string]*ApiKey{},
 		Plans: map[string]*UsagePlan{}, PlanKeys: map[string][]string{}, KeyOwner: map[string]string{}, PlanOwner: map[string]string{},
+		Certs: map[string]*certEntry{}, VpcLinks: map[string]*vpcEntry{},
 		Domains: map[string]*domain{}, HTTPDomains: map[string]*httpDomain{}}
 }
 
@@ -49,6 +61,17 @@ func newState() state {
 func New(hub *core.Hub) *Service {
 	s := &Service{hub: hub, mux: http.NewServeMux(), st: newState(), conns: map[string]*wsConn{}}
 	s.restRoutes()
+	s.accountRoutes()
+	s.docRoutes()
+	s.exportRoutes()
+	s.sdkRoutes()
+	s.rejectRoutes()
+	s.certRoutes()
+	s.vpcLinkRoutes()
+	s.cacheRoutes()
+	s.testInvokeRoutes()
+	s.modelTemplateRoute()
+	s.usageRoutes()
 	s.httpRoutes()
 	s.domainRoutes()
 	s.httpDomainRoutes()
@@ -87,8 +110,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) Reset() {
+	s.cacheMu.Lock()
+	s.cache = nil
+	s.cacheMu.Unlock()
 	s.mu.Lock()
 	s.st = newState()
+	s.buckets, s.usage = nil, nil
 	s.mu.Unlock()
 }
 
@@ -125,11 +152,20 @@ func (s *Service) route(pattern, op string, h handler) {
 		s.mu.Lock()
 		status, out, err := h(r, c)
 		var b []byte
-		if err == nil && out != nil {
+		raw, isRaw := out.(*rawOut)
+		if err == nil && out != nil && !isRaw {
 			b, err = json.Marshal(out) // outputs alias the state: encode under the lock
 		}
 		s.mu.Unlock()
 		switch {
+		case err == nil && isRaw:
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("x-amzn-RequestId", c.RequestID)
+			for k, v := range raw.header {
+				w.Header().Set(k, v)
+			}
+			w.WriteHeader(status)
+			w.Write(raw.body)
 		case err != nil:
 			core.RESTJSONError(w, c, err)
 		case b == nil:
@@ -138,6 +174,12 @@ func (s *Service) route(pattern, op string, h handler) {
 			core.RESTJSON(w, c, status, json.RawMessage(b))
 		}
 	})
+}
+
+// rawOut is an answer that is not JSON-encoded: the bytes are sent as they are, as application/octet-stream unless header says otherwise.
+type rawOut struct {
+	header map[string]string
+	body   []byte
 }
 
 func decode(r *http.Request, v any) error {
@@ -162,6 +204,9 @@ func badRequest(format string, a ...any) error {
 // newID returns an API Gateway style id: 10 lowercase alphanumerics.
 func newID() string { return core.RandString(10, "abcdefghijklmnopqrstuvwxyz0123456789") }
 
+// newID6 is the id of a resource, deployment, model, validator or authorizer: six characters.
+func newID6() string { return newID()[:6] }
+
 // find returns m[id] or a NotFoundException naming what.
 // owned finds id in m when it belongs to account. State saved before 0.3.0 has no owner: those entries belong to the
 // default account.
@@ -170,6 +215,15 @@ func owned[T any](m map[string]*T, owner map[string]string, account, id, what st
 		return nil, notFound("Invalid %s identifier specified", what)
 	}
 	return find(m, id, what)
+}
+
+// plan finds a usage plan of the account; AWS words a missing one "Invalid Usage Plan ID specified".
+func (s *Service) plan(account, id string) (*UsagePlan, error) {
+	p, err := owned(s.st.Plans, s.st.PlanOwner, account, id, "Usage Plan")
+	if err != nil {
+		return nil, notFound("Invalid Usage Plan ID specified")
+	}
+	return p, nil
 }
 
 func find[T any](m map[string]*T, id, what string) (*T, error) {
@@ -228,6 +282,12 @@ func patch(r *http.Request, v any) error {
 	}
 	if err := decode(r, &in); err != nil {
 		return err
+	}
+	if err := checkPatchPaths(core.C(r).Op, in.PatchOperations); err != nil {
+		return err
+	}
+	if _, ok := v.(*ApiKey); ok {
+		in.PatchOperations = slices.DeleteFunc(in.PatchOperations, func(op patchOp) bool { return op.Path == "/stages" })
 	}
 	t := reflect.TypeOf(v)
 	if st, ok := v.(*Stage); ok {
@@ -304,7 +364,7 @@ const methodSettingDefaults = `{"metricsEnabled":false,"loggingLevel":"OFF","dat
 // stageOps rewrites stage patch paths that name a method, like
 // /~1pets/GET/metrics/enabled or /*/*/metrics/enabled, into paths under
 // /methodSettings. The method key is the resource path (~1 is a slash, ~0 a
-// tilde) and the verb, without a leading slash: "pets/GET", or "*/*" for all.
+// tilde) and the verb: "~1pets/GET", or "*/*" for all.
 // A setting nobody has set starts from AWS's defaults. A "remove" of a path
 // that is not a stage field removes that method's settings.
 func stageOps(st *Stage, ops []patchOp) []patchOp {
@@ -328,18 +388,32 @@ func stageOps(st *Stage, ops []patchOp) []patchOp {
 		}
 		switch {
 		case field != "":
-			key := strings.TrimPrefix(strings.Join(segs[:n-2], "/"), "/")
+			key := methodKey(strings.Join(segs[:n-2], "/"))
 			if _, set := st.MethodSettings[key]; !set && !seeded[key] && op.Op != "remove" {
 				seeded[key] = true
 				out = append(out, patchOp{Op: "add", Path: "/methodSettings/" + escape.Replace(key), Value: methodSettingDefaults})
 			}
 			op.Path = "/methodSettings/" + escape.Replace(key) + "/" + field
 		case op.Op == "remove":
-			op.Path = "/methodSettings/" + escape.Replace(strings.TrimPrefix(strings.Join(segs, "/"), "/"))
+			op.Path = "/methodSettings/" + escape.Replace(methodKey(strings.Join(segs, "/")))
 		}
 		out = append(out, op)
 	}
 	return out
+}
+
+// methodKey is the key AWS stores a method's settings under: the resource path with its slashes written ~1, then the
+// verb ("~1pets/GET"), or "*/*" for all methods. k is "<resource path>/<verb>".
+func methodKey(k string) string {
+	i := strings.LastIndex(k, "/")
+	if i < 0 || k[:i] == "*" {
+		return k
+	}
+	res := k[:i]
+	if !strings.HasPrefix(res, "/") {
+		res = "/" + res
+	}
+	return strings.NewReplacer("~", "~0", "/", "~1").Replace(res) + k[i:]
 }
 
 // typeAt returns the Go type found at a JSON path inside t, or nil.
@@ -397,39 +471,77 @@ func coerce(t reflect.Type, s string) any {
 
 // tagged finds the tags of a v1 or v2 resource ARN; lock held.
 func (s *Service) tagged(account, arn string) (*map[string]string, error) {
-	_, _, _, res, _ := core.ParseARN(arn)
+	_, _, _, res, ok := core.ParseARN(arn)
 	p := strings.Split(strings.Trim(res, "/"), "/")
-	if len(p) >= 2 {
-		switch p[0] {
-		case "restapis":
-			if a := s.st.Rest[p[1]]; a != nil && len(p) == 2 {
-				return &a.Tags, nil
-			} else if a != nil && len(p) == 4 && p[2] == "stages" && a.Stages[p[3]] != nil {
-				return &a.Stages[p[3]].Tags, nil
-			}
-		case "apis":
-			if a := s.st.HTTP[p[1]]; a != nil && len(p) == 2 {
-				return &a.Tags, nil
-			} else if a != nil && len(p) == 4 && p[2] == "stages" && a.Stages[p[3]] != nil {
-				return &a.Stages[p[3]].Tags, nil
-			}
-		case "domainnames":
-			if d := s.st.Domains[p[1]]; d != nil {
-				return &d.Tags, nil
-			} else if d := s.st.HTTPDomains[p[1]]; d != nil {
-				return &d.Tags, nil
-			}
-		case "apikeys":
-			if k, _ := owned(s.st.Keys, s.st.KeyOwner, account, p[1], ""); k != nil {
-				return &k.Tags, nil
-			}
-		case "usageplans":
-			if u, _ := owned(s.st.Plans, s.st.PlanOwner, account, p[1], ""); u != nil {
-				return &u.Tags, nil
-			}
+	if !ok || len(p) < 2 {
+		return nil, badRequest("Invalid ARN specified in the request")
+	}
+	stage := notFound("Invalid stage identifier specified")
+	switch p[0] {
+	case "restapis":
+		a := s.st.Rest[p[1]]
+		if a == nil || a.Account != account {
+			return nil, notFound("Invalid API identifier specified %s:%s", account, p[1])
 		}
+		if len(p) == 2 {
+			return &a.Tags, nil
+		}
+		if len(p) == 4 && p[2] == "stages" {
+			if st := a.Stages[p[3]]; st != nil {
+				return &st.Tags, nil
+			}
+			return nil, stage
+		}
+	case "apis":
+		if a := s.st.HTTP[p[1]]; a != nil && len(p) == 2 {
+			return &a.Tags, nil
+		} else if a != nil && len(p) == 4 && p[2] == "stages" && a.Stages[p[3]] != nil {
+			return &a.Stages[p[3]].Tags, nil
+		}
+	case "domainnames":
+		if d := s.st.Domains[p[1]]; d != nil {
+			return &d.Tags, nil
+		} else if d := s.st.HTTPDomains[p[1]]; d != nil {
+			return &d.Tags, nil
+		}
+	case "apikeys":
+		k, err := owned(s.st.Keys, s.st.KeyOwner, account, p[1], "API Key")
+		if err != nil {
+			return nil, err
+		}
+		return &k.Tags, nil
+	case "usageplans":
+		if u, _ := owned(s.st.Plans, s.st.PlanOwner, account, p[1], ""); u != nil {
+			return &u.Tags, nil
+		}
+		return nil, notFound("UsagePlan %s was not found", p[1])
+	case "clientcertificates":
+		if e := s.st.Certs[p[1]]; e != nil && e.Account == account {
+			return &e.Tags, nil
+		}
+		return nil, notFound("Invalid Client Certificate identifier specified")
+	case "vpclinks":
+		if e := s.st.VpcLinks[p[1]]; e != nil && e.Account == account {
+			return &e.Tags, nil
+		}
+		return nil, notFound("Invalid Vpc Link identifier specified")
 	}
 	return nil, notFound("Invalid resource ARN specified: %s", arn)
+}
+
+var tagText = regexp.MustCompile(`^[\p{L}\p{N} _.:/=+@-]*$`)
+
+// checkTags applies AWS's tag rules: no aws: prefix, 1-128 chars for a key, up to 256 for a value.
+func checkTags(tags map[string]string) error {
+	for k, v := range tags {
+		if strings.HasPrefix(strings.ToLower(k), "aws:") {
+			return badRequest("Invalid tag key. Tag keys cannot start with 'aws:' (case insensitive)")
+		}
+		if n := len([]rune(k)); n < 1 || n > 128 || len([]rune(v)) > 256 || !tagText.MatchString(k) || !tagText.MatchString(v) {
+			return badRequest("Invalid tag key/value. Valid characters are letters, numbers, spaces, and the following: _ . : / = + - @. Tag key can be up to 128 characters. Tag value can be up to 256 characters.")
+		}
+	}
+	return nil
 }
 
 // tagRoutes serves TagResource, UntagResource and GetTags under prefix
@@ -446,8 +558,20 @@ func (s *Service) tagRoutes(prefix, tagMethod string, tagged int) {
 		if err != nil {
 			return 0, nil, err
 		}
+		if err := checkTags(in.Tags); err != nil {
+			return 0, nil, err
+		}
 		if *tags == nil {
 			*tags = map[string]string{}
+		}
+		fresh := 0
+		for k := range in.Tags {
+			if _, ok := (*tags)[k]; !ok {
+				fresh++
+			}
+		}
+		if len(*tags)+fresh > 50 {
+			return 0, nil, badRequest("Up to 50 tags can be set per resource. No tags were set on this request.")
 		}
 		for k, v := range in.Tags {
 			(*tags)[k] = v

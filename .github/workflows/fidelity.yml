@@ -1,0 +1,205 @@
+name: fidelity
+# Runs the AWS Emulator evaluation suite (a public CC0 check suite) against pogi, split over shard jobs. It runs only
+# on pushes to ci/ branches of the public repo, never on main or on pull requests. The branch name picks the run:
+#   ci/check     scripts/fidelity/check-list.txt, 4 shards (a small regression check after a merge)
+#   ci/check-*   the same, for a builder's branch before it merges (its own branch, so it cancels nothing else)
+#   ci/baseline  scripts/fidelity/baseline-list.txt, 10 shards (the checks that passed in phase 2, on Linux)
+#   ci/full      every wire check and every behavioral check except scripts/fidelity/skip-full.txt, 20 shards
+#   ci/gate      the full local gate, scripts/ci.sh gate (go test -race with Docker on, conformance, e2e)
+# Results are job artifacts (kept 7 days): one results-<shard> per shard, and "results" with the joined results.csv
+# and a pass count per service. The scores are public, as the logs of any public repo are.
+on:
+  push:
+    branches: ["ci/**"]
+permissions:
+  contents: read
+# One run per branch: a newer push cancels the run still going.
+concurrency:
+  group: fidelity-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  GOPROXY: https://proxy.golang.org|https://proxy.golang.org,direct
+  # The suite commit the checks were measured with (aws/aws-emulator-evaluation-suite, CC0).
+  SUITE_COMMIT: 5861b9208a1a9c5665cd634c68f00fb562bc7088
+jobs:
+  # The branch name decides the mode, the list and the number of shards.
+  plan:
+    if: github.repository == 'nrndev/pogi' # runs only in the public repo, not in forks or mirrors
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      list: ${{ steps.plan.outputs.list }}
+      shards: ${{ steps.plan.outputs.shards }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+      - id: plan
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          list=""
+          case "$BRANCH" in
+            ci/check|ci/check-*) n=4; list=scripts/fidelity/check-list.txt ;;
+            ci/baseline) n=10; list=scripts/fidelity/baseline-list.txt ;;
+            ci/full) n=20 ;;
+            ci/gate) n=1 ;; # no shards: the gate job runs instead
+            *) echo "::error::no run is defined for the branch $BRANCH (use ci/check, ci/check-<name>, ci/baseline, ci/full or ci/gate)"; exit 1 ;;
+          esac
+          { echo "mode=${BRANCH#ci/}"; echo "list=$list"; echo "count=$n"; echo "shards=$(jq -nc --argjson n "$n" '[range(1; $n + 1)]')"; } >> "$GITHUB_OUTPUT"
+  # pogi for Linux, built once for all the shards.
+  build:
+    needs: plan
+    if: github.repository == 'nrndev/pogi' && needs.plan.outputs.mode != 'gate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go build -o pogi ./cmd/pogi && ./pogi version
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pogi-linux
+          path: pogi
+          retention-days: 7
+  shard:
+    needs: [plan, build]
+    if: github.repository == 'nrndev/pogi' && needs.plan.outputs.mode != 'gate'
+    name: shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest # 4 CPUs, 16 GB on a public repo
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # The images a shard pulls need room: remove toolchains the checks don't use (about 25 GB).
+      - name: free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pogi-linux
+      # The runner is installed as on the machine the checks were measured on: Python 3.13 (checks that build
+      # Lambda functions need it on PATH), uv, Node with the CDK (177 checks).
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: false
+      - name: install the suite and its runner
+        run: | # zizmor: ignore[adhoc-packages] the cdk version is pinned; the CDK checks need the cdk command
+          npm install -g aws-cdk@2.1149.0
+          git init -q suite
+          git -C suite fetch -q --depth 1 https://github.com/aws/aws-emulator-evaluation-suite.git "$SUITE_COMMIT"
+          git -C suite checkout -q FETCH_HEAD
+          (cd suite && uv sync --frozen --extra checks --python 3.13)
+          chmod +x pogi
+      # boto3 and the AWS SDK for JavaScript, which Lambda runtimes include (native functions need them). npm takes
+      # only versions a day old: a fresh @aws-sdk release can be listed before its files download (404, 2026-12-09).
+      # A failed install doesn't stop the shard; the Lambda checks then fail and show it.
+      - name: install the Lambda SDKs
+        continue-on-error: true
+        run: npm_config_before="$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)" ./pogi lambda-sdks
+      # A check's time limit (60 s) must not go to downloading an image: pull the default images first.
+      - name: warm the images
+        continue-on-error: true # a check pulls what it still lacks itself
+        run: ./pogi pull --all
+      # arm64 Lambda functions (and arm64 images) run on this x86_64 runner through qemu, as they do on a Mac
+      # with Docker Desktop.
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          platforms: arm64
+          cache-image: false # no caches in CI (owner decision)
+      - name: run shard ${{ matrix.shard }} of ${{ needs.plan.outputs.count }}
+        env:
+          SHARD: ${{ matrix.shard }}/${{ needs.plan.outputs.count }}
+          LIST: ${{ needs.plan.outputs.list }}
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: |
+          args=(--pogi "$PWD/pogi" --suite "$PWD/suite" --docker --workers 4 --shard "$SHARD")
+          [ -z "$LIST" ] || args+=(--list "$LIST")
+          [ "$MODE" != full ] || args+=(--exclude scripts/fidelity/skip-full.txt)
+          python3 scripts/fidelity/score.py run "${args[@]}" --kind wire --out "out/wire"
+          python3 scripts/fidelity/score.py run "${args[@]}" --kind behavioral --out "out/behavioral"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: results-${{ matrix.shard }}
+          path: out
+          retention-days: 7
+          if-no-files-found: ignore
+  # One results.csv from all the shards, and a pass count per service.
+  join:
+    needs: [plan, shard]
+    if: ${{ !cancelled() && github.repository == 'nrndev/pogi' && needs.plan.outputs.mode != 'gate' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: results-*
+          path: shards
+      - run: python3 scripts/fidelity/join.py shards joined
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: results
+          path: joined
+          retention-days: 7
+  # ci/gate: the same as the local gate, scripts/ci.sh gate. preflight.yml is not it: preflight runs with Docker off
+  # and has no e2e, so it cannot stand in. The tools are the ones preflight's conformance jobs use.
+  gate:
+    needs: plan
+    if: github.repository == 'nrndev/pogi' && needs.plan.outputs.mode == 'gate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      TF_PLUGIN_CACHE_DIR: ${{ github.workspace }}/.tf-plugins
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_wrapper: false
+      - run: scripts/ci.sh gate

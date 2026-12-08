@@ -660,6 +660,9 @@ func (p *pool) initLimit() time.Duration { return cmp.Or(p.svc.hub.Cfg.LambdaIni
 func (p *pool) dockerAvailable() bool { return p.svc.hub.Docker().Available() }
 
 func (p *pool) nativeCmd(s *spec, env map[string]string, port, endpoint string) (*exec.Cmd, error) {
+	if err := linkSDKs(p.svc.hub.Cfg.DataDir); err != nil {
+		p.svc.hub.Log.Warn("lambda: cannot link the default AWS SDKs into the data dir; functions run without them", "err", err)
+	}
 	dir, err := p.codeDir(s)
 	if err != nil {
 		return nil, err
@@ -932,6 +935,33 @@ func exists(path string) bool { _, err := os.Stat(path); return err == nil }
 // node_modules for Node.js, python/ for boto3. Function code is unpacked
 // below it, so Node's module lookup finds the SDK without NODE_PATH.
 func SDKDir(dataDir string) string { return filepath.Join(dataDir, "lambda") }
+
+// linkSDKs lets a data dir with no SDKs use the ones `pogi lambda-sdks` put in the default data dir (~/.pogi), so a
+// pogi started with --data-dir still has boto3 and the AWS SDK for JavaScript. It links them rather than adding a
+// search path, because Node's ES modules find packages only by walking up from the code, which is unpacked below
+// SDKDir. SDKs the data dir has of its own stay.
+func linkSDKs(dataDir string) error {
+	home, err := os.UserHomeDir()
+	if dataDir == "" || err != nil {
+		return nil
+	}
+	own, def := SDKDir(dataDir), SDKDir(filepath.Join(home, ".pogi"))
+	if filepath.Clean(own) == filepath.Clean(def) {
+		return nil
+	}
+	for _, name := range []string{"python", "node_modules"} {
+		if _, err := os.Lstat(filepath.Join(own, name)); err == nil || !exists(filepath.Join(def, name)) {
+			continue
+		}
+		if err := os.MkdirAll(own, 0o755); err != nil {
+			return err
+		}
+		if err := os.Symlink(filepath.Join(def, name), filepath.Join(own, name)); err != nil && !os.IsExist(err) {
+			return err
+		}
+	}
+	return nil
+}
 
 // waiting says what a function that did not start in time was waiting for, and when each part got ready
 // after the instance started, so the error points at the slow part.

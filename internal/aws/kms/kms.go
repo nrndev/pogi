@@ -1204,3 +1204,15 @@ func (s *Service) ResourcePolicy(arn string) (doc string, exists bool) {
 	}
 	return k.Policy, true
 }
+
+// KeyEnabled reports whether pogi has the key with this ARN, and whether it is enabled. Other
+// services use it to check a key a caller names.
+func (s *Service) KeyEnabled(arn string) (exists, enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k, err := s.key(&core.Ctx{}, arn)
+	if err != nil {
+		return false, false
+	}
+	return true, k.Meta.Enabled && k.Meta.KeyState == "Enabled"
+}

@@ -10,7 +10,7 @@ description: One binary, one port, and how a request finds the right cloud and s
 pogi is a single Go program. There is no separate server for each cloud, no database to set up and no container to run the core. At start, pogi builds the services it is asked to run (`--services` picks which) and keeps their state in memory.
 
 - Services that run real software, such as RDS or Cloud SQL, start a container on first use. They need Docker.
-- Lambda functions run on your machine in Python or Node.js. Other runtimes use Docker.
+- Lambda functions run on your machine in Python or Node.js. Other runtimes use Docker. A function that runs this way shares your machine's `/tmp` with every other function, so a file one leaves there is still there for the next. On AWS each new environment starts with an empty `/tmp`. Start pogi with `--lambda docker` to get that.
 
 Because everything is in one process, services call each other directly. An S3 bucket notification can reach an SQS queue, an SNS topic can invoke a Lambda function, and a Cloud Storage event can reach Pub/Sub, with no network hop outside pogi.
 

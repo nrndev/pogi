@@ -156,7 +156,8 @@ func TestWorkGroupsAndCatalogs(t *testing.T) {
 	isErr[*types.InvalidRequestException](t, err)
 	wg := must(a.GetWorkGroup(ctx, &athena.GetWorkGroupInput{WorkGroup: aws.String("etl")})).WorkGroup
 	cfg := wg.Configuration
-	if *wg.Description != "nightly" || !*cfg.EnforceWorkGroupConfiguration || !*cfg.PublishCloudWatchMetricsEnabled ||
+	if *wg.Description != "nightly" || !*cfg.EnforceWorkGroupConfiguration || *cfg.PublishCloudWatchMetricsEnabled || // false: a configuration was given without it
+
 		*cfg.ResultConfiguration.OutputLocation != "s3://results/etl/" || *cfg.EngineVersion.SelectedEngineVersion != "AUTO" ||
 		*cfg.EngineVersion.EffectiveEngineVersion != "Athena engine version 3" {
 		t.Fatalf("workgroup %+v %+v", wg, cfg)
@@ -272,14 +273,27 @@ func TestDDL(t *testing.T) {
 		*sd.InputFormat != "org.apache.hadoop.mapred.TextInputFormat" || *tb.TableType != "EXTERNAL_TABLE" {
 		t.Fatalf("table %+v", tb)
 	}
-	if r := e.failed(t, "shop", "CREATE EXTERNAL TABLE sales (id int) LOCATION 's3://lake/x/'"); !strings.Contains(r, "already exists") {
+	if r := e.failed(t, "shop", "CREATE EXTERNAL TABLE sales (id int) LOCATION 's3://lake/x/'"); !strings.Contains(r, "AlreadyExistsException") {
 		t.Fatalf("duplicate table: %s", r)
 	}
 	if r := e.failed(t, "", "CREATE EXTERNAL TABLE nope.t (id int) LOCATION 's3://lake/x/'"); !strings.Contains(r, "Database does not exist: nope") {
 		t.Fatalf("table in a missing database: %s", r)
 	}
-	if r := e.failed(t, "", "CREATE EXTERNAL TABL shop.t (id int)"); !strings.Contains(r, "line 1:") {
-		t.Fatalf("syntax error: %s", r)
+	// A syntax error is refused when the query is submitted, worded as Trino words it.
+	for sql, want := range map[string]string{
+		"CREATE EXTERNAL TABL shop.t (id int)":  "line 1:8: mismatched input 'EXTERNAL'",
+		"CREATE DATABASE bad-name":              "line 1:8: mismatched input 'DATABASE'. Expecting: 'MATERIALIZED'",
+		"CREATE EXTERNAL TABLE shop.t (id int)": "No location was specified for table. An S3 location must be specified",
+		"CREATE TABLE shop.bad-name (id int)":   "line 1:22: mismatched input '-'. Expecting: '(', '.', 'AS', 'COMMENT', 'WITH'",
+	} {
+		_, err := e.a.StartQueryExecution(ctx, &athena.StartQueryExecutionInput{QueryString: aws.String(sql),
+			ResultConfiguration: &types.ResultConfiguration{OutputLocation: aws.String("s3://results/q/")}})
+		if ie := isErr[*types.InvalidRequestException](t, err); aws.ToString(ie.AthenaErrorCode) != "MALFORMED_QUERY" || !strings.HasPrefix(ie.ErrorMessage(), want) {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	if r := e.failed(t, "", "CREATE EXTERNAL TABLE shop.t (id int) LOCATION 's3://no-such-bucket/'"); r != "The bucket specified in the ddl statement does not exist" {
+		t.Fatalf("missing bucket: %s", r)
 	}
 
 	e.ok(t, "shop", "MSCK REPAIR TABLE sales")

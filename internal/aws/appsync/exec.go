@@ -525,7 +525,7 @@ func prop(v any, k string) any {
 }
 
 func (x *exec) resolve(r *Resolver, f *ast.Field, t *ast.Definition, source any, path []any) (any, error) {
-	rc := &rctx{args: f.ArgumentMap(x.vars), source: source, identity: x.auth.identity, info: x.info(f, t), headers: x.req.h, stash: map[string]any{}}
+	rc := &rctx{args: f.ArgumentMap(x.vars), source: source, identity: x.auth.identity, info: x.info(f, t), headers: x.req.h, stash: map[string]any{}, env: x.api.EnvVars}
 	v, err := x.run(r, rc)
 	for _, e := range rc.errors {
 		x.errs = append(x.errs, newErr(f, path, e))
@@ -571,7 +571,8 @@ type rctx struct {
 	info     map[string]any
 	headers  header
 	stash    map[string]any
-	prev     any // the result of the previous pipeline step
+	env      map[string]string // the API's environment variables
+	prev     any               // the result of the previous pipeline step
 	result   any
 	err      any           // the data source's error: {message, type}
 	errors   []*resolveErr // $util.appendError
@@ -581,7 +582,7 @@ type rctx struct {
 func (rc *rctx) ctx() map[string]any {
 	return map[string]any{"arguments": rc.args, "args": rc.args, "source": rc.source, "identity": rc.identity, "info": rc.info,
 		"request": map[string]any{"headers": rc.headers, "domainName": nil}, "stash": rc.stash,
-		"prev": map[string]any{"result": rc.prev}, "result": rc.result, "error": rc.err}
+		"prev": map[string]any{"result": rc.prev}, "result": rc.result, "error": rc.err, "env": orEmpty(rc.env)}
 }
 
 // run executes a unit resolver's data source, or a pipeline's before step,

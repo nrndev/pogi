@@ -18,16 +18,18 @@ import (
 
 // Document is a document with its versions, oldest first.
 type Document struct {
-	Name       string            `json:"name"`
-	Account    string            `json:"account"`
-	Region     string            `json:"region"`
-	Type       string            `json:"type"`
-	TargetType string            `json:"targetType,omitempty"`
-	Default    int               `json:"default"`
-	Versions   []*DocVersion     `json:"versions"`
-	Tags       map[string]string `json:"tags,omitempty"`
-	Shared     []string          `json:"shared,omitempty"` // account ids it is shared with
-	Owner      string            `json:"owner,omitempty"`  // "Amazon" for the built-in ones
+	ID          string            `json:"id,omitempty"`
+	DisplayName string            `json:"displayName,omitempty"`
+	Name        string            `json:"name"`
+	Account     string            `json:"account"`
+	Region      string            `json:"region"`
+	Type        string            `json:"type"`
+	TargetType  string            `json:"targetType,omitempty"`
+	Default     int               `json:"default"`
+	Versions    []*DocVersion     `json:"versions"`
+	Tags        map[string]string `json:"tags,omitempty"`
+	Shared      []string          `json:"shared,omitempty"` // account ids it is shared with
+	Owner       string            `json:"owner,omitempty"`  // "Amazon" for the built-in ones
 }
 
 // DocVersion is one revision of a document.
@@ -167,6 +169,8 @@ type docParam struct {
 
 // docDesc is DocumentDescription.
 type docDesc struct {
+	DocumentId      string `json:",omitempty"`
+	DisplayName     string `json:",omitempty"`
 	Hash            string
 	HashType        string
 	Name            string
@@ -189,6 +193,7 @@ type docDesc struct {
 
 func platforms(spec *docSpec) []string {
 	linux, windows := false, false
+	all := []string{"Windows", "Linux", "MacOS"}
 	for _, st := range spec.MainSteps {
 		switch {
 		case strings.HasSuffix(st.Action, "PowerShellScript"):
@@ -196,7 +201,7 @@ func platforms(spec *docSpec) []string {
 		case strings.HasSuffix(st.Action, "runShellScript"):
 			linux = true
 		default:
-			return []string{"Linux", "MacOS", "Windows"}
+			return all
 		}
 	}
 	switch {
@@ -205,7 +210,14 @@ func platforms(spec *docSpec) []string {
 	case windows && !linux:
 		return []string{"Windows"}
 	}
-	return []string{"Linux", "MacOS", "Windows"}
+	return all
+}
+
+// uuidOf is a UUID made from a name, so the same name always gives the same id.
+func uuidOf(name string) string {
+	h := sha256.Sum256([]byte(name))
+	x := hex.EncodeToString(h[:16])
+	return x[:8] + "-" + x[8:12] + "-" + x[12:16] + "-" + x[16:20] + "-" + x[20:32]
 }
 
 func (d *Document) describe(v *DocVersion) docDesc {
@@ -214,7 +226,10 @@ func (d *Document) describe(v *DocVersion) docDesc {
 		spec = &docSpec{}
 	}
 	sum := sha256.Sum256([]byte(v.Content))
-	out := docDesc{Hash: hex.EncodeToString(sum[:]), HashType: "Sha256", Name: d.Name, Owner: d.owner(), VersionName: v.Name,
+	if d.ID == "" { // documents saved before ids existed get a stable one
+		d.ID = uuidOf(d.Account + "/" + d.Region + "/" + d.Name)
+	}
+	out := docDesc{DocumentId: d.ID, DisplayName: d.DisplayName, Hash: hex.EncodeToString(sum[:]), HashType: "Sha256", Name: d.Name, Owner: d.owner(), VersionName: v.Name,
 		CreatedDate: core.Time(v.Created), Status: "Active", DocumentVersion: strconv.Itoa(v.Version), Description: spec.Description,
 		Parameters: []docParam{}, PlatformTypes: platforms(spec), DocumentType: d.Type, SchemaVersion: spec.SchemaVersion,
 		LatestVersion: strconv.Itoa(d.Versions[len(d.Versions)-1].Version), DefaultVersion: strconv.Itoa(d.Default),
@@ -274,15 +289,17 @@ func (s *Service) createDocument(c *core.Ctx, in *struct {
 	defer s.mu.Unlock()
 	k := key(c.Account, c.Region, in.Name)
 	if s.st.Docs[k] != nil {
-		return nil, core.Errorf(400, "DocumentAlreadyExists", "The specified document already exists.")
+		return nil, core.Errorf(400, "DocumentAlreadyExists", "Document with same name %s already exists", in.Name)
 	}
-	d := &Document{Name: in.Name, Account: c.Account, Region: c.Region, Type: typ, TargetType: in.TargetType, Default: 1, Tags: map[string]string{},
+	d := &Document{ID: core.UUID(), DisplayName: in.DisplayName, Name: in.Name, Account: c.Account, Region: c.Region, Type: typ, TargetType: in.TargetType, Default: 1, Tags: map[string]string{},
 		Versions: []*DocVersion{{Version: 1, Name: in.VersionName, Content: in.Content, Format: format, Created: time.Now().UTC()}}}
 	for _, t := range in.Tags {
 		d.Tags[t.Key] = t.Value
 	}
 	s.st.Docs[k] = d
-	return map[string]any{"DocumentDescription": d.describe(d.Versions[0])}, nil
+	desc := d.describe(d.Versions[0])
+	desc.Status = "Creating" // the next read shows Active
+	return map[string]any{"DocumentDescription": desc}, nil
 }
 
 func orDefault(v, def string) string {
@@ -374,7 +391,14 @@ func (s *Service) describeDocument(c *core.Ctx, in *struct{ Name, DocumentVersio
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"Document": d.describe(v)}, nil
+	out := map[string]any{}
+	b, _ := json.Marshal(d.describe(v))
+	json.Unmarshal(b, &out)
+	out["Category"], out["CategoryEnum"] = []string{}, []string{}
+	if d.TargetType == "" {
+		out["CloudProviders"] = []string{"AWS"}
+	}
+	return map[string]any{"Document": out}, nil
 }
 
 func (s *Service) getDocument(c *core.Ctx, in *struct{ Name, DocumentVersion, VersionName, DocumentFormat string }) (any, error) {
@@ -385,7 +409,7 @@ func (s *Service) getDocument(c *core.Ctx, in *struct{ Name, DocumentVersion, Ve
 		return nil, err
 	}
 	out := map[string]any{"Name": d.Name, "CreatedDate": core.Time(v.Created), "DocumentVersion": strconv.Itoa(v.Version), "Status": "Active",
-		"Content": v.Content, "DocumentType": d.Type, "DocumentFormat": v.Format}
+		"Content": v.Content, "DocumentType": d.Type, "DocumentFormat": v.Format, "AllowInvalidContent": false}
 	if v.Name != "" {
 		out["VersionName"] = v.Name
 	}
@@ -467,13 +491,16 @@ func (s *Service) listDocuments(c *core.Ctx, in *struct {
 	for _, d := range list[start:end] {
 		v := d.Versions[d.index(d.Default)]
 		desc := d.describe(v)
-		m := map[string]any{"Name": d.Name, "CreatedDate": desc.CreatedDate, "Owner": desc.Owner, "PlatformTypes": desc.PlatformTypes,
+		m := map[string]any{"Name": d.Name, "CreatedDate": desc.CreatedDate, "Owner": desc.Owner, "PlatformTypes": desc.PlatformTypes, "CloudProviders": []string{"AWS"},
 			"DocumentVersion": desc.DefaultVersion, "DocumentType": d.Type, "SchemaVersion": desc.SchemaVersion, "DocumentFormat": v.Format, "Tags": desc.Tags}
 		if v.Name != "" {
 			m["VersionName"] = v.Name
 		}
 		if d.TargetType != "" {
 			m["TargetType"] = d.TargetType
+		}
+		if d.DisplayName != "" {
+			m["DisplayName"] = d.DisplayName
 		}
 		out = append(out, m)
 	}
@@ -513,6 +540,9 @@ func (s *Service) deleteDocument(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.document(c, in.Name) == nil {
+		return nil, core.Errorf(400, "InvalidDocument", "Document %s does not exist in your account", in.Name)
+	}
 	d, err := s.ownedDoc(c, in.Name)
 	if err != nil {
 		return nil, err
@@ -593,28 +623,32 @@ type target struct {
 
 // Association ties a document to targets. pogi keeps the latest version only.
 type Association struct {
-	ID                      string              `json:"id"`
-	Account                 string              `json:"account"`
-	Region                  string              `json:"region"`
-	Name                    string              `json:"name"`
-	DocumentVersion         string              `json:"documentVersion,omitempty"`
-	InstanceID              string              `json:"instanceId,omitempty"`
-	Targets                 []target            `json:"targets"`
-	Parameters              map[string][]string `json:"parameters,omitempty"`
-	ScheduleExpression      string              `json:"scheduleExpression,omitempty"`
-	AssociationName         string              `json:"associationName,omitempty"`
-	ApplyOnlyAtCronInterval bool                `json:"applyOnlyAtCronInterval,omitempty"`
-	ComplianceSeverity      string              `json:"complianceSeverity,omitempty"`
-	SyncCompliance          string              `json:"syncCompliance,omitempty"`
-	MaxConcurrency          string              `json:"maxConcurrency,omitempty"`
-	MaxErrors               string              `json:"maxErrors,omitempty"`
-	OutputLocation          json.RawMessage     `json:"outputLocation,omitempty"`
-	Version                 int                 `json:"version"`
-	Created                 time.Time           `json:"created"`
-	Updated                 time.Time           `json:"updated"`
-	Status                  string              `json:"status"` // Pending, Success or Failed
-	LastRun                 *time.Time          `json:"lastRun,omitempty"`
-	Tags                    map[string]string   `json:"tags,omitempty"`
+	ID                      string                `json:"id"`
+	Account                 string                `json:"account"`
+	Region                  string                `json:"region"`
+	Name                    string                `json:"name"`
+	DocumentVersion         string                `json:"documentVersion,omitempty"`
+	InstanceID              string                `json:"instanceId,omitempty"`
+	Targets                 []target              `json:"targets"`
+	Parameters              map[string][]string   `json:"parameters,omitempty"`
+	ScheduleExpression      string                `json:"scheduleExpression,omitempty"`
+	AssociationName         string                `json:"associationName,omitempty"`
+	ApplyOnlyAtCronInterval bool                  `json:"applyOnlyAtCronInterval,omitempty"`
+	ComplianceSeverity      string                `json:"complianceSeverity,omitempty"`
+	SyncCompliance          string                `json:"syncCompliance,omitempty"`
+	MaxConcurrency          string                `json:"maxConcurrency,omitempty"`
+	MaxErrors               string                `json:"maxErrors,omitempty"`
+	OutputLocation          json.RawMessage       `json:"outputLocation,omitempty"`
+	Version                 int                   `json:"version"`
+	Created                 time.Time             `json:"created"`
+	Updated                 time.Time             `json:"updated"`
+	Status                  string                `json:"status"` // Pending, Success or Failed
+	LastRun                 *time.Time            `json:"lastRun,omitempty"`
+	Tags                    map[string]string     `json:"tags,omitempty"`
+	Execs                   []*assocExec          `json:"execs,omitempty"`
+	TargetLocations         []map[string]any      `json:"targetLocations,omitempty"`
+	TargetMaps              []map[string][]string `json:"targetMaps,omitempty"`
+	Hist                    []*Association        `json:"hist,omitempty"` // earlier versions, oldest first
 }
 
 type assocIn struct {
@@ -624,18 +658,30 @@ type assocIn struct {
 	ApplyOnlyAtCronInterval                                                                                                               bool
 	OutputLocation                                                                                                                        json.RawMessage
 	Tags                                                                                                                                  []tag
+	TargetLocations                                                                                                                       []map[string]any
+	TargetMaps                                                                                                                            []map[string][]string
 }
 
-func (a *Association) out() map[string]any {
-	status := map[string]any{"Date": core.Time(a.Updated), "Name": "Associated", "Message": "Associated with " + a.Name}
-	counts := map[string]int{}
-	if a.Status != "Pending" {
-		counts[a.Status] = 1
+// overview is the Overview of an association: Pending reads "Creating" until the first run ends.
+func (a *Association) overview(fresh bool) map[string]any {
+	switch {
+	case fresh || a.Status == "Pending":
+		return map[string]any{"Status": "Pending", "DetailedStatus": "Creating"}
+	case a.Status == "Failed":
+		return map[string]any{"Status": "Failed", "DetailedStatus": "Failed", "AssociationStatusAggregatedCount": map[string]int{"Failed": 1}}
 	}
+	return map[string]any{"Status": a.Status, "DetailedStatus": a.Status, "AssociationStatusAggregatedCount": map[string]int{}}
+}
+
+// out is AssociationDescription. fresh is the answer to Create and Update, which show the run as not yet done.
+func (a *Association) out(fresh bool) map[string]any {
 	m := map[string]any{"Name": a.Name, "AssociationVersion": strconv.Itoa(a.Version), "Date": core.Time(a.Created), "LastUpdateAssociationDate": core.Time(a.Updated),
-		"Status": status, "Overview": map[string]any{"Status": a.Status, "DetailedStatus": a.Status, "AssociationStatusAggregatedCount": counts},
+		"Overview": a.overview(fresh), "DocumentVersion": orDefault(a.DocumentVersion, "$DEFAULT"),
 		"AssociationId": a.ID, "Targets": orEmptyTargets(a.Targets), "ApplyOnlyAtCronInterval": a.ApplyOnlyAtCronInterval}
-	for k, v := range map[string]string{"DocumentVersion": a.DocumentVersion, "InstanceId": a.InstanceID, "ScheduleExpression": a.ScheduleExpression,
+	if a.InstanceID != "" { // only an association with an instance id has a status of its own
+		m["Status"] = map[string]any{"Date": core.Time(a.Updated), "Name": "Associated", "Message": "Associated with " + a.Name}
+	}
+	for k, v := range map[string]string{"InstanceId": a.InstanceID, "ScheduleExpression": a.ScheduleExpression,
 		"AssociationName": a.AssociationName, "ComplianceSeverity": a.ComplianceSeverity, "SyncCompliance": a.SyncCompliance,
 		"MaxConcurrency": a.MaxConcurrency, "MaxErrors": a.MaxErrors} {
 		if v != "" {
@@ -647,6 +693,12 @@ func (a *Association) out() map[string]any {
 	}
 	if len(a.OutputLocation) > 0 {
 		m["OutputLocation"] = a.OutputLocation
+	}
+	if len(a.TargetLocations) > 0 {
+		m["TargetLocations"] = a.TargetLocations
+	}
+	if len(a.TargetMaps) > 0 {
+		m["TargetMaps"] = a.TargetMaps
 	}
 	if a.LastRun != nil {
 		m["LastExecutionDate"] = core.Time(*a.LastRun)
@@ -667,10 +719,22 @@ func orEmptyTargets(t []target) []target {
 func (s *Service) createAssociation(c *core.Ctx, in *assocIn) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	a, err := s.newAssociation(c, in)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"AssociationDescription": a.out(true)}, nil
+}
+
+// newAssociation makes and stores an association and starts its first run. Lock held.
+func (s *Service) newAssociation(c *core.Ctx, in *assocIn) (*Association, error) {
 	d := s.document(c, in.Name)
+	if d != nil && d.Type == "Automation" && len(in.Targets) == 0 && in.InstanceId == "" { // AWS gives a runbook with no target a placeholder one
+		in.Targets = []target{{"aws:NoOpAutomationTag", []string{"AWS-NoOpAutomationTarget-Value"}}}
+	}
 	switch {
 	case d == nil:
-		return nil, errNoDocument(in.Name)
+		return nil, core.Errorf(400, "InvalidDocument", "Document does not exist: %s", in.Name)
 	case in.InstanceId == "" && len(in.Targets) == 0:
 		return nil, core.Errorf(400, "InvalidTarget", "The association must name an InstanceId or Targets.")
 	case in.InstanceId != "" && len(in.Targets) > 0:
@@ -681,7 +745,7 @@ func (s *Service) createAssociation(c *core.Ctx, in *assocIn) (any, error) {
 	a := &Association{ID: core.UUID(), Account: c.Account, Region: c.Region, Name: d.Name, DocumentVersion: in.DocumentVersion, InstanceID: in.InstanceId,
 		Targets: in.Targets, Parameters: in.Parameters, ScheduleExpression: in.ScheduleExpression, AssociationName: in.AssociationName,
 		ApplyOnlyAtCronInterval: in.ApplyOnlyAtCronInterval, ComplianceSeverity: in.ComplianceSeverity, SyncCompliance: in.SyncCompliance,
-		MaxConcurrency: in.MaxConcurrency, MaxErrors: in.MaxErrors, OutputLocation: in.OutputLocation, Version: 1,
+		MaxConcurrency: in.MaxConcurrency, MaxErrors: in.MaxErrors, OutputLocation: in.OutputLocation, Version: 1, TargetMaps: in.TargetMaps, TargetLocations: normLocations(in.TargetLocations),
 		Created: time.Now().UTC(), Status: "Pending", Tags: map[string]string{}}
 	a.Updated = a.Created
 	for _, t := range in.Tags {
@@ -696,7 +760,17 @@ func (s *Service) createAssociation(c *core.Ctx, in *assocIn) (any, error) {
 	if !a.ApplyOnlyAtCronInterval {
 		s.applyAssociation(c, a, d)
 	}
-	return map[string]any{"AssociationDescription": a.out()}, nil
+	return a, nil
+}
+
+// normLocations fills in the one flag that AWS always shows in a target location.
+func normLocations(l []map[string]any) []map[string]any {
+	for _, m := range l {
+		if _, ok := m["IncludeChildOrganizationUnits"]; !ok {
+			m["IncludeChildOrganizationUnits"] = false
+		}
+	}
+	return l
 }
 
 // sameAs: an association with the same document, targets, parameters, schedule and name is a duplicate.
@@ -717,17 +791,28 @@ func (s *Service) assocOf(c *core.Ctx, id, name, instance string) (*Association,
 			}
 		}
 	}
-	return nil, core.Errorf(400, "AssociationDoesNotExist", "The specified association does not exist.")
+	return nil, core.Errorf(400, "AssociationDoesNotExist", "Association %s does not exist.", id)
 }
 
-func (s *Service) describeAssociation(c *core.Ctx, in *struct{ AssociationId, Name, InstanceId string }) (any, error) {
+var assocVersionRe = regexp.MustCompile(`^(\$LATEST|[1-9][0-9]*)$`)
+
+func (s *Service) describeAssociation(c *core.Ctx, in *struct{ AssociationId, Name, InstanceId, AssociationVersion string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if in.AssociationVersion != "" && !assocVersionRe.MatchString(in.AssociationVersion) {
+		return nil, validation("1 validation error detected: Value '%s' at 'associationVersion' failed to satisfy constraint: Member must satisfy regular expression pattern: ([$]LATEST)|([1-9][0-9]*)", in.AssociationVersion)
+	}
 	a, err := s.assocOf(c, in.AssociationId, in.Name, in.InstanceId)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"AssociationDescription": a.out()}, nil
+	if v, err := strconv.Atoi(in.AssociationVersion); err == nil && v != a.Version {
+		if v > a.Version {
+			return nil, core.Errorf(400, "InvalidAssociationVersion", "Association version %d does not exist for association %s. Association version must be greater than 0 and less than or equal to the latest version. The latest version is %d.", v, a.ID, a.Version)
+		}
+		return map[string]any{"AssociationDescription": a.Hist[v-1].out(false)}, nil
+	}
+	return map[string]any{"AssociationDescription": a.out(false)}, nil
 }
 
 func (s *Service) listAssociations(c *core.Ctx, in *struct {
@@ -769,7 +854,10 @@ func (s *Service) listAssociations(c *core.Ctx, in *struct {
 	out := []map[string]any{}
 	for _, a := range list[start:end] {
 		m := map[string]any{"Name": a.Name, "AssociationId": a.ID, "AssociationVersion": strconv.Itoa(a.Version), "Targets": orEmptyTargets(a.Targets),
-			"LastExecutionDate": core.Time(a.Created), "Overview": a.out()["Overview"]}
+			"Overview": a.overview(false)}
+		if a.LastRun != nil {
+			m["LastExecutionDate"] = core.Time(*a.LastRun)
+		}
 		for k, v := range map[string]string{"DocumentVersion": a.DocumentVersion, "InstanceId": a.InstanceID, "ScheduleExpression": a.ScheduleExpression, "AssociationName": a.AssociationName} {
 			if v != "" {
 				m[k] = v
@@ -789,6 +877,15 @@ func (s *Service) updateAssociation(c *core.Ctx, in *struct {
 	a, err := s.assocOf(c, in.AssociationId, "", "")
 	if err != nil {
 		return nil, err
+	}
+	snap := *a // the version this update replaces
+	snap.Execs, snap.Hist = nil, nil
+	a.Hist = append(a.Hist, &snap)
+	if in.TargetLocations != nil {
+		a.TargetLocations = normLocations(in.TargetLocations)
+	}
+	if in.TargetMaps != nil {
+		a.TargetMaps = in.TargetMaps
 	}
 	for _, f := range []struct {
 		in string
@@ -817,7 +914,7 @@ func (s *Service) updateAssociation(c *core.Ctx, in *struct {
 	a.ApplyOnlyAtCronInterval = in.ApplyOnlyAtCronInterval
 	a.Version++
 	a.Updated = time.Now().UTC()
-	return map[string]any{"AssociationDescription": a.out()}, nil
+	return map[string]any{"AssociationDescription": a.out(true)}, nil
 }
 
 func (s *Service) deleteAssociation(c *core.Ctx, in *struct{ AssociationId, Name, InstanceId string }) (any, error) {

@@ -229,7 +229,7 @@ func anythingBut(arg any) (matcher, error) {
 			inner = append(inner, m(literal(item)))
 		}
 	case map[string]any:
-		lm, err := leaf(x)
+		lm, err := anythingButOp(x)
 		if err != nil {
 			return matcher{}, err
 		}
@@ -250,6 +250,53 @@ func anythingBut(arg any) (matcher, error) {
 	}), nil
 }
 
+// anythingButOp reads the object form of anything-but: prefix, suffix, wildcard or equals-ignore-case, each
+// with one string or a list of strings.
+func anythingButOp(op map[string]any) (matcher, error) {
+	if len(op) != 1 {
+		return matcher{}, fmt.Errorf("a matcher object must have exactly one key")
+	}
+	for name, arg := range op {
+		var words []string
+		switch x := arg.(type) {
+		case string:
+			words = []string{x}
+		case []any:
+			for _, e := range x {
+				s, ok := e.(string)
+				if !ok {
+					return matcher{}, fmt.Errorf("anything-but %s needs strings", name)
+				}
+				words = append(words, s)
+			}
+		default:
+			return matcher{}, fmt.Errorf("anything-but %s needs a string or a list of strings", name)
+		}
+		var test func(v, w string) bool
+		switch name {
+		case "prefix":
+			test = strings.HasPrefix
+		case "suffix":
+			test = strings.HasSuffix
+		case "wildcard":
+			test = func(v, w string) bool { return wildcard(w, v) }
+		case "equals-ignore-case":
+			test = strings.EqualFold
+		default:
+			return matcher{}, fmt.Errorf("unsupported anything-but matcher %q", name)
+		}
+		return m(onString(func(v string) bool {
+			for _, w := range words {
+				if test(v, w) {
+					return true
+				}
+			}
+			return false
+		})), nil
+	}
+	return matcher{}, nil
+}
+
 func toNumber(v any) (float64, bool) {
 	switch n := v.(type) {
 	case float64:
@@ -263,16 +310,35 @@ func toNumber(v any) (float64, bool) {
 	return 0, false
 }
 
-// wildcard matches s against a pattern where * matches any run of characters.
+// wildcard matches s against a pattern where * matches any run of characters. A backslash escapes a
+// following * or backslash, which then stand for themselves.
 func wildcard(pat, s string) bool {
+	type item struct {
+		r    rune
+		star bool
+	}
+	var items []item
+	pr := []rune(pat)
+	for i := 0; i < len(pr); i++ {
+		switch {
+		case pr[i] == '*':
+			items = append(items, item{star: true})
+		case pr[i] == '\\' && i+1 < len(pr) && (pr[i+1] == '*' || pr[i+1] == '\\'):
+			i++
+			items = append(items, item{r: pr[i]})
+		default:
+			items = append(items, item{r: pr[i]})
+		}
+	}
+	sr := []rune(s)
 	star, mark := -1, 0
 	i, j := 0, 0
-	for j < len(s) {
+	for j < len(sr) {
 		switch {
-		case i < len(pat) && pat[i] == '*':
+		case i < len(items) && items[i].star:
 			star, mark = i, j
 			i++
-		case i < len(pat) && pat[i] == s[j]:
+		case i < len(items) && items[i].r == sr[j]:
 			i++
 			j++
 		case star >= 0:
@@ -282,16 +348,27 @@ func wildcard(pat, s string) bool {
 			return false
 		}
 	}
-	for i < len(pat) && pat[i] == '*' {
+	for i < len(items) && items[i].star {
 		i++
 	}
-	return i == len(pat)
+	return i == len(items)
 }
 
 // Match reports whether a decoded JSON event matches.
 func (p *Pattern) Match(event map[string]any) bool {
 	for k, f := range p.fields {
 		v, present := event[k]
+		if f.sub == nil && strings.Contains(k, ".") {
+			// a dotted key names the key itself or a path through nested objects
+			if matchLeaf(f.matchers, v, present) {
+				continue
+			}
+			pv, pp := dotted(event, k)
+			if !matchLeaf(f.matchers, pv, pp) {
+				return false
+			}
+			continue
+		}
 		if f.sub != nil {
 			if !matchNested(f.sub, v) {
 				return false
@@ -315,6 +392,20 @@ func (p *Pattern) Match(event map[string]any) bool {
 		}
 	}
 	return true
+}
+
+// dotted follows a.b.c through nested objects.
+func dotted(v any, path string) (any, bool) {
+	for _, name := range strings.Split(path, ".") {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if v, ok = m[name]; !ok {
+			return nil, false
+		}
+	}
+	return v, true
 }
 
 func matchNested(sub *Pattern, v any) bool {

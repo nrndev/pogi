@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/nrndev/pogi/internal/core"
 )
@@ -30,7 +29,10 @@ func compile(pattern string) (matcher, error) {
 		return func(string) bool { return true }, nil
 	case strings.HasPrefix(p, "{"):
 		if !strings.HasSuffix(p, "}") {
-			return nil, bad(errors.New("missing }"))
+			return nil, core.Errorf(400, "InvalidParameterException", "If a filter pattern starts with '{' it must end with '}'")
+		}
+		if t := badTerm(p[1:len(p)-1], "/"); t != "" {
+			return nil, core.Errorf(400, "InvalidParameterException", "Invalid character(s) in term '%s'", t)
 		}
 		n, err := parseExpr(p[1:len(p)-1], true)
 		if err != nil {
@@ -43,6 +45,9 @@ func compile(pattern string) (matcher, error) {
 	case strings.HasPrefix(p, "["):
 		// ponytail: space-delimited [ip, user, status=404] patterns are accepted but match every event; parse the columns if anyone filters on them.
 		return func(string) bool { return true }, nil
+	}
+	if t := badTerm(p, `:()/`); t != "" {
+		return nil, core.Errorf(400, "InvalidParameterException", "Invalid character(s) in term '%s'", t)
 	}
 	var all, none, some []func(string) bool
 	for _, t := range splitTerms(p) {
@@ -219,6 +224,7 @@ type node struct {
 	kids  []*node
 	field string
 	val   string
+	vals  []string // in
 	num   float64
 	isNum bool
 	re    *regexp.Regexp // like, and wildcard = / != in filter patterns
@@ -257,6 +263,32 @@ func (p *parser) next() token {
 	}
 	p.i++
 	return p.toks[p.i-1]
+}
+
+// call takes the tokens of a call's argument list, from its ( to the matching ), as text.
+func (p *parser) call() string {
+	var b strings.Builder
+	for depth := 0; p.i < len(p.toks); {
+		t := p.next()
+		switch {
+		case t.kind == 's':
+			b.WriteString("'" + t.text + "'")
+		case t.kind == 'r':
+			b.WriteString("/" + t.text + "/")
+		default:
+			b.WriteString(t.text)
+			if t.kind == 'o' && t.text == "(" {
+				depth++
+			} else if t.kind == 'o' && t.text == ")" {
+				if depth--; depth == 0 {
+					return b.String()
+				}
+			} else if t.kind == 'w' || t.text == "," {
+				b.WriteByte(' ')
+			}
+		}
+	}
+	return b.String()
 }
 
 func (p *parser) or() (*node, error) {
@@ -305,6 +337,13 @@ func (p *parser) compare() (*node, error) {
 		return nil, fmt.Errorf("expected a field, got %q", f.text)
 	}
 	n := &node{field: f.text}
+	if p.peek("(") { // a function call such as ispresent(x) or abs(x): the field is its text
+		n.field = f.text + p.call()
+		if !p.peek("=", "==", "!=", "<", "<=", ">", ">=", "like", "=~", "not", "is", "exists", "in") {
+			n.op = "true" // used as a condition on its own
+			return n, nil
+		}
+	}
 	neg := p.peek("not")
 	if neg {
 		p.next()
@@ -321,6 +360,27 @@ func (p *parser) compare() (*node, error) {
 		}
 		if n.op = strings.ToLower(p.next().text); n.op != "null" && n.op != "true" && n.op != "false" {
 			return nil, errors.New("IS must be followed by NULL, TRUE or FALSE")
+		}
+	case p.peek("in"):
+		p.next()
+		if !p.peek("[") {
+			return nil, errors.New("IN must be followed by a [list]")
+		}
+		p.next()
+		n.op = "in"
+		for t := p.next(); t.text != "]"; t = p.next() {
+			switch {
+			case t.kind == 'o' || t.text == "":
+				return nil, errors.New("IN list is not closed")
+			case t.kind == 's':
+				n.vals = append(n.vals, t.text)
+			default:
+				for _, w := range strings.Split(t.text, ",") {
+					if w != "" && w != "[" {
+						n.vals = append(n.vals, w)
+					}
+				}
+			}
 		}
 	case p.peek("like", "=~"):
 		p.next()
@@ -386,6 +446,8 @@ func (n *node) eval(get func(string) (any, bool)) bool {
 		return v == (n.op == "true")
 	case !ok || v == nil:
 		return false
+	case n.op == "in":
+		return slices.Contains(n.vals, str(v))
 	case n.re != nil:
 		return n.re.MatchString(str(v)) != (n.op == "!=")
 	}
@@ -414,176 +476,29 @@ func (n *node) eval(get func(string) (any, bool)) bool {
 
 // ---- Logs Insights ----
 
-// insights is a parsed Logs Insights query: fields, filter, sort and limit.
-type insights struct {
-	fields  []string
-	filters []*node
-	sortBy  string
-	desc    bool
-	limit   int
-}
-
-// splitPipes splits a query into commands, ignoring | inside quotes and /regexes/.
-func splitPipes(q string) []string {
-	var parts []string
-	var quote byte
-	start := 0
-	for i := 0; i < len(q); i++ {
-		switch c := q[i]; {
-		case quote != 0 && c == '\\':
-			i++
-		case quote != 0:
-			if c == quote {
-				quote = 0
+// badTerm finds what AWS reports as "Invalid character(s) in term": the first character of illegal that
+// stands outside quotes and %regex% terms, with the run of such characters it starts. A quote that never
+// closes is reported with the rest of the pattern. It returns "" when the pattern is fine.
+func badTerm(p, illegal string) string {
+	for i := 0; i < len(p); i++ {
+		switch c := p[i]; {
+		case c == '"':
+			j := strings.IndexByte(p[i+1:], '"')
+			if j < 0 {
+				return p[i:]
 			}
-		case c == '"' || c == '\'' || c == '/':
-			quote = c
-		case c == '|':
-			parts = append(parts, q[start:i])
-			start = i + 1
+			i += j + 1
+		case c == '%':
+			if j := strings.IndexByte(p[i+1:], '%'); j >= 0 {
+				i += j + 1
+			}
+		case strings.IndexByte(illegal, c) >= 0:
+			j := i
+			for j < len(p) && strings.IndexByte(illegal, p[j]) >= 0 {
+				j++
+			}
+			return p[i:j]
 		}
 	}
-	return append(parts, q[start:])
-}
-
-func parseQuery(q string) (*insights, error) {
-	out := &insights{sortBy: "@timestamp", desc: true}
-	for _, cmd := range splitPipes(q) {
-		cmd = strings.TrimSpace(cmd)
-		i := strings.IndexAny(cmd, " \t\r\n")
-		if i < 0 {
-			i = len(cmd)
-		}
-		verb, rest := strings.ToLower(cmd[:i]), strings.TrimSpace(cmd[i:])
-		switch verb {
-		case "":
-		case "fields", "display":
-			for _, f := range strings.Split(rest, ",") {
-				if f = strings.TrimSpace(f); f != "" {
-					out.fields = append(out.fields, f)
-				}
-			}
-		case "filter":
-			n, err := parseExpr(rest, false)
-			if err != nil {
-				return nil, err
-			}
-			out.filters = append(out.filters, n)
-		case "sort":
-			f := strings.Fields(strings.ReplaceAll(rest, ",", " "))
-			if len(f) == 0 {
-				return nil, errors.New("sort needs a field")
-			}
-			out.sortBy, out.desc = f[0], len(f) > 1 && strings.EqualFold(f[1], "desc")
-		case "limit":
-			n, err := strconv.Atoi(rest)
-			if err != nil || n < 1 {
-				return nil, fmt.Errorf("invalid limit %q", rest)
-			}
-			out.limit = n
-		default:
-			// ponytail: no stats/parse/dedup; add them when a test needs aggregation.
-			return nil, fmt.Errorf("pogi runs the fields, filter, sort and limit commands, not %q", verb)
-		}
-	}
-	if len(out.fields) == 0 {
-		out.fields = []string{"@timestamp", "@message", "@logStream", "@log"}
-	}
-	return out, nil
-}
-
-type resultField struct {
-	Field string `json:"field"`
-	Value string `json:"value"`
-}
-
-type queryStats struct {
-	RecordsMatched float64 `json:"recordsMatched"`
-	RecordsScanned float64 `json:"recordsScanned"`
-	BytesScanned   float64 `json:"bytesScanned"`
-}
-
-// fields resolves Insights fields of one event: @-fields, then JSON keys of the message.
-func fields(g *Group, stream string, e event) func(string) (any, bool) {
-	var doc any
-	parsed := false
-	return func(name string) (any, bool) {
-		switch name {
-		case "@timestamp":
-			return float64(e.T), true
-		case "@ingestionTime":
-			return float64(e.In), true
-		case "@message":
-			return e.M, true
-		case "@logStream":
-			return stream, true
-		case "@log":
-			return g.Account + ":" + g.Name, true
-		}
-		if !parsed {
-			parsed = true
-			json.Unmarshal([]byte(e.M), &doc)
-		}
-		return lookup(doc, name)
-	}
-}
-
-// run executes the query over events in [start, end] (epoch millis). Lock held.
-func (q *insights) run(groups []*Group, start, end int64, limit int) ([][]resultField, queryStats) {
-	type row struct {
-		get func(string) (any, bool)
-		id  int64
-	}
-	var rows []row
-	var st queryStats
-	for _, g := range groups {
-		for _, name := range core.SortedKeys(g.Streams) {
-			for _, e := range g.Streams[name].Events {
-				if e.T < start || e.T > end {
-					continue
-				}
-				st.RecordsScanned++
-				st.BytesScanned += float64(len(e.M))
-				get := fields(g, name, e)
-				if !slices.ContainsFunc(q.filters, func(n *node) bool { return !n.eval(get) }) {
-					rows = append(rows, row{get, e.ID})
-				}
-			}
-		}
-	}
-	st.RecordsMatched = float64(len(rows))
-	slices.SortStableFunc(rows, func(a, b row) int {
-		x, _ := a.get(q.sortBy)
-		y, _ := b.get(q.sortBy)
-		c := strings.Compare(str(x), str(y))
-		if fx, ok := num(x); ok {
-			if fy, ok := num(y); ok {
-				c = cmp.Compare(fx, fy)
-			}
-		}
-		if q.desc {
-			return -c
-		}
-		return c
-	})
-	if q.limit > 0 {
-		limit = min(limit, q.limit)
-	}
-	rows = rows[:min(len(rows), limit)]
-	out := make([][]resultField, len(rows))
-	for i, r := range rows {
-		for _, f := range q.fields {
-			v, ok := r.get(f)
-			if !ok {
-				continue
-			}
-			s := str(v)
-			if f == "@timestamp" || f == "@ingestionTime" {
-				s = time.UnixMilli(int64(v.(float64))).UTC().Format("2006-01-02 15:04:05.000")
-			}
-			out[i] = append(out[i], resultField{f, s})
-		}
-		out[i] = append(out[i], resultField{"@ptr", strconv.FormatInt(r.id, 10)})
-	}
-	return out, st
+	return ""
 }

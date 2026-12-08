@@ -26,6 +26,9 @@ type extras struct {
 	Images     map[string]*Image            `json:"images"` // made by CreateImage
 	Gone       []string                     `json:"gone"`   // catalog images this region deregistered
 	Assocs     map[string]*IipAssociation   `json:"assocs"`
+	Snapshots  map[string]*Snapshot         `json:"snapshots"`
+	Peerings2  map[string]*Peering          `json:"vpcPeerings"` // requested from this region
+	Dead       []string                     `json:"dead"`        // images that were deregistered
 	EbsDefault bool                         `json:"ebsDefault"`
 	EbsKey     string                       `json:"ebsKey"`
 }
@@ -50,6 +53,7 @@ func (r *region) x() *extras {
 	fill(&e.Dhcp)
 	fill(&e.Images)
 	fill(&e.Assocs)
+	fill(&e.Snapshots)
 	return e
 }
 
@@ -110,6 +114,10 @@ func (r *region) extraExists(id string) bool {
 		return e.Hosts[id] != nil
 	case "dhcp-options":
 		return e.Dhcp[id] != nil
+	case "snapshot":
+		return e.Snapshots[id] != nil
+	case "vpc-peering-connection":
+		return e.Peerings2[id] != nil
 	}
 	return false
 }

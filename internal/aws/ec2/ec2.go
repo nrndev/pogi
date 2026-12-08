@@ -162,6 +162,7 @@ type perm struct {
 	IpRanges      []ipRange   `xml:"ipRanges>item"`
 	Ipv6Ranges    []ipv6Range `xml:"ipv6Ranges>item"`
 	PrefixListIds []prefixID  `xml:"prefixListIds>item"`
+	RuleId        string      `xml:"-"` // sgr-…, set when the rule is made or first listed (see sgrules.go)
 }
 
 type pair struct {
@@ -270,28 +271,31 @@ type KeyPair struct {
 
 // Image is an AMI.
 type Image struct {
-	ImageId             string        `xml:"imageId"`
-	ImageLocation       string        `xml:"imageLocation"`
-	ImageState          string        `xml:"imageState"`
-	ImageOwnerId        string        `xml:"imageOwnerId"`
-	CreationDate        string        `xml:"creationDate"`
-	IsPublic            bool          `xml:"isPublic"`
-	Architecture        string        `xml:"architecture"`
-	ImageType           string        `xml:"imageType"`
-	ImageOwnerAlias     string        `xml:"imageOwnerAlias,omitempty"`
-	Name                string        `xml:"name"`
-	Description         string        `xml:"description"`
-	RootDeviceType      string        `xml:"rootDeviceType"`
-	RootDeviceName      string        `xml:"rootDeviceName"`
-	VirtualizationType  string        `xml:"virtualizationType"`
-	Hypervisor          string        `xml:"hypervisor"`
-	EnaSupport          bool          `xml:"enaSupport"`
-	PlatformDetails     string        `xml:"platformDetails"`
-	UsageOperation      string        `xml:"usageOperation"`
-	TagSet              []Tag         `xml:"tagSet>item"`
-	BlockDeviceMappings []ImageDevice `xml:"blockDeviceMapping>item"`
-	Docker              string        `xml:"-"` // the container image its instances run
-	Keyword             string        `xml:"-"` // finds it in resolve:ssm: image ids
+	ImageId                  string             `xml:"imageId"`
+	ImageLocation            string             `xml:"imageLocation"`
+	ImageState               string             `xml:"imageState"`
+	ImageOwnerId             string             `xml:"imageOwnerId"`
+	CreationDate             string             `xml:"creationDate"`
+	IsPublic                 bool               `xml:"isPublic"`
+	Architecture             string             `xml:"architecture"`
+	ImageType                string             `xml:"imageType"`
+	ImageOwnerAlias          string             `xml:"imageOwnerAlias,omitempty"`
+	Name                     string             `xml:"name"`
+	Description              string             `xml:"description"`
+	RootDeviceType           string             `xml:"rootDeviceType"`
+	RootDeviceName           string             `xml:"rootDeviceName"`
+	VirtualizationType       string             `xml:"virtualizationType"`
+	Hypervisor               string             `xml:"hypervisor"`
+	EnaSupport               bool               `xml:"enaSupport"`
+	PlatformDetails          string             `xml:"platformDetails"`
+	UsageOperation           string             `xml:"usageOperation"`
+	TagSet                   []Tag              `xml:"tagSet>item"`
+	BlockDeviceMappings      []ImageDevice      `xml:"blockDeviceMapping>item"`
+	DeprecationTime          string             `xml:"deprecationTime,omitempty"`
+	DeregistrationProtection string             `xml:"deregistrationProtection,omitempty"`
+	LaunchPermissions        []createPermission `xml:"-"`
+	Docker                   string             `xml:"-"` // the container image its instances run
+	Keyword                  string             `xml:"-"` // finds it in resolve:ssm: image ids
 }
 
 // ami is a catalog entry.
@@ -326,9 +330,22 @@ func init() {
 			"/dev/xvda", "debian:12", "debian"),
 		ami("ami-0a1b2c3d4e5f60006", "538276064493", "", "alpine-3.21.0-x86_64-bios-cloudinit-r0", "Alpine Linux 3.21.0 x86_64",
 			"/dev/xvda", "alpine:3", "alpine"),
+		// the images that SSM's public parameters (/aws/service/ami-amazon-linux-latest/…) name
+		ssmAMI("ami-0a7d80731ae1b2435", "al2023-ami-2023.6.20250115.0-kernel-6.1-x86_64", "Amazon Linux 2023 AMI 2023.6.20250115.0 x86_64 HVM kernel-6.1", "/dev/xvda", "x86_64", "amazonlinux:2023"),
+		ssmAMI("ami-0b3e7dd7b2a99b08d", "al2023-ami-2023.6.20250115.0-kernel-6.1-arm64", "Amazon Linux 2023 AMI 2023.6.20250115.0 arm64 HVM kernel-6.1", "/dev/xvda", "arm64", "amazonlinux:2023"),
+		ssmAMI("ami-0e1f2a3b4c5d60007", "al2023-ami-minimal-2023.6.20250115.0-kernel-6.1-x86_64", "Amazon Linux 2023 minimal AMI 2023.6.20250115.0 x86_64 HVM kernel-6.1", "/dev/xvda", "x86_64", "amazonlinux:2023"),
+		ssmAMI("ami-0c101f26f147fa7fd", "amzn2-ami-kernel-5.10-hvm-2.0.20250115.0-x86_64-gp2", "Amazon Linux 2 Kernel 5.10 AMI 2.0.20250115.0 x86_64 HVM gp2", "/dev/xvda", "x86_64", "amazonlinux:2"),
 	} {
 		images[i.ImageId] = i
 	}
+}
+
+// ssmAMI is an Amazon-owned catalog image dated after the first ones. Its keyword matches no
+// resolve:ssm: id, so the first catalog images still answer those.
+func ssmAMI(id, name, desc, root, arch, docker string) *Image {
+	img := ami(id, "137112412989", "amazon", name, desc, root, docker, "none-"+id)
+	img.CreationDate, img.Architecture = "2025-01-15T00:00:00.000Z", arch
+	return img
 }
 
 var regions = []string{"af-south-1", "ap-east-1", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-south-1", "ap-southeast-1",
@@ -340,47 +357,48 @@ func New(hub *core.Hub) *Service {
 	s := &Service{hub: hub, creds: map[string]*creds{}, secret: []byte(core.NewID()), queue: map[string]chan struct{}{}, imdsLn: map[string]*http.Server{}}
 	s.Reset()
 	s.ops = map[string]core.Handler{
-		"DescribeRegions":               core.H(s.describeRegions),
-		"DescribeAvailabilityZones":     core.H(s.describeZones),
-		"DescribeAccountAttributes":     core.H(s.describeAccountAttributes),
-		"DescribeVpcs":                  core.H(s.describeVpcs),
-		"CreateVpc":                     core.H(s.createVpc),
-		"DeleteVpc":                     core.H(s.deleteVpc),
-		"DescribeVpcAttribute":          core.H(s.describeVpcAttribute),
-		"ModifyVpcAttribute":            core.H(s.modifyVpcAttribute),
-		"DescribeSubnets":               core.H(s.describeSubnets),
-		"CreateSubnet":                  core.H(s.createSubnet),
-		"ModifySubnetAttribute":         core.H(s.modifySubnetAttribute),
-		"CreateDhcpOptions":             core.H(s.createDhcpOptions),
-		"DescribeDhcpOptions":           core.H(s.describeDhcpOptions),
-		"DeleteDhcpOptions":             core.H(s.deleteDhcpOptions),
-		"AssociateDhcpOptions":          core.H(s.associateDhcpOptions),
-		"ModifyVolume":                  core.H(s.modifyVolume),
-		"DeleteSubnet":                  core.H(s.deleteSubnet),
-		"DescribeSecurityGroups":        core.H(s.describeGroups),
-		"CreateSecurityGroup":           core.H(s.createGroup),
-		"DeleteSecurityGroup":           core.H(s.deleteGroup),
-		"AuthorizeSecurityGroupIngress": s.rules(false, true),
-		"AuthorizeSecurityGroupEgress":  s.rules(true, true),
-		"RevokeSecurityGroupIngress":    s.rules(false, false),
-		"RevokeSecurityGroupEgress":     s.rules(true, false),
-		"DescribeInternetGateways":      core.H(s.describeGateways),
-		"DescribeRouteTables":           core.H(s.describeTables),
-		"DescribeNetworkAcls":           core.H(s.describeAcls),
-		"DescribeVpnGateways":           core.H(empty),
-		"CreateTags":                    core.H(s.createTags),
-		"DeleteTags":                    core.H(s.deleteTags),
-		"DescribeTags":                  core.H(s.describeTags),
-		"DescribeImages":                core.H(s.describeImages),
-		"GetConsoleOutput":              core.H(s.consoleOutput),
-		"DescribeKeyPairs":              core.H(s.describeKeyPairs),
-		"CreateKeyPair":                 core.H(s.createKeyPair),
-		"ImportKeyPair":                 core.H(s.importKeyPair),
-		"DeleteKeyPair":                 core.H(s.deleteKeyPair),
+		"DescribeRegions":           core.H(s.describeRegions),
+		"DescribeAvailabilityZones": core.H(s.describeZones),
+		"DescribeAccountAttributes": core.H(s.describeAccountAttributes),
+		"DescribeVpcs":              core.H(s.describeVpcs),
+		"CreateVpc":                 core.H(s.createVpc),
+		"DeleteVpc":                 core.H(s.deleteVpc),
+		"DescribeVpcAttribute":      core.H(s.describeVpcAttribute),
+		"ModifyVpcAttribute":        core.H(s.modifyVpcAttribute),
+		"DescribeSubnets":           core.H(s.describeSubnets),
+		"CreateSubnet":              core.H(s.createSubnet),
+		"ModifySubnetAttribute":     core.H(s.modifySubnetAttribute),
+		"CreateDhcpOptions":         core.H(s.createDhcpOptions),
+		"DescribeDhcpOptions":       core.H(s.describeDhcpOptions),
+		"DeleteDhcpOptions":         core.H(s.deleteDhcpOptions),
+		"AssociateDhcpOptions":      core.H(s.associateDhcpOptions),
+		"ModifyVolume":              core.H(s.modifyVolume),
+		"DeleteSubnet":              core.H(s.deleteSubnet),
+		"DescribeSecurityGroups":    core.H(s.describeGroups),
+		"CreateSecurityGroup":       core.H(s.createGroup),
+		"DeleteSecurityGroup":       core.H(s.deleteGroup),
+		"DescribeInternetGateways":  core.H(s.describeGateways),
+		"DescribeRouteTables":       core.H(s.describeTables),
+		"DescribeNetworkAcls":       core.H(s.describeAcls),
+		"DescribeVpnGateways":       core.H(empty),
+		"CreateTags":                core.H(s.createTags),
+		"DeleteTags":                core.H(s.deleteTags),
+		"DescribeTags":              core.H(s.describeTags),
+		"DescribeImages":            core.H(s.describeImages),
+		"GetConsoleOutput":          core.H(s.consoleOutput),
+		"DescribeKeyPairs":          core.H(s.describeKeyPairs),
+		"CreateKeyPair":             core.H(s.createKeyPair),
+		"ImportKeyPair":             core.H(s.importKeyPair),
+		"DeleteKeyPair":             core.H(s.deleteKeyPair),
 	}
 	maps.Copy(s.ops, s.instanceOps())
 	maps.Copy(s.ops, s.netOps())
 	maps.Copy(s.ops, s.extraOps())
+	maps.Copy(s.ops, s.eniOps())
+	maps.Copy(s.ops, s.peeringOps())
+	maps.Copy(s.ops, s.imageOps())
+	maps.Copy(s.ops, s.snapshotOps())
+	maps.Copy(s.ops, s.sgRuleOps())
 	hub.Mount("/_aws/imds/", http.HandlerFunc(s.imds))
 	return s
 }
@@ -444,7 +462,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, c, err)
 		return
 	}
-	if form.Get("DryRun") == "true" {
+	if form.Get("DryRun") == "true" && c.Op != "RunInstances" { // RunInstances checks its request first, then answers DryRun itself
 		fail(w, c, core.Errorf(412, "DryRunOperation", "Request would have succeeded, but DryRun flag is set."))
 		return
 	}
@@ -805,8 +823,11 @@ func (sn *Subnet) view() (string, *[]Tag, map[string][]string) {
 
 func (g *Group) view() (string, *[]Tag, map[string][]string) {
 	g.IpPermissions, g.IpPermissionsEgress = grouped(g.IpPermissions), grouped(g.IpPermissionsEgress)
-	return g.GroupId, &g.TagSet, map[string][]string{"group-id": {g.GroupId}, "group-name": {g.GroupName}, "vpc-id": {g.VpcId},
+	attrs := map[string][]string{"group-id": {g.GroupId}, "group-name": {g.GroupName}, "vpc-id": {g.VpcId},
 		"description": {g.Description}, "owner-id": {g.OwnerId}}
+	ruleAttrs(attrs, "ip-permission.", g.IpPermissions)
+	ruleAttrs(attrs, "egress.ip-permission.", g.IpPermissionsEgress)
+	return g.GroupId, &g.TagSet, attrs
 }
 
 func (g *Gateway) view() (string, *[]Tag, map[string][]string) {
@@ -1152,7 +1173,7 @@ func (s *Service) deleteSubnet(c *core.Ctx, in *struct{ SubnetId string }) (any,
 	if r.Subnets[in.SubnetId] == nil {
 		return nil, core.Errorf(400, "InvalidSubnetID.NotFound", "The subnet ID '%s' does not exist", in.SubnetId)
 	}
-	if slices.ContainsFunc(slices.Collect(maps.Values(r.Net.Enis)), func(n *NetworkInterface) bool { return n.SubnetId == in.SubnetId }) {
+	if slices.ContainsFunc(slices.Collect(maps.Values(r.allEnis())), func(n *NetworkInterface) bool { return n.SubnetId == in.SubnetId }) {
 		return nil, core.Errorf(400, "DependencyViolation", "The subnet '%s' has dependencies and cannot be deleted.", in.SubnetId)
 	}
 	r.dropSubnet(in.SubnetId)
@@ -1268,6 +1289,20 @@ func (s *Service) deleteGroup(c *core.Ctx, in *struct{ GroupId, GroupName string
 	if g.GroupName == "default" {
 		return nil, core.Errorf(400, "CannotDelete", "the specified group: \"%s\" name: \"default\" cannot be deleted by a user", g.GroupId)
 	}
+	for _, n := range r.allEnis() {
+		if slices.ContainsFunc(n.Groups, func(x GroupIdentifier) bool { return x.GroupId == g.GroupId }) {
+			return nil, core.Errorf(400, "DependencyViolation", "resource %s has a dependent object", g.GroupId)
+		}
+	}
+	for _, o := range r.Groups {
+		for _, l := range [][]perm{o.IpPermissions, o.IpPermissionsEgress} {
+			if o != g && slices.ContainsFunc(l, func(p perm) bool {
+				return slices.ContainsFunc(p.Groups, func(x pair) bool { return x.GroupId == g.GroupId })
+			}) {
+				return nil, core.Errorf(400, "DependencyViolation", "resource %s has a dependent object", g.GroupId)
+			}
+		}
+	}
 	delete(r.Groups, g.GroupId)
 	delete(r.Tags, g.GroupId)
 	return &struct {
@@ -1287,6 +1322,8 @@ func protocol(p string) string {
 		return "icmp"
 	case "-1", "all":
 		return "-1"
+	case "icmpv6", "58":
+		return "icmpv6"
 	}
 	return p
 }
@@ -1367,49 +1404,6 @@ func grouped(rules []perm) []perm {
 	return out
 }
 
-// rules serves Authorize/Revoke SecurityGroup Ingress/Egress, all or nothing.
-func (s *Service) rules(egress, add bool) core.Handler {
-	return core.H(func(c *core.Ctx, in *struct {
-		GroupId, GroupName string
-		IpPermissions      []perm
-		IpProtocol, CidrIp string // the legacy single-rule form
-		FromPort, ToPort   *int
-	}) (any, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		r := s.reg(c)
-		g, err := r.group(in.GroupId, in.GroupName)
-		if err != nil {
-			return nil, err
-		}
-		ps := in.IpPermissions
-		if in.CidrIp != "" {
-			ps = append(ps, perm{IpProtocol: in.IpProtocol, FromPort: in.FromPort, ToPort: in.ToPort, IpRanges: []ipRange{{CidrIp: in.CidrIp}}})
-		}
-		dst := &g.IpPermissions
-		if egress {
-			dst = &g.IpPermissionsEgress
-		}
-		next := slices.Clone(*dst)
-		for _, p := range flatten(ps) {
-			for i := range p.Groups {
-				p.Groups[i].UserId = cmp.Or(p.Groups[i].UserId, r.Account)
-			}
-			i := slices.IndexFunc(next, func(x perm) bool { return ruleKey(x) == ruleKey(p) })
-			switch {
-			case add && i >= 0:
-				return nil, core.Errorf(400, "InvalidPermission.Duplicate", "the specified rule \"%s\" already exists", ruleKey(p))
-			case add:
-				next = append(next, p)
-			case i >= 0:
-				next = slices.Delete(next, i, i+1)
-			}
-		}
-		*dst = next
-		return ok(), nil
-	})
-}
-
 // ---- gateways, route tables, network ACLs, VPN gateways, instances ----
 
 func (s *Service) describeGateways(c *core.Ctx, in *struct {
@@ -1461,8 +1455,8 @@ func empty(*core.Ctx, *struct{}) (any, error) { return &struct{ Header }{}, nil 
 // ---- tags ----
 
 var resourceTypes = map[string]string{"vpc": "vpc", "subnet": "subnet", "sg": "security-group", "igw": "internet-gateway",
-	"rtb": "route-table", "acl": "network-acl", "key": "key-pair", "ami": "image", "i": "instance", "vol": "volume", "lt": "launch-template",
-	"tgw": "transit-gateway", "tgw-attach": "transit-gateway-attachment", "fl": "vpc-flow-log", "h": "dedicated-host", "dopt": "dhcp-options"}
+	"rtb": "route-table", "sgr": "security-group-rule", "acl": "network-acl", "key": "key-pair", "ami": "image", "i": "instance", "vol": "volume", "lt": "launch-template",
+	"tgw": "transit-gateway", "tgw-attach": "transit-gateway-attachment", "fl": "vpc-flow-log", "h": "dedicated-host", "dopt": "dhcp-options", "snap": "snapshot", "pcx": "vpc-peering-connection"}
 
 func resourceType(id string) string {
 	p, rest, _ := strings.Cut(id, "-")
@@ -1485,6 +1479,9 @@ func (r *region) exists(id string) bool {
 		return r.Gateways[id] != nil
 	case "route-table":
 		return r.Tables[id] != nil
+	case "security-group-rule":
+		g, _, _ := r.ruleByID(id)
+		return g != nil
 	case "network-acl":
 		return r.Acls[id] != nil
 	case "image":
@@ -1580,6 +1577,15 @@ func (s *Service) describeImages(c *core.Ctx, in *struct {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.reg(c)
+	var gone []string
+	for _, id := range in.ImageIds {
+		if r.allImages()[id] == nil {
+			gone = append(gone, id)
+		}
+	}
+	if len(gone) > 0 {
+		return nil, core.Errorf(400, "InvalidAMIID.NotFound", "The image id '[%s]' does not exist", strings.Join(gone, ", "))
+	}
 	imgs, err := describe(r, r.allImages(), in.ImageIds, in.Filters, "InvalidAMIID.NotFound", "image id", (*Image).view)
 	if err != nil {
 		return nil, err

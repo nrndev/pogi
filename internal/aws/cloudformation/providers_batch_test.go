@@ -7,11 +7,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/apigateway"
+	apigtypes "github.com/aws/aws-sdk-go-v2/service/apigateway/types"
 	"github.com/aws/aws-sdk-go-v2/service/appconfig"
 	"github.com/aws/aws-sdk-go-v2/service/appsync"
 	"github.com/aws/aws-sdk-go-v2/service/athena"
@@ -566,13 +568,17 @@ func TestApiGatewayModels(t *testing.T) {
 	st := deploy(t, c, "models", tpl)
 	wantStatus(t, c, st, types.StackStatusCreateComplete)
 	api := aws.String(outputs(st)["Api"])
-	if m := must(a.GetModels(ctx, &apigateway.GetModelsInput{RestApiId: api})).Items; len(m) != 1 || aws.ToString(m[0].Name) != "Pet" {
+	// AWS gives every REST API the models Empty and Error; the template adds Pet.
+	if m := must(a.GetModels(ctx, &apigateway.GetModelsInput{RestApiId: api})).Items; !slices.ContainsFunc(m, func(x apigtypes.Model) bool { return aws.ToString(x.Name) == "Pet" }) {
 		t.Fatalf("models %+v", m)
 	}
 	if v := must(a.GetRequestValidators(ctx, &apigateway.GetRequestValidatorsInput{RestApiId: api})).Items; len(v) != 1 || !v[0].ValidateRequestBody {
 		t.Fatalf("validators %+v", v)
 	}
-	if g := must(a.GetGatewayResponses(ctx, &apigateway.GetGatewayResponsesInput{RestApiId: api})).Items; len(g) != 1 {
+	// GetGatewayResponses lists AWS's defaults too; the template's DEFAULT_4XX is the one that is not a default.
+	if g := must(a.GetGatewayResponses(ctx, &apigateway.GetGatewayResponsesInput{RestApiId: api})).Items; !slices.ContainsFunc(g, func(x apigtypes.GatewayResponse) bool {
+		return x.ResponseType == apigtypes.GatewayResponseTypeDefault4xx && !x.DefaultResponse && x.ResponseParameters["gatewayresponse.header.Access-Control-Allow-Origin"] == "'*'"
+	}) {
 		t.Fatalf("gateway responses %+v", g)
 	}
 	root := must(a.GetResources(ctx, &apigateway.GetResourcesInput{RestApiId: api})).Items[0]

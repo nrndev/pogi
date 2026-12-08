@@ -167,7 +167,7 @@ func (s *Service) decideFor(principal, action, resource string, keys map[string]
 		return decision, reason, by
 	}
 	if doc, ok := s.boundaryFor(principal); ok {
-		switch d, _, b := decide([]namedDoc{{"the permissions boundary", doc}}, action, resource, keys); d {
+		switch d, _, b := decide([]namedDoc{{name: "the permissions boundary", body: doc}}, action, resource, keys); d {
 		case "explicitDeny":
 			return d, "with an explicit deny in a permissions boundary", b
 		case "implicitDeny":
@@ -232,13 +232,14 @@ func decideSCP(levels [][]string, action, resource string, keys map[string]strin
 }
 
 // namedDoc is a policy document and how to call it in a reason.
-type namedDoc struct{ name, body string }
+// id and typ name the document in a simulation result (SourcePolicyId and SourcePolicyType).
+type namedDoc struct{ name, body, id, typ, arn, pname string } // arn: of a managed policy; pname: its name or the inline policy name
 
 // plain names every document the same.
 func plain(docs []string, name string) []namedDoc {
 	out := make([]namedDoc, len(docs))
 	for i, d := range docs {
-		out[i] = namedDoc{name, d}
+		out[i] = namedDoc{name: name, body: d}
 	}
 	return out
 }
@@ -247,6 +248,18 @@ func plain(docs []string, name string) []namedDoc {
 // It returns allowed, explicitDeny or implicitDeny (the SimulatePolicy words), the reason
 // and by: the statement that decided, such as "statement `AllowB` of the inline policy `p`".
 func decide(docs []namedDoc, action, resource string, keys map[string]string) (decision, reason, by string) {
+	decision, reason, by, _ = decideWhere(docs, action, resource, keys)
+	return
+}
+
+// match says which statement of which document decided: its number in the document.
+type match struct {
+	doc namedDoc
+	idx int
+}
+
+// decideWhere is decide that also returns the statement that decided (nil for the default deny).
+func decideWhere(docs []namedDoc, action, resource string, keys map[string]string) (decision, reason, by string, at *match) {
 	allowed := false
 	for _, d := range docs {
 		for i, st := range statements(d.body) {
@@ -255,17 +268,17 @@ func decide(docs []namedDoc, action, resource string, keys map[string]string) (d
 				continue
 			}
 			if deny {
-				return "explicitDeny", "with an explicit deny in an identity-based policy", statementName(st, i) + " of " + d.name
+				return "explicitDeny", "with an explicit deny in an identity-based policy", statementName(st, i) + " of " + d.name, &match{d, i}
 			}
 			if st["Effect"] == "Allow" && !allowed {
-				allowed, by = true, statementName(st, i)+" of "+d.name
+				allowed, by, at = true, statementName(st, i)+" of "+d.name, &match{d, i}
 			}
 		}
 	}
 	if !allowed {
-		return "implicitDeny", "no identity-based policy allows the " + action + " action", ""
+		return "implicitDeny", "no identity-based policy allows the " + action + " action", "", nil
 	}
-	return "allowed", "", by
+	return "allowed", "", by, at
 }
 
 // statementName is "statement `Sid`", or its number when it has no Sid.

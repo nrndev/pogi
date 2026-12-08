@@ -1,6 +1,7 @@
 package iam
 
 import (
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
 	"slices"
@@ -28,17 +29,21 @@ func (s *Service) sshKey(u *User, id string) (int, error) {
 	if i := slices.IndexFunc(u.SSHKeys, func(k SSHKey) bool { return k.SSHPublicKeyId == id }); i >= 0 {
 		return i, nil
 	}
-	return 0, core.Errorf(404, "NoSuchEntity", "The SSH Public Key with id %s cannot be found.", id)
+	return 0, s.sshMissing(id)
+}
+
+func (s *Service) sshMissing(id string) error {
+	return core.Errorf(404, "NoSuchEntity", "The Public Key with id %s cannot be found.", id)
 }
 
 func (s *Service) uploadSSHPublicKey(c *core.Ctx, in *struct{ UserName, SSHPublicKeyBody string }) (any, error) {
-	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(in.SSHPublicKeyBody))
-	if err != nil {
-		return nil, core.Errorf(400, "InvalidPublicKey", "Unsupported public key format. Use an ssh-rsa, ecdsa-sha2 or ssh-ed25519 key in OpenSSH format.")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	u, err := get(s.acct(c.Account).Users, "user", in.UserName)
+	pub, err := parsePublicKey(in.SSHPublicKeyBody) // AWS checks the key before the user
+	if err != nil {
+		return nil, err
+	}
+	u, err := s.user(c, in.UserName)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +52,7 @@ func (s *Service) uploadSSHPublicKey(c *core.Ctx, in *struct{ UserName, SSHPubli
 	case len(u.SSHKeys) >= 5:
 		return nil, core.Errorf(409, "LimitExceeded", "Cannot exceed quota for SSHPublicKeysPerUser: 5")
 	case slices.ContainsFunc(u.SSHKeys, func(k SSHKey) bool { return k.Fingerprint == fp }):
-		return nil, core.Errorf(400, "DuplicateSSHPublicKey", "The SSH public key is already associated with the specified IAM user.")
+		return nil, core.Errorf(400, "DuplicateSSHPublicKey", "Duplicate SSH public key uploaded.")
 	}
 	k := SSHKey{SSHPublicKeyId: "APKA" + core.RandString(17, core.UpperNum), Fingerprint: fp,
 		SSHPublicKeyBody: strings.TrimSpace(in.SSHPublicKeyBody), Status: "Active", UploadDate: now()}
@@ -56,15 +61,42 @@ func (s *Service) uploadSSHPublicKey(c *core.Ctx, in *struct{ UserName, SSHPubli
 	return map[string]any{"SSHPublicKey": k}, nil
 }
 
+// parsePublicKey reads an OpenSSH or PEM public key. RSA keys under 2048 bits are refused, as AWS refuses them.
+func parsePublicKey(body string) (ssh.PublicKey, error) {
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(body))
+	if err != nil {
+		blk, _ := pem.Decode([]byte(body))
+		if blk == nil {
+			return nil, core.Errorf(400, "UnrecognizedPublicKeyEncoding", "Invalid public key uploaded.")
+		}
+		k, perr := x509.ParsePKIXPublicKey(blk.Bytes)
+		if perr == nil {
+			pub, perr = ssh.NewPublicKey(k)
+		}
+		if perr != nil {
+			return nil, core.Errorf(400, "UnrecognizedPublicKeyEncoding", "Invalid public key uploaded.")
+		}
+	}
+	if ck, ok := pub.(ssh.CryptoPublicKey); ok {
+		if rk, ok := ck.CryptoPublicKey().(*rsa.PublicKey); ok && rk.N.BitLen() < 2048 {
+			return nil, core.Errorf(400, "InvalidPublicKey", "Invalid body for public key")
+		}
+	}
+	return pub, nil
+}
+
 func (s *Service) getSSHPublicKey(c *core.Ctx, in *struct{ UserName, SSHPublicKeyId, Encoding string }) (any, error) {
 	if in.Encoding != "SSH" && in.Encoding != "PEM" {
 		return nil, core.Errorf(400, "ValidationError", "Encoding must be SSH or PEM.")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	u, err := get(s.acct(c.Account).Users, "user", in.UserName)
+	u, root, err := s.credUser(c, in.UserName)
 	if err != nil {
 		return nil, err
+	}
+	if root {
+		return nil, s.sshMissing(in.SSHPublicKeyId)
 	}
 	i, err := s.sshKey(u, in.SSHPublicKeyId)
 	if err != nil {
@@ -72,9 +104,18 @@ func (s *Service) getSSHPublicKey(c *core.Ctx, in *struct{ UserName, SSHPublicKe
 	}
 	k := u.SSHKeys[i]
 	k.UserName = u.UserName
-	if in.Encoding == "PEM" {
-		pub, _, _, _, _ := ssh.ParseAuthorizedKey([]byte(k.SSHPublicKeyBody))
-		der, err := x509.MarshalPKIXPublicKey(pub.(ssh.CryptoPublicKey).CryptoPublicKey())
+	pub, err := parsePublicKey(k.SSHPublicKeyBody)
+	if err != nil {
+		return nil, err
+	}
+	if in.Encoding == "SSH" { // AWS shows the key type and data, without the comment
+		k.SSHPublicKeyBody = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
+	} else {
+		ck, ok := pub.(ssh.CryptoPublicKey)
+		if !ok {
+			return nil, core.Errorf(400, "InvalidPublicKey", "This key cannot be shown as PEM.")
+		}
+		der, err := x509.MarshalPKIXPublicKey(ck.CryptoPublicKey())
 		if err != nil {
 			return nil, core.Errorf(400, "InvalidPublicKey", "This key cannot be shown as PEM.")
 		}
@@ -85,19 +126,22 @@ func (s *Service) getSSHPublicKey(c *core.Ctx, in *struct{ UserName, SSHPublicKe
 
 func (s *Service) listSSHPublicKeys(c *core.Ctx, in *struct {
 	UserName, Marker string
-	MaxItems         int
+	MaxItems         *int
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	u, err := s.userOrCaller(c, in.UserName)
+	u, root, err := s.credUser(c, in.UserName)
 	if err != nil {
 		return nil, err
+	}
+	if root {
+		return page("SSHPublicKeys", []sshMeta(nil), in.Marker, in.MaxItems)
 	}
 	keys := make([]sshMeta, len(u.SSHKeys))
 	for i, k := range u.SSHKeys {
 		keys[i] = sshMeta{u.UserName, k.SSHPublicKeyId, k.Status, k.UploadDate}
 	}
-	return page("SSHPublicKeys", keys, in.Marker, in.MaxItems), nil
+	return page("SSHPublicKeys", keys, in.Marker, in.MaxItems)
 }
 
 func (s *Service) changeSSHPublicKey(c *core.Ctx, in *struct{ UserName, SSHPublicKeyId, Status string }) (any, error) {
@@ -106,9 +150,12 @@ func (s *Service) changeSSHPublicKey(c *core.Ctx, in *struct{ UserName, SSHPubli
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	u, err := get(s.acct(c.Account).Users, "user", in.UserName)
+	u, root, err := s.credUser(c, in.UserName)
 	if err != nil {
 		return nil, err
+	}
+	if root {
+		return nil, s.sshMissing(in.SSHPublicKeyId)
 	}
 	i, err := s.sshKey(u, in.SSHPublicKeyId)
 	if err != nil {

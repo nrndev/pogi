@@ -249,7 +249,7 @@ func (s *Service) describeAddressesAttribute(c *core.Ctx, in *struct {
 // from the instance when described.
 type NetworkInterface struct {
 	Association        *eniAssociation   `xml:"association" json:"-"`
-	Attachment         *eniAttachment    `xml:"attachment" json:"-"`
+	Attachment         *eniAttachment    `xml:"attachment"`
 	AvailabilityZone   string            `xml:"availabilityZone"`
 	Description        string            `xml:"description"`
 	Groups             []GroupIdentifier `xml:"groupSet>item"`
@@ -267,6 +267,7 @@ type NetworkInterface struct {
 	SubnetId           string            `xml:"subnetId"`
 	TagSet             []Tag             `xml:"tagSet>item" json:"-"`
 	VpcId              string            `xml:"vpcId"`
+	Ipv4Prefixes       []eniPrefix       `xml:"ipv4PrefixSet>item"`
 	Owner              string            `xml:"-"` // the NAT gateway or endpoint it belongs to
 }
 
@@ -388,9 +389,13 @@ func (r *region) dropEni(id string) {
 }
 
 func (s *Service) describeEnis(c *core.Ctx, in *struct {
-	Ids     []string `query:"NetworkInterfaceId"`
-	Filters []filter `query:"Filter"`
+	Ids        []string `query:"NetworkInterfaceId"`
+	Filters    []filter `query:"Filter"`
+	MaxResults *int
 }) (any, error) {
+	if len(in.Ids) > 0 && in.MaxResults != nil {
+		return nil, core.Errorf(400, "InvalidParameterCombination", "The parameter NetworkInterfaceIds cannot be used with the parameter MaxResults")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.reg(c)

@@ -18,8 +18,8 @@ import (
 // amiRepo is the docker repository of the images CreateImage commits.
 const amiRepo = "pogi-ami"
 
-// ImageDevice is a block device of an image. A created image keeps no
-// snapshots: pogi has none, so its devices show size and type only.
+// ImageDevice is a block device of an image. CreateImage makes no
+// snapshots, so its devices show size and type only; RegisterImage may name one.
 type ImageDevice struct {
 	DeviceName string `xml:"deviceName"`
 	Ebs        struct {
@@ -27,6 +27,7 @@ type ImageDevice struct {
 		VolumeSize          int    `xml:"volumeSize"`
 		VolumeType          string `xml:"volumeType"`
 		Encrypted           bool   `xml:"encrypted"`
+		SnapshotId          string `xml:"snapshotId,omitempty"`
 	} `xml:"ebs"`
 }
 
@@ -119,6 +120,9 @@ func (s *Service) deregisterImage(c *core.Ctx, in *struct{ ImageId string }) (an
 	e := r.x()
 	docker := ""
 	switch img := e.Images[in.ImageId]; {
+	case img != nil && img.DeregistrationProtection != "":
+		s.mu.Unlock()
+		return nil, core.Errorf(400, "OperationNotPermitted", "%s can't be deregistered because deregistration protection is %s. Please disable protection and try again.", in.ImageId, img.DeregistrationProtection)
 	case img != nil:
 		delete(e.Images, in.ImageId)
 		if strings.HasPrefix(img.Docker, amiRepo+":") {
@@ -126,10 +130,14 @@ func (s *Service) deregisterImage(c *core.Ctx, in *struct{ ImageId string }) (an
 		}
 	case images[in.ImageId] != nil && !slices.Contains(e.Gone, in.ImageId):
 		e.Gone = append(e.Gone, in.ImageId)
+	case slices.Contains(e.Dead, in.ImageId):
+		s.mu.Unlock()
+		return nil, core.Errorf(400, "InvalidAMIID.Unavailable", "The image ID '%s' is no longer available", in.ImageId)
 	default:
 		s.mu.Unlock()
 		return nil, core.Errorf(400, "InvalidAMIID.NotFound", "The image id '[%s]' does not exist", in.ImageId)
 	}
+	e.Dead = append(e.Dead, in.ImageId)
 	delete(r.Tags, in.ImageId)
 	s.mu.Unlock()
 	if docker != "" {

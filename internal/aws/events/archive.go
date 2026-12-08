@@ -68,6 +68,9 @@ func (s *Service) createArchive(c *core.Ctx, in *Archive) (any, error) {
 	if s.st.Archives[k] != nil {
 		return nil, exists("Archive %s already exists.", in.ArchiveName)
 	}
+	if svc, region, _, res, ok := core.ParseARN(in.EventSourceArn); !ok || svc != "events" || region == "" || !strings.HasPrefix(res, "event-bus/") {
+		return nil, invalid("Parameter EventSourceArn is not valid. Reason: Must contain an event bus ARN.")
+	}
 	b, err := s.findBus(c, in.EventSourceArn)
 	if err != nil {
 		return nil, err
@@ -92,6 +95,9 @@ func (s *Service) listArchives(c *core.Ctx, in *struct {
 	listInput
 	EventSourceArn, State string
 }) (any, error) {
+	if err := oneFilter("ListArchives", in.NamePrefix, in.EventSourceArn, in.State); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []Archive
@@ -100,8 +106,25 @@ func (s *Service) listArchives(c *core.Ctx, in *struct {
 			out = append(out, a.out())
 		}
 	}
-	items, next := page(out, func(a Archive) string { return a.ArchiveName }, in.NextToken, in.Limit)
+	items, next, err := page(out, func(a Archive) string { return a.ArchiveName }, in.NextToken, in.Limit)
+	if err != nil {
+		return nil, err
+	}
 	return list("Archives", items, next), nil
+}
+
+// oneFilter refuses a listing that sets more than one of its filters, as AWS does.
+func oneFilter(op string, filters ...string) error {
+	n := 0
+	for _, f := range filters {
+		if f != "" {
+			n++
+		}
+	}
+	if n > 1 {
+		return invalid("At most one filter is allowed for %s. Use either : State, EventSourceArn, or NamePrefix.", op)
+	}
+	return nil
 }
 
 func (s *Service) updateArchive(c *core.Ctx, in *struct {
@@ -164,8 +187,10 @@ func (s *Service) startReplay(c *core.Ctx, r *Replay) (any, error) {
 	if !nameRe.MatchString(r.ReplayName) {
 		return nil, invalid("Replay name %s is not valid.", r.ReplayName)
 	}
-	if r.EventStartTime >= r.EventEndTime {
-		return nil, invalid("Parameter EventEndTime is not valid. Reason: EventStartTime must be before EventEndTime.")
+	for _, f := range r.Destination.FilterArns {
+		if _, _, _, res, _ := core.ParseARN(f); !strings.HasPrefix(res, "rule/") {
+			return nil, invalid("Parameter Destination.FilterArns is not valid. Reason: Must contain rules ARNs.")
+		}
 	}
 	evs, err := s.addReplay(c, r)
 	if err != nil {
@@ -182,7 +207,8 @@ func (s *Service) startReplay(c *core.Ctx, r *Replay) (any, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r.State, r.ReplayEndTime = "COMPLETED", core.Unix(time.Now())
+	// The state stays STARTING until the replay is next read (settle), so CancelReplay can still catch it.
+	r.ReplayEndTime = core.Unix(time.Now())
 	if len(evs) > 0 {
 		r.EventLastReplayedTime = core.Unix(evs[len(evs)-1].At)
 	}
@@ -200,10 +226,24 @@ func (s *Service) addReplay(c *core.Ctx, r *Replay) ([]archived, error) {
 	_, region, account, res, _ := core.ParseARN(r.EventSourceArn)
 	a := s.st.Archives[key(account, region, strings.TrimPrefix(res, "archive/"))]
 	if a == nil {
-		return nil, notFound("Archive %s does not exist.", r.EventSourceArn)
+		return nil, invalid("Parameter EventSourceArn is not valid. Reason: Archive %s does not exist.", strings.TrimPrefix(res, "archive/"))
 	}
-	if b, err := s.findBus(c, r.Destination.Arn); err != nil || b.arn() != a.EventSourceArn {
+	b, err := s.findBus(c, r.Destination.Arn)
+	if err != nil {
+		return nil, err
+	}
+	if b.arn() != a.EventSourceArn {
 		return nil, invalid("Parameter Destination.Arn is not valid. Reason: Cross event bus replay is not permitted.")
+	}
+	for _, f := range r.Destination.FilterArns {
+		_, _, _, res, _ := core.ParseARN(f)
+		parts := strings.Split(strings.TrimPrefix(res, "rule/"), "/")
+		if _, _, err := s.findRule(c, b.Name, parts[len(parts)-1]); err != nil {
+			return nil, err
+		}
+	}
+	if r.EventStartTime >= r.EventEndTime {
+		return nil, invalid("Parameter EventEndTime is not valid. Reason: EventStartTime must be before EventEndTime.")
 	}
 	start, end := fromUnix(r.EventStartTime), fromUnix(r.EventEndTime)
 	var evs []archived
@@ -224,6 +264,20 @@ func (s *Service) replay(c *core.Ctx, name string) (*Replay, error) {
 	return nil, notFound("Replay %s does not exist.", name)
 }
 
+// replaySummary is what ListReplays shows: no ARN and no destination.
+type replaySummary struct {
+	ReplayName, EventSourceArn, State             string
+	EventStartTime, EventEndTime, ReplayStartTime float64
+	ReplayEndTime, EventLastReplayedTime          float64 `json:",omitempty"`
+}
+
+// settle finishes a replay that has been started and not cancelled.
+func (r *Replay) settle() {
+	if r.State == "STARTING" || r.State == "RUNNING" {
+		r.State = "COMPLETED"
+	}
+}
+
 func (s *Service) describeReplay(c *core.Ctx, in *struct{ ReplayName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -231,6 +285,7 @@ func (s *Service) describeReplay(c *core.Ctx, in *struct{ ReplayName string }) (
 	if err != nil {
 		return nil, err
 	}
+	r.settle()
 	return *r, nil
 }
 
@@ -238,19 +293,26 @@ func (s *Service) listReplays(c *core.Ctx, in *struct {
 	listInput
 	EventSourceArn, State string
 }) (any, error) {
+	if err := oneFilter("ListReplays", in.NamePrefix, in.EventSourceArn, in.State); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []Replay
+	var out []replaySummary
 	for k, r := range s.st.Replays {
+		r.settle()
 		if strings.HasPrefix(k, key(c.Account, c.Region, in.NamePrefix)) && (in.EventSourceArn == "" || r.EventSourceArn == in.EventSourceArn) && (in.State == "" || r.State == in.State) {
-			out = append(out, *r)
+			out = append(out, replaySummary{r.ReplayName, r.EventSourceArn, r.State, r.EventStartTime, r.EventEndTime, r.ReplayStartTime, r.ReplayEndTime, r.EventLastReplayedTime})
 		}
 	}
-	items, next := page(out, func(r Replay) string { return r.ReplayName }, in.NextToken, in.Limit)
+	items, next, err := page(out, func(r replaySummary) string { return r.ReplayName }, in.NextToken, in.Limit)
+	if err != nil {
+		return nil, err
+	}
 	return list("Replays", items, next), nil
 }
 
-// cancelReplay always finds the replay finished: replays run synchronously.
+// cancelReplay stops a replay that has not finished. A replay is finished once it has been read.
 func (s *Service) cancelReplay(c *core.Ctx, in *struct{ ReplayName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -258,7 +320,11 @@ func (s *Service) cancelReplay(c *core.Ctx, in *struct{ ReplayName string }) (an
 	if err != nil {
 		return nil, err
 	}
-	return nil, core.Errorf(400, "IllegalStatusException", "Replay %s is not in a valid state for this operation (%s).", r.ReplayName, r.State)
+	if r.State != "STARTING" && r.State != "RUNNING" {
+		return nil, core.Errorf(400, "IllegalStatusException", "Replay %s is not in a valid state for this operation.", r.ReplayName)
+	}
+	r.State = "CANCELLED"
+	return map[string]any{"ReplayArn": r.ReplayArn, "State": "CANCELLING"}, nil
 }
 
 // ---- connections ----
@@ -306,11 +372,12 @@ func (c Connection) public() Connection {
 	return c
 }
 
-func (s *Service) connection(c *core.Ctx, name string) (*Connection, error) {
+// connection finds a connection; verb is the operation as AWS words it ("describe", "delete", ...).
+func (s *Service) connection(c *core.Ctx, name, verb string) (*Connection, error) {
 	if conn := s.st.Connections[key(c.Account, c.Region, name)]; conn != nil {
 		return conn, nil
 	}
-	return nil, notFound("Connection '%s' does not exist.", name)
+	return nil, notFound("Failed to %s the connection(s). Connection '%s' does not exist.", verb, name)
 }
 
 func (s *Service) createConnection(c *core.Ctx, in *Connection) (any, error) {
@@ -324,20 +391,20 @@ func (s *Service) createConnection(c *core.Ctx, in *Connection) (any, error) {
 	defer s.mu.Unlock()
 	k := key(c.Account, c.Region, in.Name)
 	if s.st.Connections[k] != nil {
-		return nil, exists("Connection %s already exists.", in.Name)
+		return nil, exists("Failed to create the connection(s). A connection with name '%s' already exists.", in.Name)
 	}
 	id, now := core.UUID(), core.Unix(time.Now())
 	in.ConnectionArn = c.ARN("events", "connection/"+in.Name+"/"+id)
-	in.SecretArn = c.ARN("secretsmanager", "secret:events!connection/"+in.Name+"/"+id)
+	in.SecretArn = c.ARN("secretsmanager", "secret:events!connection/"+in.Name+"/"+id+"-"+core.UUID()[:6])
 	in.ConnectionState, in.CreationTime, in.LastModifiedTime, in.LastAuthorizedTime = "AUTHORIZED", now, now, now
 	s.st.Connections[k] = in
-	return in.public(), nil
+	return map[string]any{"ConnectionArn": in.ConnectionArn, "ConnectionState": in.ConnectionState, "CreationTime": in.CreationTime, "LastModifiedTime": in.LastModifiedTime}, nil
 }
 
 func (s *Service) describeConnection(c *core.Ctx, in *struct{ Name string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	conn, err := s.connection(c, in.Name)
+	conn, err := s.connection(c, in.Name, "describe")
 	if err != nil {
 		return nil, err
 	}
@@ -356,21 +423,75 @@ func (s *Service) listConnections(c *core.Ctx, in *struct {
 			out = append(out, conn.public())
 		}
 	}
-	items, next := page(out, func(c Connection) string { return c.Name }, in.NextToken, in.Limit)
+	items, next, err := page(out, func(c Connection) string { return c.Name }, in.NextToken, in.Limit)
+	if err != nil {
+		return nil, err
+	}
 	return list("Connections", items, next), nil
 }
 
 func (s *Service) deleteConnection(c *core.Ctx, in *struct{ Name string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	conn, err := s.connection(c, in.Name)
+	conn, err := s.connection(c, in.Name, "delete")
 	if err != nil {
 		return nil, err
 	}
 	delete(s.st.Connections, key(c.Account, c.Region, in.Name))
-	out := conn.public()
-	out.ConnectionState = "DELETING"
-	return out, nil
+	return conn.deleted(), nil
+}
+
+func (c Connection) deleted() map[string]any {
+	return map[string]any{"ConnectionArn": c.ConnectionArn, "ConnectionState": "DELETING", "CreationTime": c.CreationTime,
+		"LastAuthorizedTime": c.LastAuthorizedTime, "LastModifiedTime": c.LastModifiedTime}
+}
+
+// updateConnection changes the settings that are sent. Stored connections are never changed in place
+// (Invoke reads them unlocked), so the change goes into a copy.
+func (s *Service) updateConnection(c *core.Ctx, in *Connection) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, err := s.connection(c, in.Name, "update")
+	if err != nil {
+		return nil, err
+	}
+	n := *old
+	if in.Description != "" {
+		n.Description = in.Description
+	}
+	if in.AuthorizationType != "" {
+		n.AuthorizationType = in.AuthorizationType
+	}
+	if p := in.AuthParameters; p.ApiKeyAuthParameters != nil || p.BasicAuthParameters != nil || p.OAuthParameters != nil {
+		n.AuthParameters = p
+	} else if p.InvocationHttpParameters != nil {
+		n.AuthParameters.InvocationHttpParameters = p.InvocationHttpParameters
+	}
+	now := core.Unix(time.Now())
+	n.LastModifiedTime, n.LastAuthorizedTime, n.ConnectionState = now, now, "AUTHORIZED"
+	s.st.Connections[key(c.Account, c.Region, in.Name)] = &n
+	return n.withState("AUTHORIZED"), nil
+}
+
+// deauthorizeConnection drops the stored secrets; the connection can be updated to authorize it again.
+func (s *Service) deauthorizeConnection(c *core.Ctx, in *struct{ Name string }) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, err := s.connection(c, in.Name, "deauthorize")
+	if err != nil {
+		return nil, err
+	}
+	n := *old
+	n.AuthParameters.ApiKeyAuthParameters, n.AuthParameters.BasicAuthParameters, n.AuthParameters.OAuthParameters = nil, nil, nil
+	n.ConnectionState, n.LastModifiedTime = "DEAUTHORIZED", core.Unix(time.Now())
+	s.st.Connections[key(c.Account, c.Region, in.Name)] = &n
+	return n.withState("DEAUTHORIZING"), nil
+}
+
+func (c Connection) withState(state string) map[string]any {
+	m := c.deleted()
+	m["ConnectionState"] = state
+	return m
 }
 
 // ---- API destinations ----
@@ -388,11 +509,11 @@ type APIDestination struct {
 	CreationTime, LastModifiedTime float64
 }
 
-func (s *Service) destination(c *core.Ctx, name string) (*APIDestination, error) {
+func (s *Service) destination(c *core.Ctx, name, verb string) (*APIDestination, error) {
 	if d := s.st.Destinations[key(c.Account, c.Region, name)]; d != nil {
 		return d, nil
 	}
-	return nil, notFound("Failed to describe the api-destination(s). An api-destination '%s' does not exist.", name)
+	return nil, notFound("Failed to %s the api-destination(s). An api-destination '%s' does not exist.", verb, name)
 }
 
 func (s *Service) createAPIDestination(c *core.Ctx, in *APIDestination) (any, error) {
@@ -408,22 +529,30 @@ func (s *Service) createAPIDestination(c *core.Ctx, in *APIDestination) (any, er
 	defer s.mu.Unlock()
 	k := key(c.Account, c.Region, in.Name)
 	if s.st.Destinations[k] != nil {
-		return nil, exists("An api-destination '%s' already exists.", in.Name)
+		return nil, exists("Failed to create the api-destination(s). An api-destination with name '%s' already exists.", in.Name)
 	}
 	if s.connByARN(in.ConnectionArn) == nil {
-		return nil, notFound("Connection '%s' does not exist.", in.ConnectionArn)
+		return nil, notFound("Failed to create the api-destination(s). Connection '%s' does not exist.", in.ConnectionArn)
 	}
 	now := core.Unix(time.Now())
 	in.ApiDestinationArn = c.ARN("events", "api-destination/"+in.Name+"/"+core.UUID())
 	in.ApiDestinationState, in.CreationTime, in.LastModifiedTime = "ACTIVE", now, now
+	if in.InvocationRateLimitPerSecond == 0 {
+		in.InvocationRateLimitPerSecond = 300
+	}
 	s.st.Destinations[k] = in
-	return *in, nil
+	return in.summary(), nil
+}
+
+// summary is what Create and Update answer with.
+func (d APIDestination) summary() map[string]any {
+	return map[string]any{"ApiDestinationArn": d.ApiDestinationArn, "ApiDestinationState": d.ApiDestinationState, "CreationTime": d.CreationTime, "LastModifiedTime": d.LastModifiedTime}
 }
 
 func (s *Service) describeAPIDestination(c *core.Ctx, in *struct{ Name string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	d, err := s.destination(c, in.Name)
+	d, err := s.destination(c, in.Name, "describe")
 	if err != nil {
 		return nil, err
 	}
@@ -442,14 +571,17 @@ func (s *Service) listAPIDestinations(c *core.Ctx, in *struct {
 			out = append(out, *d)
 		}
 	}
-	items, next := page(out, func(d APIDestination) string { return d.Name }, in.NextToken, in.Limit)
+	items, next, err := page(out, func(d APIDestination) string { return d.Name }, in.NextToken, in.Limit)
+	if err != nil {
+		return nil, err
+	}
 	return list("ApiDestinations", items, next), nil
 }
 
 func (s *Service) deleteAPIDestination(c *core.Ctx, in *struct{ Name string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.destination(c, in.Name); err != nil {
+	if _, err := s.destination(c, in.Name, "delete"); err != nil {
 		return nil, err
 	}
 	delete(s.st.Destinations, key(c.Account, c.Region, in.Name))

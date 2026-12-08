@@ -20,7 +20,8 @@ type qtag struct {
 	flat     bool
 	key, val string
 	omit     bool
-	empty    bool // an empty list is written as <Name/>, not left out
+	empty    bool // an empty list (or string) is written as <Name/>, not left out
+	double   bool // a whole number is written with .0, as a Java double is (5.0)
 }
 
 func tagOf(f reflect.StructField) qtag {
@@ -48,6 +49,8 @@ func tagOf(f reflect.StructField) qtag {
 				t.flat = true
 			case p == "empty":
 				t.empty = true
+			case p == "double":
+				t.double = true
 			case strings.HasPrefix(p, "key="):
 				t.key = p[4:]
 			case strings.HasPrefix(p, "val="):
@@ -285,6 +288,17 @@ func WriteXMLFields(b *strings.Builder, v reflect.Value) {
 	}
 }
 
+// emptyWritten marks a list that is written as <Name/> when it has no items (see Listed).
+type emptyWritten interface{ emptyWritten() }
+
+var emptyWrittenType = reflect.TypeOf((*emptyWritten)(nil)).Elem()
+
+// Listed is a list that a query response writes as <Name/> when empty, the way IAM does. It is for lists that sit
+// in a map value, where a `query:",empty"` field tag cannot reach.
+type Listed[T any] []T
+
+func (Listed[T]) emptyWritten() {}
+
 func writeXML(b *strings.Builder, name string, v reflect.Value, t qtag) {
 	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
 		if v.IsNil() {
@@ -309,7 +323,7 @@ func writeXML(b *strings.Builder, name string, v reflect.Value, t qtag) {
 		b.WriteString("</" + name + ">")
 	case reflect.Slice:
 		if v.Len() == 0 {
-			if t.empty {
+			if v.Type().Implements(emptyWrittenType) || t.empty {
 				b.WriteString("<" + name + "/>")
 			}
 			return
@@ -356,11 +370,15 @@ func writeXML(b *strings.Builder, name string, v reflect.Value, t qtag) {
 			b.WriteString("</" + name + ">")
 		}
 	case reflect.String:
-		if v.Len() > 0 {
+		if v.Len() > 0 || t.empty { // an empty string tagged query:",empty" is written as <Name></Name>
 			elem(b, name, v.String())
 		}
 	case reflect.Float32, reflect.Float64:
-		elem(b, name, strconv.FormatFloat(v.Float(), 'f', -1, 64))
+		str := strconv.FormatFloat(v.Float(), 'f', -1, 64)
+		if t.double && !strings.ContainsAny(str, ".IN") {
+			str += ".0"
+		}
+		elem(b, name, str)
 	default:
 		elem(b, name, fmt.Sprint(v.Interface()))
 	}

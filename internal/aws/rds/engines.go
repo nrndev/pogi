@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-
-	"github.com/nrndev/pogi/internal/core"
 )
 
 var sqlVersions = []string{"16.00.4185.3.v1", "15.00.4415.2.v1"}
@@ -77,13 +75,4 @@ func sqlQuote(s string) string { return strings.ReplaceAll(s, "'", "''") }
 func tsql(sa, batch string) []string {
 	return []string{"sh", "-c", `for i in $(seq 60); do /opt/mssql-tools18/bin/sqlcmd -C -b -S localhost -U sa -P "$1" -Q "$2" && exit; sleep 1; done; exit 1`,
 		"sh", sa, batch}
-}
-
-// describeGlobalClusters: pogi has no global clusters, but the DocumentDB and
-// Neptune Terraform resources look for the one a cluster is in.
-func (s *Service) describeGlobalClusters(c *core.Ctx, in *struct{ GlobalClusterIdentifier, Marker string }) (any, error) {
-	if in.GlobalClusterIdentifier != "" {
-		return nil, core.Errorf(404, "GlobalClusterNotFoundFault", "Global cluster %s not found.", in.GlobalClusterIdentifier)
-	}
-	return map[string]any{"GlobalClusters": []struct{}{}}, nil
 }

@@ -230,7 +230,7 @@ S3 bucket CORS, API Gateway and Lambda URLs still shape their responses, but onl
 
 ### `*.localhost` names
 
-With `hostname: aws.localhost`, S3 answers `<bucket>.aws.localhost`. `<api>.execute-api.localhost` and `<url-id>.lambda-url.localhost` reach API Gateway and Lambda URLs. `pogi env --hostname aws.localhost` prints matching variables, and `pogi doctor` says whether such names resolve on your machine.
+With `hostname: aws.localhost`, S3 answers `<bucket>.aws.localhost`. `<api>.execute-api.localhost` and `<url-id>.lambda-url.localhost` reach API Gateway and Lambda URLs. The regional domain name of an API Gateway custom domain is also an `execute-api.localhost` name (`d-<id>.execute-api.localhost`), and it serves the domain's base path mappings. `pogi env --hostname aws.localhost` prints matching variables, and `pogi doctor` says whether such names resolve on your machine.
 
 ### Partitions
 

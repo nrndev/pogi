@@ -7,9 +7,11 @@ package rds
 import (
 	"cmp"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -41,12 +43,20 @@ type state struct {
 	Snapshots map[string]*DBSnapshot    `json:"snapshots"`
 
 	ClusterSnapshots map[string]*DBClusterSnapshot `json:"clusterSnapshots"`
+	OptionGroups     map[string]*OptionGroup       `json:"optionGroups"`     // account/region/name (optgroups.go)
+	SecGroups        map[string]*DBSecurityGroup   `json:"secGroups"`        // catalog.go
+	Endpoints        map[string]*DBClusterEndpoint `json:"clusterEndpoints"` // clusters.go
+	Globals          map[string]*GlobalCluster     `json:"globalClusters"`
+	Subs             map[string]*EventSubscription `json:"eventSubscriptions"`
+	Events           []*Event                      `json:"events"`
+	Exports          map[string]*ExportTask        `json:"exportTasks"` // export.go
+	Proxies          map[string]*DBProxy           `json:"proxies"`     // proxies.go
 	SQL              map[string]*Server            `json:"dsqlServers"` // Aurora DSQL clusters' servers: account/region/id (dsql.go)
 }
 
 func newState() state {
 	return state{Instances: map[string]*DBInstance{}, Clusters: map[string]*DBCluster{}, Subnets: map[string]*DBSubnetGroup{},
-		Params: map[string]*ParamGroup{}, Snapshots: map[string]*DBSnapshot{}, ClusterSnapshots: map[string]*DBClusterSnapshot{}, SQL: map[string]*Server{}}
+		Params: map[string]*ParamGroup{}, Snapshots: map[string]*DBSnapshot{}, ClusterSnapshots: map[string]*DBClusterSnapshot{}, OptionGroups: map[string]*OptionGroup{}, SecGroups: map[string]*DBSecurityGroup{}, Endpoints: map[string]*DBClusterEndpoint{}, Globals: map[string]*GlobalCluster{}, Exports: map[string]*ExportTask{}, Proxies: map[string]*DBProxy{}, Subs: map[string]*EventSubscription{}, SQL: map[string]*Server{}}
 }
 
 // containers names the containers of the state.
@@ -99,7 +109,16 @@ var items = map[string]string{
 	"DBEngineVersions": "DBEngineVersion", "OrderableDBInstanceOptions": "OrderableDBInstanceOption", "TagList": "Tag",
 	"VpcSecurityGroups": "VpcSecurityGroupMembership", "Subnets": "Subnet", "OptionGroupMemberships": "OptionGroupMembership",
 	"DBClusterMembers": "DBClusterMember", "AvailabilityZones": "AvailabilityZone", "DBClusterSnapshots": "DBClusterSnapshot",
-	"DBSnapshotAttributes": "DBSnapshotAttribute", "AttributeValues": "AttributeValue",
+	"DBSnapshotAttributes": "DBSnapshotAttribute", "DBClusterSnapshotAttributes": "DBClusterSnapshotAttribute", "AttributeValues": "AttributeValue",
+	"OptionGroupsList": "OptionGroup", "Options": "Option", "OptionSettings": "OptionSetting", "OptionGroupOptions": "OptionGroupOption",
+	"OptionGroupOptionSettings": "OptionGroupOptionSetting", "DBSecurityGroupMemberships": "DBSecurityGroupMembership",
+	"DBSecurityGroups": "DBSecurityGroup", "EC2SecurityGroups": "EC2SecurityGroup", "IPRanges": "IPRange", "Events": "Event",
+	"EventCategories": "EventCategory", "EventCategoriesMapList": "EventCategoriesMap", "EventSubscriptionsList": "EventSubscription",
+	"SourceIdsList": "SourceId", "EventCategoriesList": "EventCategory", "Certificates": "Certificate", "AccountQuotas": "AccountQuota",
+	"PendingMaintenanceActions": "ResourcePendingMaintenanceActions", "DBRecommendations": "DBRecommendation", "DBMajorEngineVersions": "DBMajorEngineVersion", "AssociatedRoles": "DBInstanceRole", "DBClusterEndpoints": "DBClusterEndpoint",
+	"StaticMembers": "member", "ExportTasks": "ExportTask", "SupportedFeatureNames": "member", "DBProxies": "DBProxy", "TargetGroups": "DBProxyTargetGroup", "Targets": "DBProxyTarget", "DBProxyTargets": "DBProxyTarget", "DBProxyEndpoints": "DBProxyEndpoint", "Auth": "UserAuthConfigInfo", "SessionPinningFilters": "member", "VpcSecurityGroupIds": "member", "VpcSubnetIds": "member", "ExportOnly": "member", "ExcludedMembers": "member", "GlobalClusters": "GlobalClusterMember", "GlobalClusterMembers": "GlobalClusterMember", "ReadReplicaDBInstanceIdentifiers": "ReadReplicaDBInstanceIdentifier",
+	"Readers":                   "member",
+	"SupportedEngineLifecycles": "SupportedEngineLifecycle",
 }
 
 // New creates the RDS service.
@@ -110,54 +129,126 @@ func New(hub *core.Hub) *Service {
 		hub.PG = s.servePG
 	}
 	s.h = Lists(&core.RPC{XMLNS: "http://rds.amazonaws.com/doc/2014-10-31/", Ops: map[string]core.Handler{
-		"CreateDBInstance":                   core.H(s.createDBInstance),
-		"DescribeDBInstances":                core.H(s.describeDBInstances),
-		"ModifyDBInstance":                   core.H(s.modifyDBInstance),
-		"DeleteDBInstance":                   core.H(s.deleteDBInstance),
-		"RebootDBInstance":                   core.H(s.rebootDBInstance),
-		"StopDBInstance":                     core.H(s.stopDBInstance),
-		"StartDBInstance":                    core.H(s.startDBInstance),
-		"CreateDBCluster":                    core.H(s.createDBCluster),
-		"DescribeDBClusters":                 core.H(s.describeDBClusters),
-		"ModifyDBCluster":                    core.H(s.modifyDBCluster),
-		"DeleteDBCluster":                    core.H(s.deleteDBCluster),
-		"CreateDBSubnetGroup":                core.H(s.createDBSubnetGroup),
-		"DescribeDBSubnetGroups":             core.H(s.describeDBSubnetGroups),
-		"ModifyDBSubnetGroup":                core.H(s.modifyDBSubnetGroup),
-		"DeleteDBSubnetGroup":                core.H(s.deleteDBSubnetGroup),
-		"CreateDBParameterGroup":             core.H(s.createParamGroup),
-		"CreateDBClusterParameterGroup":      core.H(s.createParamGroup),
-		"DescribeDBParameterGroups":          core.H(s.describeParamGroups),
-		"DescribeDBClusterParameterGroups":   core.H(s.describeParamGroups),
-		"ModifyDBParameterGroup":             core.H(s.modifyParamGroup),
-		"ModifyDBClusterParameterGroup":      core.H(s.modifyParamGroup),
-		"ResetDBParameterGroup":              core.H(s.modifyParamGroup),
-		"ResetDBClusterParameterGroup":       core.H(s.modifyParamGroup),
-		"DeleteDBParameterGroup":             core.H(s.deleteParamGroup),
-		"DeleteDBClusterParameterGroup":      core.H(s.deleteParamGroup),
-		"DescribeDBParameters":               core.H(s.describeParameters),
-		"DescribeDBClusterParameters":        core.H(s.describeParameters),
-		"CreateDBSnapshot":                   core.H(s.createDBSnapshot),
-		"DescribeDBSnapshots":                core.H(s.describeDBSnapshots),
-		"DeleteDBSnapshot":                   core.H(s.deleteDBSnapshot),
-		"CopyDBSnapshot":                     core.H(s.copyDBSnapshot),
-		"ModifyDBSnapshot":                   core.H(s.modifyDBSnapshot),
-		"CreateDBClusterSnapshot":            core.H(s.createDBClusterSnapshot),
-		"DescribeDBClusterSnapshots":         core.H(s.describeDBClusterSnapshots),
-		"DeleteDBClusterSnapshot":            core.H(s.deleteDBClusterSnapshot),
-		"RestoreDBInstanceFromDBSnapshot":    core.H(s.restoreDBInstance),
-		"RestoreDBInstanceToPointInTime":     core.H(s.restoreDBInstance),
-		"RestoreDBClusterFromSnapshot":       core.H(s.restoreDBCluster),
-		"RestoreDBClusterToPointInTime":      core.H(s.restoreDBCluster),
-		"EnableHttpEndpoint":                 core.H(s.httpEndpoint),
-		"DisableHttpEndpoint":                core.H(s.httpEndpoint),
-		"DescribeDBSnapshotAttributes":       core.H(s.describeDBSnapshotAttributes),
-		"DescribeGlobalClusters":             core.H(s.describeGlobalClusters),
-		"DescribeDBEngineVersions":           core.H(s.describeDBEngineVersions),
-		"DescribeOrderableDBInstanceOptions": core.H(s.describeOrderable),
-		"AddTagsToResource":                  core.H(s.addTags),
-		"RemoveTagsFromResource":             core.H(s.removeTags),
-		"ListTagsForResource":                core.H(s.listTags),
+		"CreateDBInstance":                       core.H(s.createDBInstance),
+		"DescribeDBInstances":                    core.H(s.describeDBInstances),
+		"ModifyDBInstance":                       core.H(s.modifyDBInstance),
+		"DeleteDBInstance":                       core.H(s.deleteDBInstance),
+		"RebootDBInstance":                       core.H(s.rebootDBInstance),
+		"StopDBInstance":                         core.H(s.stopDBInstance),
+		"StartDBInstance":                        core.H(s.startDBInstance),
+		"CreateDBCluster":                        core.H(s.createDBCluster),
+		"DescribeDBClusters":                     core.H(s.describeDBClusters),
+		"ModifyDBCluster":                        core.H(s.modifyDBCluster),
+		"DeleteDBCluster":                        core.H(s.deleteDBCluster),
+		"CreateDBSubnetGroup":                    core.H(s.createDBSubnetGroup),
+		"DescribeDBSubnetGroups":                 core.H(s.describeDBSubnetGroups),
+		"ModifyDBSubnetGroup":                    core.H(s.modifyDBSubnetGroup),
+		"DeleteDBSubnetGroup":                    core.H(s.deleteDBSubnetGroup),
+		"CreateDBParameterGroup":                 core.H(s.createParamGroup),
+		"CreateDBClusterParameterGroup":          core.H(s.createParamGroup),
+		"DescribeDBParameterGroups":              core.H(s.describeParamGroups),
+		"DescribeDBClusterParameterGroups":       core.H(s.describeParamGroups),
+		"ModifyDBParameterGroup":                 core.H(s.modifyParamGroup),
+		"ModifyDBClusterParameterGroup":          core.H(s.modifyParamGroup),
+		"ResetDBParameterGroup":                  core.H(s.modifyParamGroup),
+		"ResetDBClusterParameterGroup":           core.H(s.modifyParamGroup),
+		"DeleteDBParameterGroup":                 core.H(s.deleteParamGroup),
+		"DeleteDBClusterParameterGroup":          core.H(s.deleteParamGroup),
+		"DescribeDBParameters":                   core.H(s.describeParameters),
+		"DescribeDBClusterParameters":            core.H(s.describeParameters),
+		"CreateDBSnapshot":                       core.H(s.createDBSnapshot),
+		"DescribeDBSnapshots":                    core.H(s.describeDBSnapshots),
+		"DeleteDBSnapshot":                       core.H(s.deleteDBSnapshot),
+		"CopyDBSnapshot":                         core.H(s.copyDBSnapshot),
+		"ModifyDBSnapshot":                       core.H(s.modifyDBSnapshot),
+		"CreateDBClusterSnapshot":                core.H(s.createDBClusterSnapshot),
+		"DescribeDBClusterSnapshots":             core.H(s.describeDBClusterSnapshots),
+		"DeleteDBClusterSnapshot":                core.H(s.deleteDBClusterSnapshot),
+		"RestoreDBInstanceFromDBSnapshot":        core.H(s.restoreDBInstance),
+		"RestoreDBInstanceToPointInTime":         core.H(s.restoreDBInstance),
+		"RestoreDBClusterFromSnapshot":           core.H(s.restoreDBCluster),
+		"RestoreDBClusterToPointInTime":          core.H(s.restoreDBCluster),
+		"EnableHttpEndpoint":                     core.H(s.httpEndpoint),
+		"DisableHttpEndpoint":                    core.H(s.httpEndpoint),
+		"DescribeDBSnapshotAttributes":           core.H(s.describeDBSnapshotAttributes),
+		"DescribeGlobalClusters":                 core.H(s.describeGlobalClusters),
+		"DescribeDBEngineVersions":               core.H(s.describeDBEngineVersions),
+		"DescribeOrderableDBInstanceOptions":     core.H(s.describeOrderable),
+		"CreateOptionGroup":                      core.H(s.createOptionGroup),
+		"CopyOptionGroup":                        core.H(s.copyOptionGroup),
+		"DescribeOptionGroups":                   core.H(s.describeOptionGroups),
+		"ModifyOptionGroup":                      core.H(s.modifyOptionGroup),
+		"DeleteOptionGroup":                      core.H(s.deleteOptionGroup),
+		"AddRoleToDBInstance":                    core.H(s.addRoleToInstance),
+		"RemoveRoleFromDBInstance":               core.H(s.addRoleToInstance),
+		"AddRoleToDBCluster":                     core.H(s.addRoleToCluster),
+		"RemoveRoleFromDBCluster":                core.H(s.addRoleToCluster),
+		"CreateDBClusterEndpoint":                core.H(s.createClusterEndpoint),
+		"ModifyDBClusterEndpoint":                core.H(s.modifyClusterEndpoint),
+		"DeleteDBClusterEndpoint":                core.H(s.deleteClusterEndpoint),
+		"DescribeDBClusterEndpoints":             core.H(s.describeClusterEndpoints),
+		"CreateGlobalCluster":                    core.H(s.createGlobalCluster),
+		"ModifyGlobalCluster":                    core.H(s.modifyGlobalCluster),
+		"DeleteGlobalCluster":                    core.H(s.deleteGlobalCluster),
+		"RemoveFromGlobalCluster":                core.H(s.removeFromGlobal),
+		"FailoverGlobalCluster":                  core.H(s.moveGlobalWriter),
+		"SwitchoverGlobalCluster":                core.H(s.moveGlobalWriter),
+		"FailoverDBCluster":                      core.H(s.failoverCluster),
+		"RebootDBCluster":                        core.H(s.rebootCluster),
+		"StartDBCluster":                         core.H(s.stopStartCluster),
+		"StopDBCluster":                          core.H(s.stopStartCluster),
+		"PromoteReadReplicaDBCluster":            core.H(s.promoteCluster),
+		"BacktrackDBCluster":                     core.H(s.backtrackCluster),
+		"DescribeDBClusterBacktracks":            core.H(s.backtrackCluster),
+		"ModifyCurrentDBClusterCapacity":         core.H(s.modifyCurrentCapacity),
+		"CreateDBInstanceReadReplica":            core.H(s.createReadReplica),
+		"PromoteReadReplica":                     core.H(s.promoteReplica),
+		"SwitchoverReadReplica":                  core.H(s.switchoverReplica),
+		"CreateDBProxy":                          core.H(s.createDBProxy),
+		"DescribeDBProxies":                      core.H(s.describeDBProxies),
+		"ModifyDBProxy":                          core.H(s.modifyDBProxy),
+		"DeleteDBProxy":                          core.H(s.deleteDBProxy),
+		"DescribeDBProxyTargetGroups":            core.H(s.describeTargetGroups),
+		"ModifyDBProxyTargetGroup":               core.H(s.modifyTargetGroup),
+		"DescribeDBProxyTargets":                 core.H(s.describeTargets),
+		"RegisterDBProxyTargets":                 core.H(s.registerTargets),
+		"DeregisterDBProxyTargets":               core.H(s.registerTargets),
+		"CreateDBProxyEndpoint":                  core.H(s.createProxyEndpoint),
+		"DescribeDBProxyEndpoints":               core.H(s.describeProxyEndpoints),
+		"ModifyDBProxyEndpoint":                  core.H(s.modifyProxyEndpoint),
+		"DeleteDBProxyEndpoint":                  core.H(s.deleteProxyEndpoint),
+		"CopyDBParameterGroup":                   core.H(s.copyParamGroup),
+		"CopyDBClusterParameterGroup":            core.H(s.copyParamGroup),
+		"CopyDBClusterSnapshot":                  core.H(s.copyClusterSnapshot),
+		"DescribeDBClusterSnapshotAttributes":    core.H(s.describeClusterSnapshotAttributes),
+		"StartExportTask":                        core.H(s.startExportTask),
+		"DescribeExportTasks":                    core.H(s.describeExportTasks),
+		"CancelExportTask":                       core.H(s.cancelExportTask),
+		"DescribeOptionGroupOptions":             core.H(s.describeOptionGroupOptions),
+		"CreateDBSecurityGroup":                  core.H(s.createDBSecurityGroup),
+		"DescribeDBSecurityGroups":               core.H(s.describeDBSecurityGroups),
+		"AuthorizeDBSecurityGroupIngress":        core.H(s.changeDBSecurityGroup),
+		"RevokeDBSecurityGroupIngress":           core.H(s.changeDBSecurityGroup),
+		"DeleteDBSecurityGroup":                  core.H(s.deleteDBSecurityGroup),
+		"DescribeEventCategories":                core.H(s.describeEventCategories),
+		"DescribeEvents":                         core.H(s.describeEvents),
+		"CreateEventSubscription":                core.H(s.createEventSubscription),
+		"DescribeEventSubscriptions":             core.H(s.describeEventSubscriptions),
+		"ModifyEventSubscription":                core.H(s.modifyEventSubscription),
+		"DeleteEventSubscription":                core.H(s.deleteEventSubscription),
+		"AddSourceIdentifierToSubscription":      core.H(s.changeSource),
+		"RemoveSourceIdentifierFromSubscription": core.H(s.changeSource),
+		"DescribeCertificates":                   core.H(s.describeCertificates),
+		"DescribeAccountAttributes":              core.H(s.describeAccountAttributes),
+		"DescribePendingMaintenanceActions":      core.H(s.describePendingMaintenanceActions),
+		"ApplyPendingMaintenanceAction":          core.H(s.applyPendingMaintenanceAction),
+		"DescribeEngineDefaultParameters":        core.H(s.describeEngineDefaults),
+		"DescribeEngineDefaultClusterParameters": core.H(s.describeEngineDefaults),
+		"DescribeDBMajorEngineVersions":          core.H(s.describeMajorEngineVersions),
+		"DescribeDBRecommendations":              core.H(s.describeRecommendations),
+		"AddTagsToResource":                      core.H(s.addTags),
+		"RemoveTagsFromResource":                 core.H(s.removeTags),
+		"ListTagsForResource":                    core.H(s.listTags),
 	}}, items)
 	return s
 }
@@ -172,53 +263,63 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.h.ServeH
 
 // DBInstance is a DB instance.
 type DBInstance struct {
-	DBInstanceIdentifier               string
-	DBInstanceClass                    string
-	Engine                             string
-	DBInstanceStatus                   string
-	MasterUsername                     string
-	DBName                             string    `json:",omitempty"`
-	Endpoint                           *Endpoint `json:",omitempty"`
-	AllocatedStorage                   int
-	InstanceCreateTime                 time.Time
-	PreferredBackupWindow              string
-	BackupRetentionPeriod              int
-	VpcSecurityGroups                  []VpcSecurityGroup
-	DBParameterGroups                  []ParameterGroupStatus
-	AvailabilityZone                   string
-	DBSubnetGroup                      *DBSubnetGroup `json:",omitempty"`
-	PreferredMaintenanceWindow         string
-	PendingModifiedValues              struct{}
-	MultiAZ                            bool
-	EngineVersion                      string
-	AutoMinorVersionUpgrade            bool
-	LicenseModel                       string
-	Iops                               int
-	OptionGroupMemberships             []OptionGroupMembership
-	PubliclyAccessible                 bool
-	StorageType                        string
-	DBClusterIdentifier                string `json:",omitempty"`
-	StorageEncrypted                   bool
-	KmsKeyId                           string `json:",omitempty"`
-	DbiResourceId                      string
-	CACertificateIdentifier            string
-	CopyTagsToSnapshot                 bool
-	MonitoringInterval                 int
-	MonitoringRoleArn                  string `json:",omitempty"`
-	DBInstanceArn                      string
-	IAMDatabaseAuthenticationEnabled   bool
-	PerformanceInsightsEnabled         bool
-	PerformanceInsightsRetentionPeriod int      `json:",omitempty"`
-	EngineLifecycleSupport             string   `json:",omitempty"`
-	MaxAllocatedStorage                int      `json:",omitempty"`
-	EnabledCloudwatchLogsExports       []string `json:",omitempty"`
-	DeletionProtection                 bool
-	TagList                            []Tag
-	NetworkType                        string
-	BackupTarget                       string
-	MasterUserSecret                   *MasterUserSecret `json:",omitempty"`
-	DBSubnetGroupName                  string            `json:",omitempty" query:"-"`
-	Pogi                               Server            `json:"pogi" query:"-"`
+	DBInstanceIdentifier                  string
+	DBInstanceClass                       string
+	Engine                                string
+	DBInstanceStatus                      string
+	MasterUsername                        string
+	DBName                                string    `json:",omitempty"`
+	Endpoint                              *Endpoint `json:",omitempty"`
+	AllocatedStorage                      int
+	InstanceCreateTime                    time.Time
+	PreferredBackupWindow                 string
+	BackupRetentionPeriod                 int
+	VpcSecurityGroups                     []VpcSecurityGroup     `query:",empty"`
+	DBParameterGroups                     []ParameterGroupStatus `query:",empty"`
+	AvailabilityZone                      string
+	DBSubnetGroup                         *DBSubnetGroup `json:",omitempty"`
+	PreferredMaintenanceWindow            string
+	PendingModifiedValues                 Pending
+	MultiAZ                               bool
+	EngineVersion                         string
+	AutoMinorVersionUpgrade               bool
+	LicenseModel                          string
+	Iops                                  int
+	OptionGroupMemberships                []OptionGroupMembership `query:",empty"`
+	PubliclyAccessible                    bool
+	StorageType                           string
+	DBClusterIdentifier                   string `json:",omitempty"`
+	StorageEncrypted                      bool
+	KmsKeyId                              string `json:",omitempty"`
+	DbiResourceId                         string
+	CACertificateIdentifier               string
+	CopyTagsToSnapshot                    bool
+	MonitoringInterval                    int
+	MonitoringRoleArn                     string `json:",omitempty"`
+	DBInstanceArn                         string
+	IAMDatabaseAuthenticationEnabled      bool
+	PerformanceInsightsEnabled            bool
+	PerformanceInsightsRetentionPeriod    int      `json:",omitempty"`
+	EngineLifecycleSupport                string   `json:",omitempty"`
+	MaxAllocatedStorage                   int      `json:",omitempty"`
+	EnabledCloudwatchLogsExports          []string `json:",omitempty" query:",empty"`
+	DeletionProtection                    bool
+	TagList                               []Tag `query:",empty"`
+	NetworkType                           string
+	BackupTarget                          string
+	MasterUserSecret                      *MasterUserSecret `json:",omitempty"`
+	DBSubnetGroupName                     string            `json:",omitempty" query:"-"`
+	AssociatedRoles                       []DBInstanceRole  `query:",empty"`
+	ReadReplicaSourceDBInstanceIdentifier string            `json:",omitempty"`
+	ReadReplicaDBInstanceIdentifiers      []string          `query:",empty"`
+	Pogi                                  Server            `json:"pogi" query:"-"`
+}
+
+// Pending holds the changes of ModifyDBInstance that wait for the maintenance window (ApplyImmediately false).
+type Pending struct {
+	DBInstanceClass  string `json:",omitempty"`
+	AllocatedStorage *int   `json:",omitempty"` // a pointer: 0 would be written
+	EngineVersion    string `json:",omitempty"`
 }
 
 // VpcSecurityGroup is a security group membership.
@@ -236,7 +337,7 @@ type MasterUserSecret struct{ SecretArn, SecretStatus, KmsKeyId string }
 // DBCluster is an Aurora (or Multi-AZ) DB cluster; it owns the container its instances share.
 type DBCluster struct {
 	AllocatedStorage                 int
-	AvailabilityZones                []string
+	AvailabilityZones                []string `query:",empty"`
 	BackupRetentionPeriod            int
 	DatabaseName                     string `json:",omitempty"`
 	DBClusterIdentifier              string
@@ -252,8 +353,8 @@ type DBCluster struct {
 	MasterUsername                   string
 	PreferredBackupWindow            string
 	PreferredMaintenanceWindow       string
-	DBClusterMembers                 []DBClusterMember `json:",omitempty"`
-	VpcSecurityGroups                []VpcSecurityGroup
+	DBClusterMembers                 []DBClusterMember  `json:",omitempty" query:",empty"`
+	VpcSecurityGroups                []VpcSecurityGroup `query:",empty"`
 	HostedZoneId                     string
 	StorageEncrypted                 bool
 	KmsKeyId                         string `json:",omitempty"`
@@ -261,19 +362,23 @@ type DBCluster struct {
 	DBClusterArn                     string
 	IAMDatabaseAuthenticationEnabled bool
 	ClusterCreateTime                time.Time
-	EnabledCloudwatchLogsExports     []string `json:",omitempty"`
+	EnabledCloudwatchLogsExports     []string `json:",omitempty" query:",empty"`
 	EngineMode                       string
 	DeletionProtection               bool
 	HttpEndpointEnabled              bool
 	CopyTagsToSnapshot               bool
 	CrossAccountClone                bool
-	TagList                          []Tag
+	TagList                          []Tag             `query:",empty"`
 	MasterUserSecret                 *MasterUserSecret `json:",omitempty"`
 	ServerlessV2ScalingConfiguration *ScalingV2        `json:",omitempty"`
 	NetworkType                      string
 	StorageType                      string
-	DBClusterInstanceClass           string `json:",omitempty"`
-	Pogi                             Server `json:"pogi" query:"-"`
+	DBClusterInstanceClass           string          `json:",omitempty"`
+	AssociatedRoles                  []DBClusterRole `query:",empty"`
+	ReplicationSourceIdentifier      string          `json:",omitempty"`
+	GlobalClusterIdentifier          string          `json:",omitempty" query:"-"`
+	Writer                           string          `json:",omitempty" query:"-"`
+	Pogi                             Server          `json:"pogi" query:"-"`
 }
 
 // DBClusterMember is an instance of a cluster.
@@ -293,10 +398,10 @@ type DBSubnetGroup struct {
 	DBSubnetGroupDescription string
 	VpcId                    string
 	SubnetGroupStatus        string
-	Subnets                  []Subnet
+	Subnets                  []Subnet `query:",empty"`
 	DBSubnetGroupArn         string
-	SupportedNetworkTypes    []string
-	Tags                     []Tag `json:",omitempty" query:"-"`
+	SupportedNetworkTypes    []string `query:",empty"`
+	Tags                     []Tag    `json:",omitempty" query:"-"`
 }
 
 // ParamGroup is a DB parameter group, or a DB cluster parameter group.
@@ -350,7 +455,7 @@ type DBSnapshot struct {
 	KmsKeyId                   string `json:",omitempty"`
 	DBSnapshotArn              string
 	DbiResourceId              string
-	TagList                    []Tag
+	TagList                    []Tag `query:",empty"`
 	OriginalSnapshotCreateTime time.Time
 	SnapshotTarget             string
 	SourceDBSnapshotIdentifier string   `json:",omitempty"` // a copy: the ARN it was copied from
@@ -384,13 +489,16 @@ func ident(s string) string {
 	return strings.ToLower(s)
 }
 
-func each[T, U any](in []T, f func(T) U) []U {
-	out := make([]U, len(in))
+func each[T, U any](in []T, f func(T) U) core.Listed[U] {
+	out := make(core.Listed[U], len(in))
 	for i, v := range in {
 		out[i] = f(v)
 	}
 	return out
 }
+
+// L marks a list that an empty answer still writes as <Name/>.
+func L[T any](s []T) core.Listed[T] { return s }
 
 func set[T any](dst *T, src *T) {
 	if src != nil {
@@ -521,24 +629,74 @@ func alter(engine, user, old, pw string) []string {
 	return []string{"env", "MYSQL_PWD=" + old, cli, "-uroot", "-e", sql}
 }
 
-func checkPassword(pw string) error {
+func checkPassword(engine, pw string) error {
 	switch {
 	case len(pw) < 8:
 		return invalid("The parameter MasterUserPassword is not a valid password because it is shorter than 8 characters.")
+	case len(pw) > maxPassword(engine):
+		return invalid("The parameter MasterUserPassword is not a valid password because it is longer than %d characters.", maxPassword(engine))
 	case strings.ContainsAny(pw, `/@" `):
 		return invalid(`The parameter MasterUserPassword is not a valid password. Only printable ASCII characters besides '/', '@', '"', ' ' may be used.`)
 	}
 	return nil
 }
 
-var userRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{0,62}$`)
+var userRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*$`)
 
-func checkMaster(user, pw string, managed bool) error {
+// maxPassword and maxUser are the longest master password and master user name an engine takes.
+func maxPassword(engine string) int {
+	switch {
+	case strings.HasPrefix(engine, "mysql"), strings.HasPrefix(engine, "mariadb"), strings.HasPrefix(engine, "aurora-mysql"):
+		return 41
+	case strings.HasPrefix(engine, "oracle"):
+		return 30
+	}
+	return 128
+}
+
+func maxUser(engine string) int {
+	switch {
+	case strings.HasPrefix(engine, "mysql"), strings.HasPrefix(engine, "mariadb"), strings.HasPrefix(engine, "aurora-mysql"):
+		return 16
+	case strings.HasPrefix(engine, "oracle"):
+		return 30
+	case strings.HasPrefix(engine, "sqlserver"):
+		return 128
+	}
+	return 63
+}
+
+// classRe matches the instance classes RDS has; pogi takes any size of them.
+var classRe = regexp.MustCompile(`^db\.(t2|t3|t4g|m4|m5|m5d|m6g|m6gd|m6i|m6id|m7g|m7i|m8g|r4|r5|r5b|r5d|r6g|r6gd|r6i|r6id|r7g|r7i|r8g|x1|x1e|x2g|x2idn|x2iedn|x2iezn|z1d)\.(micro|small|medium|large|\d*xlarge)$|^db\.serverless$`)
+
+// checkStorage checks the storage type and size of a new instance (Aurora instances have no storage of their own).
+func checkStorage(engine, typ string, size int, member bool) error {
+	if member || aurora(engine) {
+		return nil
+	}
+	min := map[string]int{"": 5, "gp2": 5, "gp3": 20, "io1": 100, "io2": 100, "standard": 5}
+	lo, ok := min[typ]
+	switch {
+	case !ok:
+		return core.Errorf(400, "StorageTypeNotSupported", "Invalid storage type: %s", typ)
+	case typ == "standard":
+		return combo("Invalid storage type: standard; magnetic storage is deprecated and cannot be used for new DB instances.")
+	case size != 0 && size < lo:
+		return combo("Invalid storage size for engine name %s and storage type %s: %d", engine, cmp.Or(typ, "gp2"), size)
+	}
+	return nil
+}
+
+var reserved = map[string]bool{"rdsadmin": true}
+
+func checkMaster(engine, user, pw string, managed bool) error {
 	switch {
 	case user == "":
 		return invalid("The parameter MasterUsername must be provided and must not be blank.")
-	case !userRe.MatchString(user): // it also lands in SQL inside the container
-		return invalid("MasterUsername must be 1 to 63 letters, digits or underscores and start with a letter.")
+	case !userRe.MatchString(user) || len(user) > maxUser(engine): // it also lands in SQL inside the container
+		return invalid("Invalid master user name")
+	case reserved[strings.ToLower(user)]:
+		return invalid("MasterUsername %s cannot be used as it is a reserved word used by the engine", user)
 	case managed && pw != "":
 		return combo("You can't specify MasterUserPassword when ManageMasterUserPassword is turned on.")
 	case managed:
@@ -546,7 +704,7 @@ func checkMaster(user, pw string, managed bool) error {
 	case pw == "":
 		return invalid("The parameter MasterUserPassword must be provided and must not be blank.")
 	}
-	return checkPassword(pw)
+	return checkPassword(engine, pw)
 }
 
 func newPassword() string { return core.RandString(28, core.AlphaNum) }
@@ -655,7 +813,7 @@ func (s *Service) subnetGroup(c *core.Ctx, name string) (*DBSubnetGroup, error) 
 			Subnets: Subnets(c.Region, []string{"subnet-0a1b2c3d", "subnet-1a2b3c4d", "subnet-2a3b4c5d"}), DBSubnetGroupArn: c.ARN("rds", "subgrp:default"),
 			SupportedNetworkTypes: []string{"IPV4"}}, nil
 	}
-	return nil, core.Errorf(404, "DBSubnetGroupNotFoundFault", "DBSubnetGroup %s not found.", name)
+	return nil, core.Errorf(404, "DBSubnetGroupNotFoundFault", "DB Subnet group '%s' not found.", name)
 }
 
 func pgKey(c *core.Ctx, name string, cluster bool) string {
@@ -734,7 +892,7 @@ func (s *Service) clusterView(c *core.Ctx, cl *DBCluster) *DBCluster {
 		return cmp.Or(a.InstanceCreateTime.Compare(b.InstanceCreateTime), strings.Compare(a.DBInstanceIdentifier, b.DBInstanceIdentifier))
 	})
 	for n, i := range ms {
-		v.DBClusterMembers = append(v.DBClusterMembers, DBClusterMember{i.DBInstanceIdentifier, n == 0, "in-sync", 1})
+		v.DBClusterMembers = append(v.DBClusterMembers, DBClusterMember{i.DBInstanceIdentifier, i.DBInstanceIdentifier == cl.Writer || cl.Writer == "" && n == 0, "in-sync", 1})
 	}
 	return v
 }
@@ -745,6 +903,7 @@ type createInstanceInput struct {
 	DBInstanceIdentifier, DBInstanceClass, Engine, EngineVersion, DBName       string
 	MasterUsername, MasterUserPassword, DBClusterIdentifier                    string
 	DBSubnetGroupName, DBParameterGroupName, AvailabilityZone, StorageType     string
+	OptionGroupName                                                            string
 	PreferredBackupWindow, PreferredMaintenanceWindow, CACertificateIdentifier string
 	KmsKeyId, NetworkType, MonitoringRoleArn, EngineLifecycleSupport           string
 	Port, AllocatedStorage, Iops, MonitoringInterval                           int
@@ -765,15 +924,18 @@ func (s *Service) createDBInstance(c *core.Ctx, in *createInstanceInput) (any, e
 	case err != nil:
 		return nil, err
 	case !known:
-		return nil, invalid("Invalid DB engine: %s", in.Engine)
-	case !strings.HasPrefix(in.DBInstanceClass, "db."):
+		return nil, invalid("Invalid DB engine")
+	case !classRe.MatchString(in.DBInstanceClass):
 		return nil, invalid("Invalid DB Instance class: %s", in.DBInstanceClass)
 	case aurora(in.Engine) != (in.DBClusterIdentifier != ""):
 		return nil, combo("DBClusterIdentifier is required for Aurora DB instances and not allowed for other engines.")
 	}
+	if err := checkStorage(in.Engine, in.StorageType, in.AllocatedStorage, in.DBClusterIdentifier != ""); err != nil {
+		return nil, err
+	}
 	pw, managed := in.MasterUserPassword, in.ManageMasterUserPassword && !aurora(in.Engine)
 	if !aurora(in.Engine) {
-		if err := checkMaster(in.MasterUsername, pw, managed); err != nil {
+		if err := checkMaster(in.Engine, in.MasterUsername, pw, managed); err != nil {
 			return nil, err
 		}
 		if managed {
@@ -811,16 +973,30 @@ func (s *Service) addInstance(c *core.Ctx, id string, in *createInstanceInput, p
 		}
 		ver, user, db = cl.EngineVersion, cl.MasterUsername, cl.DatabaseName
 	}
-	if in.DBSubnetGroupName != "" {
-		if _, err := s.subnetGroup(c, in.DBSubnetGroupName); err != nil {
+	if in.DBSubnetGroupName != "" || in.AvailabilityZone != "" {
+		g, err := s.subnetGroup(c, cmp.Or(in.DBSubnetGroupName, "default"))
+		if err != nil {
 			return nil, err
 		}
+		if err := checkZone(in.DBInstanceClass, in.AvailabilityZone, g); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.checkSecurityGroups(c, in.VpcSecurityGroupIds); err != nil {
+		return nil, err
 	}
 	pg, err := s.paramGroupFor(c, cmp.Or(in.DBParameterGroupName, "default."+family(in.Engine, ver)), in.Engine, ver, false)
 	if err != nil {
 		return nil, err
 	}
 	og := "default:" + in.Engine + "-" + strings.ReplaceAll(major(in.Engine, ver), ".", "-")
+	if in.OptionGroupName != "" {
+		g, err := s.optionGroup(c, in.OptionGroupName)
+		if err != nil {
+			return nil, err
+		}
+		og = g.OptionGroupName
+	}
 	i := &DBInstance{
 		DBInstanceIdentifier: id, DBInstanceClass: in.DBInstanceClass, Engine: in.Engine, EngineVersion: ver, MasterUsername: user, DBName: db,
 		AllocatedStorage: cmp.Or(in.AllocatedStorage, 20), InstanceCreateTime: time.Now().UTC(),
@@ -848,6 +1024,7 @@ func (s *Service) addInstance(c *core.Ctx, id string, in *createInstanceInput, p
 		i.KmsKeyId = cmp.Or(in.KmsKeyId, c.ARN("kms", "key/"+core.UUID()))
 	}
 	s.st.Instances[key(c, id)] = i
+	s.note("db-instance", id, i.DBInstanceArn, "DB instance created", "creation")
 	if in.DBClusterIdentifier != "" {
 		i.AllocatedStorage, i.StorageType = 1, "aurora"
 		return i, nil
@@ -921,14 +1098,11 @@ type modifyInstanceInput struct {
 	EnablePerformanceInsights                                                                         *bool
 	VpcSecurityGroupIds                                                                               []string
 	CloudwatchLogsExportConfiguration                                                                 *logExports
+	Engine, OptionGroupName                                                                           string
+	ApplyImmediately, AllowMajorVersionUpgrade                                                        bool
 }
 
 func (s *Service) modifyDBInstance(c *core.Ctx, in *modifyInstanceInput) (any, error) {
-	if in.MasterUserPassword != "" {
-		if err := checkPassword(in.MasterUserPassword); err != nil {
-			return nil, err
-		}
-	}
 	manage, unmanage := in.ManageMasterUserPassword != nil && *in.ManageMasterUserPassword, in.ManageMasterUserPassword != nil && !*in.ManageMasterUserPassword
 	switch {
 	case manage && in.MasterUserPassword != "":
@@ -938,6 +1112,9 @@ func (s *Service) modifyDBInstance(c *core.Ctx, in *modifyInstanceInput) (any, e
 	}
 	s.mu.Lock()
 	i, err := s.instance(c, in.DBInstanceIdentifier)
+	if err == nil && in.MasterUserPassword != "" {
+		err = checkPassword(i.Engine, in.MasterUserPassword)
+	}
 	if err == nil {
 		err = s.checkModify(c, i, in)
 	}
@@ -950,11 +1127,27 @@ func (s *Service) modifyDBInstance(c *core.Ctx, in *modifyInstanceInput) (any, e
 		i.DBInstanceIdentifier, i.DBInstanceArn = nid, c.ARN("rds", "db:"+nid)
 		s.st.Instances[key(c, nid)] = i
 	}
-	i.DBInstanceClass = cmp.Or(in.DBInstanceClass, i.DBInstanceClass)
-	if in.EngineVersion != "" { // the image changes on the next fresh container only
-		i.EngineVersion = version(i.Engine, in.EngineVersion)
+	// Class, storage and engine version are applied at once with ApplyImmediately, else they wait in
+	// PendingModifiedValues (asking for the current value withdraws a waiting one).
+	// ponytail: pogi has no maintenance window, so a pending change stays until ApplyImmediately is sent.
+	if in.DBInstanceClass != "" {
+		i.DBInstanceClass, i.PendingModifiedValues.DBInstanceClass = pend(in.ApplyImmediately, i.DBInstanceClass, in.DBInstanceClass, "")
 	}
-	i.AllocatedStorage, i.Iops = cmp.Or(in.AllocatedStorage, i.AllocatedStorage), cmp.Or(in.Iops, i.Iops)
+	if in.AllocatedStorage != 0 {
+		var waiting int
+		i.AllocatedStorage, waiting = pend(in.ApplyImmediately, i.AllocatedStorage, in.AllocatedStorage, 0)
+		i.PendingModifiedValues.AllocatedStorage = nil
+		if waiting != 0 {
+			i.PendingModifiedValues.AllocatedStorage = &waiting
+		}
+	}
+	if in.EngineVersion != "" { // the image changes on the next fresh container only
+		i.EngineVersion, i.PendingModifiedValues.EngineVersion = pend(in.ApplyImmediately, i.EngineVersion, version(i.Engine, in.EngineVersion), "")
+	}
+	if in.OptionGroupName != "" {
+		i.OptionGroupMemberships = []OptionGroupMembership{{strings.ToLower(in.OptionGroupName), "in-sync"}}
+	}
+	i.Iops = cmp.Or(in.Iops, i.Iops)
 	i.StorageType, i.NetworkType = cmp.Or(in.StorageType, i.StorageType), cmp.Or(in.NetworkType, i.NetworkType)
 	i.PreferredBackupWindow = cmp.Or(in.PreferredBackupWindow, i.PreferredBackupWindow)
 	i.PreferredMaintenanceWindow = cmp.Or(in.PreferredMaintenanceWindow, i.PreferredMaintenanceWindow)
@@ -1035,7 +1228,87 @@ func (s *Service) checkModify(c *core.Ctx, i *DBInstance, in *modifyInstanceInpu
 			return err
 		}
 	}
+	if in.OptionGroupName != "" {
+		if _, err := s.optionGroup(c, in.OptionGroupName); err != nil {
+			return err
+		}
+	}
+	if err := s.checkSecurityGroups(c, in.VpcSecurityGroupIds); err != nil {
+		return err
+	}
+	switch {
+	case in.Engine != "" && in.Engine != i.Engine:
+		return combo("Modification of database from engine %s to engine %s is not supported.", i.Engine, in.Engine)
+	case in.AllocatedStorage != 0 && in.AllocatedStorage < i.AllocatedStorage && i.DBClusterIdentifier == "":
+		return combo("Invalid storage size for engine name %s and storage type %s: %d", i.Engine, i.StorageType, in.AllocatedStorage)
+	case in.EngineVersion != "":
+		to := version(i.Engine, in.EngineVersion)
+		switch {
+		case versionLess(to, i.EngineVersion):
+			return combo("Cannot upgrade %s from %s to %s", i.Engine, i.EngineVersion, to)
+		case major(i.Engine, to) != major(i.Engine, i.EngineVersion) && !in.AllowMajorVersionUpgrade:
+			return invalid("The AllowMajorVersionUpgrade flag must be present when upgrading to a new major version.")
+		}
+	}
 	return nil
+}
+
+// checkZone refuses an Availability Zone that the subnet group does not cover.
+func checkZone(class, zone string, g *DBSubnetGroup) error {
+	var zones []string
+	for _, sn := range g.Subnets {
+		zones = append(zones, sn.SubnetAvailabilityZone.Name)
+	}
+	if zone == "" || slices.Contains(zones, zone) {
+		return nil
+	}
+	slices.Sort(zones)
+	return core.Errorf(400, "InvalidVPCNetworkStateFault", "You can't create a %s database instance because there are no subnets with available IP addresses in the specified "+
+		"Availability Zone %s. Create a new subnet in %s and target that Availability Zone again, or retry the launch with no availability zone, "+
+		"or choose from these Availability Zones: %s.", class, zone, zone, strings.Join(zones, ", "))
+}
+
+// checkSecurityGroups asks pogi's EC2 whether the security groups exist; without EC2 there is nothing to check against.
+func (s *Service) checkSecurityGroups(c *core.Ctx, ids []string) error {
+	if len(ids) == 0 || s.hub == nil || s.hub.Service("ec2") == nil {
+		return nil
+	}
+	for _, id := range ids {
+		form := url.Values{"Action": {"DescribeSecurityGroups"}, "Version": {"2016-11-15"}, "GroupId.1": {id}}
+		code, _, _ := s.hub.Do(c.Account, c.Region, "ec2", http.MethodPost, "/",
+			http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, []byte(form.Encode()))
+		if code != http.StatusOK {
+			return invalid("Invalid security group , groupId= %s, groupName=.", id)
+		}
+	}
+	return nil
+}
+
+// pend is the live and the pending value after a change of a deferred attribute.
+func pend[T comparable](now bool, live, want, none T) (T, T) {
+	switch {
+	case now:
+		return want, none
+	case want == live:
+		return live, none
+	}
+	return live, want
+}
+
+// versionLess says whether engine version a is older than b, comparing the numbers of the dotted parts.
+func versionLess(a, b string) bool {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(pa) && i < len(pb); i++ {
+		x, e1 := strconv.Atoi(pa[i])
+		y, e2 := strconv.Atoi(pb[i])
+		if e1 != nil || e2 != nil {
+			return false
+		}
+		if x != y {
+			return x < y
+		}
+	}
+	return false
 }
 
 type deleteInput struct {
@@ -1063,6 +1336,7 @@ func (s *Service) deleteDBInstance(c *core.Ctx, in *deleteInput) (any, error) {
 	v, old := s.view(c, i), i.MasterUserSecret
 	v.DBInstanceStatus = "deleting"
 	delete(s.st.Instances, key(c, i.DBInstanceIdentifier))
+	s.note("db-instance", i.DBInstanceIdentifier, i.DBInstanceArn, "DB instance deleted", "deletion")
 	s.gone(&i.Pogi)
 	if i.Pogi.Container != "" {
 		s.box.Remove(i.Pogi.Container)
@@ -1112,12 +1386,18 @@ func (s *Service) startDBInstance(c *core.Ctx, in *instanceInput) (any, error) {
 	return map[string]any{"DBInstance": s.view(c, i)}, nil
 }
 
-func (s *Service) rebootDBInstance(c *core.Ctx, in *instanceInput) (any, error) {
+func (s *Service) rebootDBInstance(c *core.Ctx, in *struct {
+	DBInstanceIdentifier string
+	ForceFailover        bool
+}) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	i, err := s.instance(c, in.DBInstanceIdentifier)
 	if err != nil {
 		return nil, err
+	}
+	if in.ForceFailover && !i.MultiAZ && i.DBClusterIdentifier == "" {
+		return nil, invalid("ForceFailover cannot be specified since the instance is not configured for either MultiAZ or High Availability")
 	}
 	srv, sp := &i.Pogi, i.spec
 	if cl := s.st.Clusters[key(c, i.DBClusterIdentifier)]; cl != nil { // Aurora instances share the cluster's server
@@ -1138,7 +1418,7 @@ func (s *Service) rebootDBInstance(c *core.Ctx, in *instanceInput) (any, error) 
 type createClusterInput struct {
 	DBClusterIdentifier, Engine, EngineVersion, EngineMode, DatabaseName, MasterUsername, MasterUserPassword   string
 	DBClusterParameterGroupName, DBSubnetGroupName, KmsKeyId, StorageType, NetworkType, DBClusterInstanceClass string
-	PreferredBackupWindow, PreferredMaintenanceWindow                                                          string
+	PreferredBackupWindow, PreferredMaintenanceWindow, GlobalClusterIdentifier, ReplicationSourceIdentifier    string
 	Port, AllocatedStorage                                                                                     int
 	BackupRetentionPeriod                                                                                      *int
 	ManageMasterUserPassword, StorageEncrypted, DeletionProtection, CopyTagsToSnapshot                         bool
@@ -1157,7 +1437,16 @@ func (s *Service) createDBCluster(c *core.Ctx, in *createClusterInput) (any, err
 	case !known || in.Engine == "mariadb" || strings.HasPrefix(in.Engine, "sqlserver"):
 		return nil, invalid("Invalid DB engine: %s", in.Engine)
 	}
-	if err := checkMaster(in.MasterUsername, in.MasterUserPassword, in.ManageMasterUserPassword); err != nil && in.Engine != "neptune" { // Neptune has no master user
+	if err := checkMaster(in.Engine, in.MasterUsername, in.MasterUserPassword, in.ManageMasterUserPassword); err != nil && in.Engine != "neptune" { // Neptune has no master user
+		return nil, err
+	}
+	if in.EngineMode == "serverless" { // Aurora Serverless v1 is closed to new clusters
+		return nil, invalid("The engine mode serverless you requested is currently unavailable.")
+	}
+	if p := in.BackupRetentionPeriod; p != nil && (*p < 1 || *p > 35) {
+		return nil, invalid("Invalid backup retention period: %d. Retention period must be between 1 and 35.", *p)
+	}
+	if err := s.checkSecurityGroups(c, in.VpcSecurityGroupIds); err != nil {
 		return nil, err
 	}
 	pw := in.MasterUserPassword
@@ -1220,6 +1509,12 @@ func (s *Service) addCluster(c *core.Ctx, id string, in *createClusterInput, pw 
 		cl.StorageType = in.StorageType
 	}
 	cl.Pogi.Password = pw
+	cl.ReplicationSourceIdentifier = in.ReplicationSourceIdentifier
+	if in.GlobalClusterIdentifier != "" {
+		if err := s.joinGlobal(c, cl, in.GlobalClusterIdentifier); err != nil {
+			return nil, err
+		}
+	}
 	s.st.Clusters[key(c, id)] = cl
 	want := s.front(&cl.Pogi, cl.Engine, in.Port, cl.IAMDatabaseAuthenticationEnabled, docker)
 	s.box.Serve(&cl.Pogi, c.Account, c.Region, id, want, port, cl.spec, docker)
@@ -1266,7 +1561,7 @@ type modifyClusterInput struct {
 
 func (s *Service) modifyDBCluster(c *core.Ctx, in *modifyClusterInput) (any, error) {
 	if in.MasterUserPassword != "" {
-		if err := checkPassword(in.MasterUserPassword); err != nil {
+		if err := checkPassword("", in.MasterUserPassword); err != nil { // ponytail: the engine's longer limits are not checked here
 			return nil, err
 		}
 	}
@@ -1303,9 +1598,13 @@ func (s *Service) modifyDBCluster(c *core.Ctx, in *modifyClusterInput) (any, err
 				i.DBClusterIdentifier = nid
 			}
 		}
+		s.leaveGlobal(c, cl)
 		delete(s.st.Clusters, key(c, cl.DBClusterIdentifier))
 		cl.DBClusterIdentifier, cl.DBClusterArn = nid, c.ARN("rds", "cluster:"+nid)
 		s.st.Clusters[key(c, nid)] = cl
+		if g := s.st.Globals[key(c, cl.GlobalClusterIdentifier)]; g != nil { // keep the cluster in its global cluster under the new ARN
+			g.GlobalClusterMembers = append(g.GlobalClusterMembers, GlobalClusterMember{DBClusterArn: cl.DBClusterArn, GlobalWriteForwardingStatus: "disabled"})
+		}
 	}
 	if in.EngineVersion != "" {
 		cl.EngineVersion = version(cl.Engine, in.EngineVersion)
@@ -1367,6 +1666,7 @@ func (s *Service) deleteDBCluster(c *core.Ctx, in *deleteInput) (any, error) {
 	}
 	v, old := s.clusterView(c, cl), cl.MasterUserSecret
 	v.Status = "deleting"
+	s.leaveGlobal(c, cl)
 	delete(s.st.Clusters, key(c, cl.DBClusterIdentifier))
 	s.gone(&cl.Pogi)
 	if cl.Pogi.Container != "" {
@@ -1391,18 +1691,64 @@ func (s *Service) createDBSubnetGroup(c *core.Ctx, in *subnetGroupInput) (any, e
 	case name == "" || name == "default":
 		return nil, invalid("DBSubnetGroupName must be given and must not be default.")
 	case len(in.SubnetIds) == 0:
-		return nil, invalid("The parameter SubnetIds must be provided.")
+		return nil, core.Errorf(400, "InvalidSubnet", "Subnet IDs are required.")
+	}
+	vpc, subs, err := s.subnetsOf(c, in.SubnetIds)
+	if err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.st.Subnets[key(c, name)] != nil {
 		return nil, core.Errorf(400, "DBSubnetGroupAlreadyExists", "The DB subnet group '%s' already exists.", name)
 	}
-	g := &DBSubnetGroup{DBSubnetGroupName: name, DBSubnetGroupDescription: in.DBSubnetGroupDescription, VpcId: DefaultVPC,
-		SubnetGroupStatus: "Complete", Subnets: Subnets(c.Region, in.SubnetIds), DBSubnetGroupArn: c.ARN("rds", "subgrp:"+name),
+	g := &DBSubnetGroup{DBSubnetGroupName: name, DBSubnetGroupDescription: in.DBSubnetGroupDescription, VpcId: vpc,
+		SubnetGroupStatus: "Complete", Subnets: subs, DBSubnetGroupArn: c.ARN("rds", "subgrp:"+name),
 		SupportedNetworkTypes: []string{"IPV4"}, Tags: AddTags(nil, in.Tags)}
 	s.st.Subnets[key(c, name)] = g
 	return map[string]any{"DBSubnetGroup": Clone(g)}, nil
+}
+
+// subnetInfo asks pogi's EC2 for a subnet's VPC and zone; ok is false for a subnet it does not know.
+func (s *Service) subnetInfo(c *core.Ctx, id string) (vpc, az string, ok bool) {
+	if s.hub == nil || s.hub.Service("ec2") == nil {
+		return "", "", false
+	}
+	form := url.Values{"Action": {"DescribeSubnets"}, "Version": {"2016-11-15"}, "SubnetId.1": {id}}
+	code, _, body := s.hub.Do(c.Account, c.Region, "ec2", http.MethodPost, "/",
+		http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, []byte(form.Encode()))
+	var got struct {
+		Subnets []struct {
+			VPC string `xml:"vpcId"`
+			AZ  string `xml:"availabilityZone"`
+		} `xml:"subnetSet>item"`
+	}
+	if code != http.StatusOK || xml.Unmarshal(body, &got) != nil || len(got.Subnets) != 1 {
+		return "", "", false
+	}
+	return got.Subnets[0].VPC, got.Subnets[0].AZ, true
+}
+
+// subnetsOf describes the subnets of a group. A subnet that pogi's EC2 knows gives its VPC and zone; one it does
+// not know (a made-up ID in a template) gets a default VPC and a zone by position. A group must cover 2 zones.
+func (s *Service) subnetsOf(c *core.Ctx, ids []string) (string, []Subnet, error) {
+	subs, vpc := Subnets(c.Region, ids), ""
+	for i, id := range ids {
+		if v, az, ok := s.subnetInfo(c, id); ok {
+			subs[i].SubnetAvailabilityZone.Name = az
+			vpc = cmp.Or(vpc, v)
+		}
+	}
+	zones := map[string]bool{}
+	for _, sn := range subs {
+		zones[sn.SubnetAvailabilityZone.Name] = true
+	}
+	if len(zones) < 2 {
+		return "", nil, core.Errorf(400, "DBSubnetGroupDoesNotCoverEnoughAZs",
+			"The DB subnet group doesn't meet Availability Zone (AZ) coverage requirement. Current AZ coverage: %s. Add subnets to cover at least 2 AZs.",
+			strings.Join(core.SortedKeys(zones), ","))
+	}
+	return cmp.Or(vpc, DefaultVPC), subs, nil
 }
 
 func (s *Service) describeDBSubnetGroups(c *core.Ctx, in *describeInput) (any, error) {
@@ -1431,12 +1777,16 @@ func (s *Service) modifyDBSubnetGroup(c *core.Ctx, in *subnetGroupInput) (any, e
 	defer s.mu.Unlock()
 	g := s.st.Subnets[key(c, strings.ToLower(in.DBSubnetGroupName))]
 	if g == nil {
-		return nil, core.Errorf(404, "DBSubnetGroupNotFoundFault", "DBSubnetGroup %s not found.", in.DBSubnetGroupName)
+		return nil, core.Errorf(404, "DBSubnetGroupNotFoundFault", "DB subnet group '%s' does not exist.", in.DBSubnetGroupName)
+	}
+	if len(in.SubnetIds) > 0 {
+		vpc, subs, err := s.subnetsOf(c, in.SubnetIds)
+		if err != nil {
+			return nil, err
+		}
+		g.VpcId, g.Subnets = vpc, subs
 	}
 	g.DBSubnetGroupDescription = cmp.Or(in.DBSubnetGroupDescription, g.DBSubnetGroupDescription)
-	if len(in.SubnetIds) > 0 {
-		g.Subnets = Subnets(c.Region, in.SubnetIds)
-	}
 	return map[string]any{"DBSubnetGroup": Clone(g)}, nil
 }
 
@@ -1445,7 +1795,7 @@ func (s *Service) deleteDBSubnetGroup(c *core.Ctx, in *subnetGroupInput) (any, e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.st.Subnets[key(c, name)] == nil {
-		return nil, core.Errorf(404, "DBSubnetGroupNotFoundFault", "DBSubnetGroup %s not found.", name)
+		return nil, core.Errorf(404, "DBSubnetGroupNotFoundFault", "DB subnet group '%s' does not exist.", name)
 	}
 	for k, i := range s.st.Instances {
 		if mine(c, k) && i.DBSubnetGroupName == name {
@@ -1592,7 +1942,7 @@ func (s *Service) describeParameters(c *core.Ctx, in *paramGroupInput) (any, err
 		}
 	}
 	list, marker := Page(list, func(p Parameter) string { return p.ParameterName }, in.Marker, in.MaxRecords)
-	return map[string]any{"Parameters": list, "Marker": marker}, nil
+	return map[string]any{"Parameters": L(list), "Marker": marker}, nil
 }
 
 // ---- snapshots ----
@@ -1643,6 +1993,8 @@ func (s *Service) addSnapshot(c *core.Ctx, id string, i *DBInstance, tags []Tag)
 		OriginalSnapshotCreateTime: now, SnapshotTarget: "region", Pogi: snapPogi{i.Pogi.Password, i.DBName, i.DBInstanceClass}}
 	k := key(c, id)
 	s.st.Snapshots[k] = sn
+	s.note("db-snapshot", id, sn.DBSnapshotArn, "Creating manual snapshot", "creation")
+	s.note("db-snapshot", id, sn.DBSnapshotArn, "Manual snapshot created", "creation")
 	s.keep(&i.Pogi, i.Engine, s.snapFile(k, false), &sn.Status, &sn.PercentProgress, func() bool { return s.st.Snapshots[k] == sn })
 	return sn, nil
 }
@@ -1699,6 +2051,7 @@ type DBEngineVersion struct {
 	DBEngineDescription, DBEngineVersionDescription, Status           string
 	SupportedEngineModes                                              []string
 	SupportsReadReplica, SupportsLogExportsToCloudwatchLogs           bool
+	SupportedFeatureNames                                             []string `query:",empty"`
 }
 
 type catalogInput struct {
@@ -1720,14 +2073,14 @@ func (s *Service) describeDBEngineVersions(c *core.Ctx, in *catalogInput) (any, 
 				continue
 			}
 			list = append(list, DBEngineVersion{name, major(name, v), v, family(name, v), e.desc, e.desc + " " + v, "available",
-				[]string{"provisioned"}, true, true})
+				[]string{"provisioned"}, true, true, featureNames(name)})
 			if in.DefaultOnly {
 				break
 			}
 		}
 	}
 	list, marker := Page(list, func(v DBEngineVersion) string { return v.Engine + "/" + v.EngineVersion }, in.Marker, in.MaxRecords)
-	return map[string]any{"DBEngineVersions": list, "Marker": marker}, nil
+	return map[string]any{"DBEngineVersions": L(list), "Marker": marker}, nil
 }
 
 // OrderableDBInstanceOption is an instance class pogi accepts for an engine version.
@@ -1763,7 +2116,7 @@ func (s *Service) describeOrderable(c *core.Ctx, in *catalogInput) (any, error) 
 		}
 	}
 	list, marker := Page(list, func(o OrderableDBInstanceOption) string { return o.EngineVersion + "/" + o.DBInstanceClass }, in.Marker, in.MaxRecords)
-	return map[string]any{"OrderableDBInstanceOptions": list, "Marker": marker}, nil
+	return map[string]any{"OrderableDBInstanceOptions": L(list), "Marker": marker}, nil
 }
 
 // ---- tags ----
@@ -1805,6 +2158,21 @@ func (s *Service) tags(arn string) (*[]Tag, error) {
 			return &g.Tags, nil
 		}
 		return nil, core.Errorf(404, "DBParameterGroupNotFound", "DBParameterGroup not found: %s", name)
+	case "secgrp":
+		if g := s.st.SecGroups[key(c, name)]; g != nil {
+			return &g.Tags, nil
+		}
+		return nil, core.Errorf(404, "DBSecurityGroupNotFound", "DBSecurityGroup %s not found.", name)
+	case "es":
+		if g := s.st.Subs[key(c, name)]; g != nil {
+			return &g.Tags, nil
+		}
+		return nil, subNotFound(name)
+	case "og":
+		if g := s.st.OptionGroups[key(c, name)]; g != nil {
+			return &g.Tags, nil
+		}
+		return nil, ogNotFound(name)
 	case "snapshot":
 		sn, err := s.snapshot(c, name)
 		if err != nil {
@@ -1850,7 +2218,7 @@ func (s *Service) listTags(c *core.Ctx, in *tagsInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"TagList": slices.Clone(*t)}, nil
+	return map[string]any{"TagList": L(slices.Clone(*t))}, nil
 }
 
 // ---- persistence, console, shutdown ----

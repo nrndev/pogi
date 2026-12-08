@@ -2,6 +2,10 @@ package cloudfront_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -136,7 +140,7 @@ func TestEdge(t *testing.T) {
 	created := must(cf.CreateDistribution(ctx, &cloudfront.CreateDistributionInput{DistributionConfig: dc}))
 	d := created.Distribution
 	domain := *d.DomainName
-	if domain != strings.ToLower(*d.Id)+".cloudfront.localhost" || *d.Status != "InProgress" || *created.ETag == "" {
+	if !strings.HasPrefix(domain, strings.ToLower(*d.Id)+".cloudfront.localhost:") || *d.Status != "InProgress" || *created.ETag == "" {
 		t.Fatalf("created %s %s %s", domain, *d.Status, aws.ToString(created.ETag))
 	}
 	if got := must(cf.GetDistribution(ctx, &cloudfront.GetDistributionInput{Id: d.Id})); *got.Distribution.Status != "Deployed" {
@@ -261,7 +265,13 @@ func TestDistributions(t *testing.T) {
 	created := must(cf.CreateDistributionWithTags(ctx, &cloudfront.CreateDistributionWithTagsInput{DistributionConfigWithTags: &types.DistributionConfigWithTags{
 		DistributionConfig: config("crud", s3Origin("s3", "bucket")), Tags: &types.Tags{Items: []types.Tag{{Key: aws.String("team"), Value: aws.String("web")}}}}}))
 	d := created.Distribution
-	_, err := cf.CreateDistribution(ctx, &cloudfront.CreateDistributionInput{DistributionConfig: config("crud", s3Origin("s3", "bucket"))})
+	// the same config under the same caller reference is a retry and returns the first distribution
+	if again := must(cf.CreateDistribution(ctx, &cloudfront.CreateDistributionInput{DistributionConfig: config("crud", s3Origin("s3", "bucket"))})); *again.Distribution.Id != *d.Id {
+		t.Fatalf("retry made a new distribution %s, not %s", *again.Distribution.Id, *d.Id)
+	}
+	other := config("crud", s3Origin("s3", "bucket"))
+	other.Comment = aws.String("different")
+	_, err := cf.CreateDistribution(ctx, &cloudfront.CreateDistributionInput{DistributionConfig: other})
 	if code(err) != "DistributionAlreadyExists" {
 		t.Fatalf("same caller reference: %v", err)
 	}
@@ -295,7 +305,7 @@ func TestDistributions(t *testing.T) {
 	if code(err) != "InvalidIfMatchVersion" {
 		t.Fatalf("no If-Match: %v", err)
 	}
-	_, err = cf.UpdateDistribution(ctx, &cloudfront.UpdateDistributionInput{Id: d.Id, DistributionConfig: cfg.DistributionConfig, IfMatch: aws.String("E000")})
+	_, err = cf.UpdateDistribution(ctx, &cloudfront.UpdateDistributionInput{Id: d.Id, DistributionConfig: cfg.DistributionConfig, IfMatch: aws.String("E0000000000000")})
 	if code(err) != "PreconditionFailed" {
 		t.Fatalf("stale If-Match: %v", err)
 	}
@@ -422,7 +432,7 @@ func TestPolicies(t *testing.T) {
 	}
 
 	pk := must(cf.CreatePublicKey(ctx, &cloudfront.CreatePublicKeyInput{PublicKeyConfig: &types.PublicKeyConfig{CallerReference: aws.String("pk"),
-		Name: aws.String("signer"), EncodedKey: aws.String("-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----\n")}}))
+		Name: aws.String("signer"), EncodedKey: aws.String(publicKeyPEM(t))}}))
 	kg := must(cf.CreateKeyGroup(ctx, &cloudfront.CreateKeyGroupInput{KeyGroupConfig: &types.KeyGroupConfig{Name: aws.String("signers"), Items: []string{*pk.PublicKey.Id}}}))
 	if _, err := cf.DeletePublicKey(ctx, &cloudfront.DeletePublicKeyInput{Id: pk.PublicKey.Id, IfMatch: pk.ETag}); code(err) != "PublicKeyInUse" {
 		t.Fatalf("key in a group: %v", err)
@@ -495,7 +505,7 @@ func TestFunctions(t *testing.T) {
 	dc := config("fn", s3Origin("s3", "bucket"))
 	dc.DefaultCacheBehavior.FunctionAssociations = &types.FunctionAssociations{Quantity: aws.Int32(1), Items: []types.FunctionAssociation{
 		{EventType: types.EventTypeViewerRequest, FunctionARN: unpublished.FunctionSummary.FunctionMetadata.FunctionARN}}}
-	if _, err = cf.CreateDistribution(ctx, &cloudfront.CreateDistributionInput{DistributionConfig: dc}); code(err) != "InvalidFunctionAssociation" {
+	if _, err = cf.CreateDistribution(ctx, &cloudfront.CreateDistributionInput{DistributionConfig: dc}); code(err) != "InvalidArgument" {
 		t.Fatalf("unpublished function: %v", err)
 	}
 	dc.DefaultCacheBehavior.FunctionAssociations.Items[0].FunctionARN = live.FunctionSummary.FunctionMetadata.FunctionARN
@@ -503,7 +513,7 @@ func TestFunctions(t *testing.T) {
 	if _, err = cf.DeleteFunction(ctx, &cloudfront.DeleteFunctionInput{Name: aws.String("redirect"), IfMatch: updated.ETag}); code(err) != "FunctionInUse" {
 		t.Fatalf("delete in use: %v", err)
 	}
-	if _, err = cf.DeleteFunction(ctx, &cloudfront.DeleteFunctionInput{Name: aws.String("redir"), IfMatch: aws.String("E000")}); code(err) != "PreconditionFailed" {
+	if _, err = cf.DeleteFunction(ctx, &cloudfront.DeleteFunctionInput{Name: aws.String("redir"), IfMatch: aws.String("E0000000000000")}); code(err) != "PreconditionFailed" {
 		t.Fatalf("delete stale: %v", err)
 	}
 	must(cf.DeleteFunction(ctx, &cloudfront.DeleteFunctionInput{Name: aws.String("redir"), IfMatch: unpublished.ETag}))
@@ -533,7 +543,79 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	cc := got.Origins.Items[0].CustomOriginConfig
 	if aws.ToInt32(cc.OriginKeepaliveTimeout) != 5 || aws.ToInt32(cc.OriginReadTimeout) != 30 ||
-		cc.OriginSslProtocols == nil || len(cc.OriginSslProtocols.Items) != 1 || cc.OriginSslProtocols.Items[0] != types.SslProtocolTLSv12 {
+		cc.OriginSslProtocols == nil || len(cc.OriginSslProtocols.Items) != 3 || cc.OriginSslProtocols.Items[2] != types.SslProtocolTLSv12 {
 		t.Errorf("custom origin = %+v", cc)
+	}
+}
+
+// publicKeyPEM is a fresh 2048-bit RSA public key in PEM, the kind CloudFront accepts.
+func publicKeyPEM(t *testing.T) string {
+	t.Helper()
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
+// A connection group and a tenant: create, read, the delete rules, and the failures.
+func TestTenants(t *testing.T) {
+	_, _, cf, _ := serve(t)
+	cg := must(cf.CreateConnectionGroup(ctx, &cloudfront.CreateConnectionGroupInput{Name: aws.String("grp")}))
+	if _, err := cf.CreateConnectionGroup(ctx, &cloudfront.CreateConnectionGroupInput{Name: aws.String("grp")}); code(err) != "EntityAlreadyExists" {
+		t.Fatalf("same name: %v", err)
+	}
+	// a delete needs a disabled group and a well-formed If-Match
+	if _, err := cf.DeleteConnectionGroup(ctx, &cloudfront.DeleteConnectionGroupInput{Id: cg.ConnectionGroup.Id, IfMatch: aws.String("bogus")}); code(err) != "InvalidIfMatchVersion" {
+		t.Fatalf("bad If-Match: %v", err)
+	}
+	if _, err := cf.DeleteConnectionGroup(ctx, &cloudfront.DeleteConnectionGroupInput{Id: cg.ConnectionGroup.Id, IfMatch: cg.ETag}); code(err) != "ResourceNotDisabled" {
+		t.Fatalf("enabled group: %v", err)
+	}
+	up := must(cf.UpdateConnectionGroup(ctx, &cloudfront.UpdateConnectionGroupInput{Id: cg.ConnectionGroup.Id, IfMatch: cg.ETag, Enabled: aws.Bool(false)}))
+	must(cf.DeleteConnectionGroup(ctx, &cloudfront.DeleteConnectionGroupInput{Id: cg.ConnectionGroup.Id, IfMatch: up.ETag}))
+	if _, err := cf.GetConnectionGroup(ctx, &cloudfront.GetConnectionGroupInput{Identifier: cg.ConnectionGroup.Id}); code(err) != "EntityNotFound" {
+		t.Fatalf("deleted group: %v", err)
+	}
+
+	// a tenant needs a multi-tenant distribution
+	_, err := cf.CreateDistributionTenant(ctx, &cloudfront.CreateDistributionTenantInput{DistributionId: aws.String("EDFAKE"), Name: aws.String("t"),
+		Domains: []types.DomainItem{{Domain: aws.String("a.example.com")}}})
+	if code(err) != "EntityNotFound" {
+		t.Fatalf("unknown distribution: %v", err)
+	}
+	// an unknown id of the wrong shape is refused on writes and not found on reads
+	if _, err = cf.DeleteDistributionTenant(ctx, &cloudfront.DeleteDistributionTenantInput{Id: aws.String("nope"), IfMatch: aws.String("E1")}); code(err) != "InvalidArgument" {
+		t.Fatalf("delete odd id: %v", err)
+	}
+	if _, err = cf.GetDistributionTenant(ctx, &cloudfront.GetDistributionTenantInput{Identifier: aws.String("nope")}); code(err) != "EntityNotFound" {
+		t.Fatalf("get odd id: %v", err)
+	}
+}
+
+// Invalidation batches are held to AWS's rules, in AWS's order.
+func TestInvalidationBatch(t *testing.T) {
+	_, _, cf, _ := serve(t)
+	d := must(cf.CreateDistribution(ctx, &cloudfront.CreateDistributionInput{DistributionConfig: config("inv", s3Origin("s3", "bucket"))})).Distribution
+	batch := func(ref string, paths ...string) *types.InvalidationBatch {
+		return &types.InvalidationBatch{CallerReference: aws.String(ref), Paths: &types.Paths{Quantity: aws.Int32(int32(len(paths))), Items: paths}}
+	}
+	for name, c := range map[string]struct {
+		b    *types.InvalidationBatch
+		code string
+	}{
+		"no slash": {batch("a", "*"), "InvalidArgument"},
+		"space":    {batch("b", "/my page"), "InvalidArgument"},
+		"count":    {&types.InvalidationBatch{CallerReference: aws.String("c"), Paths: &types.Paths{Quantity: aws.Int32(2), Items: []string{"/a"}}}, "InconsistentQuantities"},
+		"fine":     {batch("d", "/*"), ""},
+	} {
+		_, err := cf.CreateInvalidation(ctx, &cloudfront.CreateInvalidationInput{DistributionId: d.Id, InvalidationBatch: c.b})
+		if got := code(err); err == nil && c.code != "" || err != nil && got != c.code {
+			t.Errorf("%s: got %v, want %q", name, err, c.code)
+		}
 	}
 }

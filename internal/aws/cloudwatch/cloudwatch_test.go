@@ -185,12 +185,12 @@ func TestMetricsAlarmsOverCBOR(t *testing.T) {
 	if len(tags.Tags) != 1 || *tags.Tags[0].Value != "ops" {
 		t.Fatalf("tags = %+v", tags.Tags)
 	}
-	_, err = c.DeleteAlarms(ctx, &cloudwatch.DeleteAlarmsInput{AlarmNames: []string{"high-cpu", "nope"}})
-	var nf *types.ResourceNotFound
-	if !errors.As(err, &nf) {
-		t.Fatalf("want ResourceNotFound, got %v", err)
+	// AWS ignores names that do not exist.
+	must(c.DeleteAlarms(ctx, &cloudwatch.DeleteAlarmsInput{AlarmNames: []string{"high-cpu", "nope"}}))
+	_, err = c.DescribeAlarmHistory(ctx, &cloudwatch.DescribeAlarmHistoryInput{NextToken: aws.String("junk")})
+	if code, _ := apiCode(err); code != "InvalidNextToken" {
+		t.Fatalf("want InvalidNextToken, got %v", err)
 	}
-	must(c.DeleteAlarms(ctx, &cloudwatch.DeleteAlarmsInput{AlarmNames: []string{"high-cpu"}}))
 
 	must(c.PutDashboard(ctx, &cloudwatch.PutDashboardInput{DashboardName: aws.String("main"), DashboardBody: aws.String(`{"widgets":[]}`)}))
 	if d := must(c.GetDashboard(ctx, &cloudwatch.GetDashboardInput{DashboardName: aws.String("main")})); *d.DashboardBody != `{"widgets":[]}` {
@@ -246,4 +246,49 @@ func TestGzipBodyAndMetricMathAlarm(t *testing.T) {
 	if a := d.MetricAlarms[0]; len(a.Metrics) != 2 || a.Period != nil {
 		t.Fatalf("metric-math alarm = %d metrics, Period %v", len(a.Metrics), a.Period)
 	}
+}
+
+// A composite alarm follows its children's states when the rule says so.
+func TestCompositeAlarmFollowsChildren(t *testing.T) {
+	var svc *cw.Service
+	_, base := core.ServeTest(t, func(h *core.Hub) core.Service { svc = cw.New(h); return svc })
+	c := cloudwatch.NewFromConfig(awstest.Config(t, base))
+	for _, n := range []string{"a", "b"} {
+		must(c.PutMetricAlarm(ctx, &cloudwatch.PutMetricAlarmInput{AlarmName: aws.String(n), Namespace: aws.String("N"), MetricName: aws.String("M"),
+			Statistic: types.StatisticAverage, Period: aws.Int32(60), EvaluationPeriods: aws.Int32(1), Threshold: aws.Float64(1),
+			ComparisonOperator: types.ComparisonOperatorGreaterThanThreshold}))
+	}
+	state := func(rule string) types.StateValue {
+		must(c.PutCompositeAlarm(ctx, &cloudwatch.PutCompositeAlarmInput{AlarmName: aws.String("c"), AlarmRule: aws.String(rule)}))
+		svc.Evaluate(time.Now())
+		out := must(c.DescribeAlarms(ctx, &cloudwatch.DescribeAlarmsInput{AlarmNames: []string{"c"}, AlarmTypes: []types.AlarmType{types.AlarmTypeCompositeAlarm}}))
+		return out.CompositeAlarms[0].StateValue
+	}
+	must(c.SetAlarmState(ctx, &cloudwatch.SetAlarmStateInput{AlarmName: aws.String("a"), StateValue: types.StateValueAlarm, StateReason: aws.String("x")}))
+	must(c.SetAlarmState(ctx, &cloudwatch.SetAlarmStateInput{AlarmName: aws.String("b"), StateValue: types.StateValueOk, StateReason: aws.String("x")}))
+	// SetAlarmState holds a and b in ALARM and OK, so the rules read those.
+	for rule, want := range map[string]types.StateValue{
+		`ALARM("a") AND OK("b")`:               types.StateValueAlarm,
+		`ALARM("a") AND ALARM("b")`:            types.StateValueOk,
+		`OK("a") OR NOT (OK("b") AND OK("a"))`: types.StateValueAlarm,
+	} {
+		if got := state(rule); got != want {
+			t.Errorf("%s = %s, want %s", rule, got, want)
+		}
+	}
+	for rule, want := range map[string]string{
+		`ALARM("nope")`:  "alarm:nope] in the alarm rule do not exist",
+		`ALARM("a") AND`: "Unsupported token '<EOF>' at char 14, must be:",
+		`ALARM("a"`:      "Unsupported token '<EOF>' at char 9]",
+	} {
+		_, err := c.PutCompositeAlarm(ctx, &cloudwatch.PutCompositeAlarmInput{AlarmName: aws.String("c2"), AlarmRule: aws.String(rule)})
+		if _, msg := apiCode(err); !strings.Contains(msg, want) {
+			t.Errorf("%s: error %q, want it to contain %q", rule, msg, want)
+		}
+	}
+	_, err := c.DeleteAlarms(ctx, &cloudwatch.DeleteAlarmsInput{AlarmNames: []string{"a"}})
+	if _, msg := apiCode(err); !strings.Contains(msg, "Cannot delete a as there are composite alarm(s)") {
+		t.Errorf("delete of a referenced alarm: %v", err)
+	}
+	must(c.DeleteAlarms(ctx, &cloudwatch.DeleteAlarmsInput{AlarmNames: []string{"c", "a", "b"}}))
 }

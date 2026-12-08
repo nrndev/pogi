@@ -39,13 +39,14 @@ type Service struct {
 }
 
 type state struct {
-	WorkGroups map[string]obj               `json:"workGroups"`         // account/region/name
-	Named      map[string]obj               `json:"namedQueries"`       // account/region/id
-	Prepared   map[string]obj               `json:"preparedStatements"` // account/region/workgroup/name
-	Catalogs   map[string]obj               `json:"dataCatalogs"`       // account/region/lower-case name
-	Queries    map[string]*query            `json:"queries"`            // account/region/id
-	Tokens     map[string]string            `json:"tokens"`             // account/region/client request token → id
-	Tags       map[string]map[string]string `json:"tags"`               // account/region/resource, e.g. workgroup/etl
+	WorkGroups map[string]obj               `json:"workGroups"`           // account/region/name
+	Named      map[string]obj               `json:"namedQueries"`         // account/region/id
+	Prepared   map[string]obj               `json:"preparedStatements"`   // account/region/workgroup/name
+	Catalogs   map[string]obj               `json:"dataCatalogs"`         // account/region/lower-case name
+	Queries    map[string]*query            `json:"queries"`              // account/region/id
+	Tokens     map[string]string            `json:"tokens"`               // account/region/client request token → id
+	Tags       map[string]map[string]string `json:"tags"`                 // account/region/resource, e.g. workgroup/etl
+	Capacity   map[string]*capRes           `json:"capacityReservations"` // account/region/name
 	Seq        int64                        `json:"seq"`
 }
 
@@ -62,19 +63,24 @@ type query struct {
 }
 
 type execution struct {
-	QueryExecutionId      string
-	Query                 string
-	StatementType         string
-	ResultConfiguration   resultConfig
-	QueryExecutionContext *execContext `json:",omitempty"`
-	Status                status
-	Statistics            *statistics `json:",omitempty"`
-	WorkGroup             string
-	EngineVersion         obj
-	ExecutionParameters   []string `json:",omitempty"`
+	QueryExecutionId                 string
+	Query                            string
+	StatementType                    string
+	ResultConfiguration              resultConfig
+	QueryExecutionContext            execContext
+	ResultReuseConfiguration         obj
+	ManagedQueryResultsConfiguration obj `json:",omitempty"`
+	SubstatementType                 string
+	Status                           status
+	Statistics                       *statistics `json:",omitempty"`
+	WorkGroup                        string
+	EngineVersion                    obj
+	ExecutionParameters              []string `json:",omitempty"`
 }
 
-type resultConfig struct{ OutputLocation string }
+type resultConfig struct {
+	OutputLocation string `json:",omitempty"`
+}
 
 type execContext struct {
 	Database, Catalog string `json:",omitempty"`
@@ -88,8 +94,18 @@ type status struct {
 	AthenaError        *athenaError `json:",omitempty"`
 }
 
+// userErr is a failure Athena words twice: the reason in StateChangeReason and, shorter, in
+// AthenaError.ErrorMessage, with its ErrorType.
+type userErr struct {
+	reason, msg string
+	typ         int
+}
+
+func (e *userErr) Error() string { return e.reason }
+
 type athenaError struct {
 	ErrorCategory int // 1 system, 2 user
+	ErrorType     int `json:",omitempty"`
 	Retryable     bool
 	ErrorMessage  string
 }
@@ -119,40 +135,53 @@ func New(hub *core.Hub) *Service {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.Reset()
 	s.ops = map[string]core.Handler{
-		"CreateWorkGroup":         core.H(s.createWorkGroup),
-		"GetWorkGroup":            core.H(s.getWorkGroup),
-		"ListWorkGroups":          core.H(s.listWorkGroups),
-		"UpdateWorkGroup":         core.H(s.updateWorkGroup),
-		"DeleteWorkGroup":         core.H(s.deleteWorkGroup),
-		"CreateNamedQuery":        core.H(s.createNamedQuery),
-		"GetNamedQuery":           core.H(s.getNamedQuery),
-		"ListNamedQueries":        core.H(s.listNamedQueries),
-		"BatchGetNamedQuery":      core.H(s.batchGetNamedQuery),
-		"UpdateNamedQuery":        core.H(s.updateNamedQuery),
-		"DeleteNamedQuery":        core.H(s.deleteNamedQuery),
-		"CreatePreparedStatement": core.H(s.createPrepared),
-		"GetPreparedStatement":    core.H(s.getPrepared),
-		"ListPreparedStatements":  core.H(s.listPrepared),
-		"UpdatePreparedStatement": core.H(s.updatePrepared),
-		"DeletePreparedStatement": core.H(s.deletePrepared),
-		"CreateDataCatalog":       core.H(s.createCatalog),
-		"GetDataCatalog":          core.H(s.getCatalog),
-		"ListDataCatalogs":        core.H(s.listCatalogs),
-		"UpdateDataCatalog":       core.H(s.updateCatalog),
-		"DeleteDataCatalog":       core.H(s.deleteCatalog),
-		"TagResource":             core.H(s.tagResource),
-		"UntagResource":           core.H(s.untagResource),
-		"ListTagsForResource":     core.H(s.listTags),
-		"StartQueryExecution":     core.H(s.startQuery),
-		"GetQueryExecution":       core.H(s.getQuery),
-		"BatchGetQueryExecution":  core.H(s.batchGetQuery),
-		"ListQueryExecutions":     core.H(s.listQueries),
-		"GetQueryResults":         core.H(s.getResults),
-		"StopQueryExecution":      core.H(s.stopQuery),
-		"GetDatabase":             core.H(s.getDatabase),
-		"ListDatabases":           core.H(s.listDatabases),
-		"GetTableMetadata":        core.H(s.getTableMetadata),
-		"ListTableMetadata":       core.H(s.listTableMetadata),
+		"CreateWorkGroup":                    core.H(s.createWorkGroup),
+		"GetWorkGroup":                       core.H(s.getWorkGroup),
+		"ListWorkGroups":                     core.H(s.listWorkGroups),
+		"UpdateWorkGroup":                    core.H(s.updateWorkGroup),
+		"DeleteWorkGroup":                    core.H(s.deleteWorkGroup),
+		"CreateNamedQuery":                   core.H(s.createNamedQuery),
+		"GetNamedQuery":                      core.H(s.getNamedQuery),
+		"ListNamedQueries":                   core.H(s.listNamedQueries),
+		"BatchGetNamedQuery":                 core.H(s.batchGetNamedQuery),
+		"UpdateNamedQuery":                   core.H(s.updateNamedQuery),
+		"DeleteNamedQuery":                   core.H(s.deleteNamedQuery),
+		"CreatePreparedStatement":            core.H(s.createPrepared),
+		"GetPreparedStatement":               core.H(s.getPrepared),
+		"ListPreparedStatements":             core.H(s.listPrepared),
+		"UpdatePreparedStatement":            core.H(s.updatePrepared),
+		"DeletePreparedStatement":            core.H(s.deletePrepared),
+		"CreateDataCatalog":                  core.H(s.createCatalog),
+		"GetDataCatalog":                     core.H(s.getCatalog),
+		"ListDataCatalogs":                   core.H(s.listCatalogs),
+		"UpdateDataCatalog":                  core.H(s.updateCatalog),
+		"DeleteDataCatalog":                  core.H(s.deleteCatalog),
+		"TagResource":                        core.H(s.tagResource),
+		"UntagResource":                      core.H(s.untagResource),
+		"ListTagsForResource":                core.H(s.listTags),
+		"StartQueryExecution":                core.H(s.startQuery),
+		"GetQueryExecution":                  core.H(s.getQuery),
+		"BatchGetQueryExecution":             core.H(s.batchGetQuery),
+		"ListQueryExecutions":                core.H(s.listQueries),
+		"GetQueryResults":                    core.H(s.getResults),
+		"GetQueryRuntimeStatistics":          core.H(s.getRuntimeStatistics),
+		"StopQueryExecution":                 core.H(s.stopQuery),
+		"BatchGetPreparedStatement":          core.H(s.batchGetPrepared),
+		"CreateCapacityReservation":          core.H(s.createCapacity),
+		"GetCapacityReservation":             core.H(s.getCapacity),
+		"ListCapacityReservations":           core.H(s.listCapacity),
+		"UpdateCapacityReservation":          core.H(s.updateCapacity),
+		"CancelCapacityReservation":          core.H(s.cancelCapacity),
+		"DeleteCapacityReservation":          core.H(s.deleteCapacity),
+		"PutCapacityAssignmentConfiguration": core.H(s.putCapacityAssignments),
+		"GetCapacityAssignmentConfiguration": core.H(s.getCapacityAssignments),
+		"ListEngineVersions":                 core.H(s.listEngineVersions),
+		"ListApplicationDPUSizes":            core.H(s.listDPUSizes),
+		"GetDatabase":                        core.H(s.getDatabase),
+		"GetResourceDashboard":               core.H(s.getResourceDashboard),
+		"ListDatabases":                      core.H(s.listDatabases),
+		"GetTableMetadata":                   core.H(s.getTableMetadata),
+		"ListTableMetadata":                  core.H(s.listTableMetadata),
 	}
 	return s
 }
@@ -172,8 +201,11 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.ErrCode = e.Code
 		w.Header().Set("X-Amzn-ErrorType", e.Code)
 		body := obj{"__type": e.Code, "Message": e.Msg}
-		if e.Code == "InvalidRequestException" {
-			body["AthenaErrorCode"] = "INVALID_INPUT"
+		var x *core.ErrorWith
+		if errors.As(err, &x) {
+			maps.Copy(body, x.Extra)
+		} else if e.Code == "InvalidRequestException" {
+			body["AthenaErrorCode"], body["ErrorCode"] = "INVALID_INPUT", "INVALID_INPUT"
 		}
 		core.WriteJSON(w, c, "1.1", e.Status, body)
 		return
@@ -200,7 +232,7 @@ func (s *Service) call(c *core.Ctx, body []byte) (any, error) {
 func (s *Service) Reset() {
 	s.mu.Lock()
 	s.st = state{WorkGroups: map[string]obj{}, Named: map[string]obj{}, Prepared: map[string]obj{}, Catalogs: map[string]obj{},
-		Queries: map[string]*query{}, Tokens: map[string]string{}, Tags: map[string]map[string]string{}}
+		Queries: map[string]*query{}, Tokens: map[string]string{}, Tags: map[string]map[string]string{}, Capacity: map[string]*capRes{}}
 	s.mu.Unlock()
 }
 
@@ -225,6 +257,7 @@ func (s *Service) Load(b []byte) error {
 	maps.Copy(s.st.Queries, st.Queries)
 	maps.Copy(s.st.Tokens, st.Tokens)
 	maps.Copy(s.st.Tags, st.Tags)
+	maps.Copy(s.st.Capacity, st.Capacity)
 	s.st.Seq = st.Seq
 	for _, q := range s.st.Queries { // cut short by a restart
 		if q.X.Status.State == "QUEUED" || q.X.Status.State == "RUNNING" {
@@ -243,6 +276,12 @@ func (s *Service) Close() error {
 }
 
 func invalid(f string, a ...any) error { return core.Errorf(400, "InvalidRequestException", f, a...) }
+
+// athErr is an InvalidRequestException that names its cause in AthenaErrorCode and ErrorCode.
+func athErr(ac, f string, a ...any) error {
+	return &core.ErrorWith{E: core.Errorf(400, "InvalidRequestException", f, a...), Extra: obj{"AthenaErrorCode": ac, "ErrorCode": ac}}
+}
+
 func notFound(f string, a ...any) error {
 	return core.Errorf(400, "ResourceNotFoundException", f, a...)
 }
@@ -281,6 +320,14 @@ func page[T any](items []T, token string, limit, def int) ([]T, string) {
 	return items[i:], ""
 }
 
+// badToken rejects a page token that this service did not issue (they are offsets).
+func badToken(token string) error {
+	if _, err := strconv.Atoi(token); err != nil && token != "" {
+		return invalid("The nextPageToken is malformed: %s", token)
+	}
+	return nil
+}
+
 // orEmpty makes a nil slice empty, so that JSON shows [] rather than null.
 func orEmpty[T any](s []T) []T {
 	if s == nil {
@@ -315,7 +362,8 @@ func withDefaults(cfg obj) obj {
 	if cfg == nil {
 		cfg = obj{}
 	}
-	for k, v := range map[string]any{"EnforceWorkGroupConfiguration": true, "PublishCloudWatchMetricsEnabled": true, "RequesterPaysEnabled": false} {
+	for k, v := range map[string]any{"EnforceWorkGroupConfiguration": true, "PublishCloudWatchMetricsEnabled": true, "RequesterPaysEnabled": false,
+		"EnableMinimumEncryptionConfiguration": false, "QuerySchedulingType": "DEFAULT"} {
 		if _, ok := cfg[k]; !ok {
 			cfg[k] = v
 		}
@@ -326,7 +374,11 @@ func withDefaults(cfg obj) obj {
 	if sel == "AUTO" {
 		eff = "Athena engine version 3"
 	}
-	cfg["EngineVersion"] = obj{"SelectedEngineVersion": sel, "EffectiveEngineVersion": eff}
+	cat := "Presto"
+	if strings.Contains(sel, "Spark") {
+		cat = "Spark"
+	}
+	cfg["EngineVersion"] = obj{"Category": cat, "SelectedEngineVersion": sel, "EffectiveEngineVersion": eff}
 	return cfg
 }
 
@@ -337,7 +389,7 @@ func (s *Service) workgroup(c *core.Ctx, name string) (obj, error) {
 		return wg, nil
 	}
 	if name != "primary" {
-		return nil, invalid("WorkGroup %s is not found.", name)
+		return nil, invalid("WorkGroup is not found.")
 	}
 	wg := obj{"Name": "primary", "State": "ENABLED", "Description": "", "CreationTime": now(),
 		"Configuration": withDefaults(obj{"EnforceWorkGroupConfiguration": false, "PublishCloudWatchMetricsEnabled": false})}
@@ -358,8 +410,18 @@ func (s *Service) createWorkGroup(c *core.Ctx, in *struct {
 	if _, err := s.workgroup(c, in.Name); err == nil {
 		return nil, invalid("WorkGroup is already created")
 	}
+	cfg := maps.Clone(in.Configuration)
+	if cfg != nil {
+		if _, ok := cfg["PublishCloudWatchMetricsEnabled"]; !ok { // true only when no configuration was given at all
+			cfg["PublishCloudWatchMetricsEnabled"] = false
+		}
+	}
+	if m, _ := cfg["ManagedQueryResultsConfiguration"].(obj); m["Enabled"] != true {
+		cfg = withDefaults(cfg)
+		cfg["SystemTableStatuses"] = []obj{{"Enabled": false, "TableName": "QUERY_EXECUTIONS"}}
+	}
 	s.st.WorkGroups[key(c, in.Name)] = obj{"Name": in.Name, "State": "ENABLED", "Description": in.Description, "CreationTime": now(),
-		"Configuration": withDefaults(in.Configuration)}
+		"Configuration": withDefaults(cfg)}
 	s.addTags(key(c, "workgroup", in.Name), in.Tags)
 	return nil, nil
 }
@@ -380,6 +442,9 @@ type pageInput struct {
 }
 
 func (s *Service) listWorkGroups(c *core.Ctx, in *pageInput) (any, error) {
+	if err := badToken(in.NextToken); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	s.workgroup(c, "primary")
 	var out []obj
@@ -448,7 +513,7 @@ func (s *Service) deleteWorkGroup(c *core.Ctx, in *struct {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if in.WorkGroup == "primary" {
-		return nil, invalid("Primary workgroup cannot be deleted.")
+		return nil, invalid("primary workGroup could not be deleted")
 	}
 	if _, err := s.workgroup(c, in.WorkGroup); err != nil {
 		return nil, err
@@ -494,6 +559,10 @@ func (s *Service) createNamedQuery(c *core.Ctx, in *namedInput) (any, error) {
 	}
 	tk := key(c, "named", in.ClientRequestToken)
 	if id := s.st.Tokens[tk]; id != "" && in.ClientRequestToken != "" {
+		if nq := s.st.Named[key(c, id)]; nq != nil && (nq["Name"] != in.Name || nq["Description"] != in.Description || nq["Database"] != in.Database ||
+			nq["QueryString"] != in.QueryString || nq["WorkGroup"] != cmp.Or(in.WorkGroup, "primary")) {
+			return nil, invalid("Idempotent parameters do not match")
+		}
 		return obj{"NamedQueryId": id}, nil
 	}
 	id := core.UUID()
@@ -510,7 +579,7 @@ func (s *Service) named(c *core.Ctx, id string) (obj, error) {
 	if nq := s.st.Named[key(c, id)]; nq != nil {
 		return nq, nil
 	}
-	return nil, invalid("Named query %s does not exist.", id)
+	return nil, athErr("NAMED_QUERY_NOT_FOUND", "NamedQuery: %s does not exist", id)
 }
 
 func (s *Service) getNamedQuery(c *core.Ctx, in *namedInput) (any, error) {
@@ -524,6 +593,9 @@ func (s *Service) getNamedQuery(c *core.Ctx, in *namedInput) (any, error) {
 }
 
 func (s *Service) listNamedQueries(c *core.Ctx, in *namedInput) (any, error) {
+	if err := badToken(in.NextToken); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	wg := cmp.Or(in.WorkGroup, "primary")
 	_, err := s.workgroup(c, wg)
@@ -549,7 +621,7 @@ func (s *Service) batchGetNamedQuery(c *core.Ctx, in *namedInput) (any, error) {
 		if nq, err := s.named(c, id); err == nil {
 			found = append(found, nq)
 		} else {
-			missing = append(missing, obj{"NamedQueryId": id, "ErrorCode": "INVALID_INPUT", "ErrorMessage": core.AsError(err).Msg})
+			missing = append(missing, obj{"NamedQueryId": id, "ErrorCode": "NAMED_QUERY_NOT_FOUND", "ErrorMessage": fmt.Sprintf("NamedQuery %s was not found", id)})
 		}
 	}
 	return obj{"NamedQueries": found, "UnprocessedNamedQueryIds": missing}, nil
@@ -581,7 +653,8 @@ func (s *Service) deleteNamedQuery(c *core.Ctx, in *namedInput) (any, error) {
 // ---- prepared statements ----
 
 type preparedInput struct {
-	StatementName, WorkGroup, QueryStatement, Description string
+	StatementName, WorkGroup, QueryStatement string
+	Description                              *string // nil when not given: an update keeps the old one
 	pageInput
 }
 
@@ -594,7 +667,7 @@ func (s *Service) prepared(c *core.Ctx, wg, name string) (string, obj, error) {
 	if ps := s.st.Prepared[k]; ps != nil {
 		return k, ps, nil
 	}
-	return k, nil, notFound("Prepared statement %s does not exist in workgroup %s.", name, cmp.Or(wg, "primary"))
+	return k, nil, notFound("No Prepared Statement with statement name %s exists in WorkGroup %s", name, cmp.Or(wg, "primary"))
 }
 
 func (s *Service) createPrepared(c *core.Ctx, in *preparedInput) (any, error) {
@@ -602,13 +675,16 @@ func (s *Service) createPrepared(c *core.Ctx, in *preparedInput) (any, error) {
 	defer s.mu.Unlock()
 	k, ps, err := s.prepared(c, in.WorkGroup, in.StatementName)
 	if ps != nil {
-		return nil, invalid("Prepared statement %s already exists.", in.StatementName)
+		return nil, invalid("Prepared Statement %s already exists in WorkGroup %s ", in.StatementName, cmp.Or(in.WorkGroup, "primary"))
 	}
 	if code(err) == "InvalidRequestException" {
 		return nil, err
 	}
 	s.st.Prepared[k] = obj{"StatementName": in.StatementName, "QueryStatement": in.QueryStatement, "WorkGroupName": cmp.Or(in.WorkGroup, "primary"),
-		"Description": in.Description, "LastModifiedTime": now()}
+		"LastModifiedTime": now()}
+	if in.Description != nil {
+		s.st.Prepared[k]["Description"] = *in.Description
+	}
 	return nil, nil
 }
 
@@ -623,6 +699,9 @@ func (s *Service) getPrepared(c *core.Ctx, in *preparedInput) (any, error) {
 }
 
 func (s *Service) listPrepared(c *core.Ctx, in *preparedInput) (any, error) {
+	if err := badToken(in.NextToken); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	_, err := s.workgroup(c, in.WorkGroup)
 	out := []obj{}
@@ -639,15 +718,41 @@ func (s *Service) listPrepared(c *core.Ctx, in *preparedInput) (any, error) {
 	return listOut("PreparedStatements", items, next), nil
 }
 
+func (s *Service) batchGetPrepared(c *core.Ctx, in *struct {
+	PreparedStatementNames []string
+	WorkGroup              string
+}) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.workgroup(c, in.WorkGroup); err != nil {
+		return nil, err
+	}
+	found, missing := []obj{}, []obj{}
+	for _, n := range in.PreparedStatementNames {
+		if ps := s.st.Prepared[key(c, cmp.Or(in.WorkGroup, "primary"), n)]; ps != nil {
+			found = append(found, ps)
+		} else {
+			missing = append(missing, obj{"StatementName": n, "ErrorCode": "STATEMENTNAME_NOT_FOUND", "ErrorMessage": fmt.Sprintf("PreparedStatement %s was not found", n)})
+		}
+	}
+	return obj{"PreparedStatements": found, "UnprocessedPreparedStatementNames": missing}, nil
+}
+
 func (s *Service) updatePrepared(c *core.Ctx, in *preparedInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k, ps, err := s.prepared(c, in.WorkGroup, in.StatementName)
+	if ps == nil && code(err) == "ResourceNotFoundException" {
+		return nil, notFound("Prepared Statement %s does not exist in WorkGroup %s ", in.StatementName, cmp.Or(in.WorkGroup, "primary"))
+	}
 	if err != nil {
 		return nil, err
 	}
 	ps = maps.Clone(ps)
-	ps["QueryStatement"], ps["Description"], ps["LastModifiedTime"] = in.QueryStatement, in.Description, now()
+	ps["QueryStatement"], ps["LastModifiedTime"] = in.QueryStatement, now()
+	if in.Description != nil {
+		ps["Description"] = *in.Description
+	}
 	s.st.Prepared[k] = ps
 	return nil, nil
 }
@@ -655,7 +760,10 @@ func (s *Service) updatePrepared(c *core.Ctx, in *preparedInput) (any, error) {
 func (s *Service) deletePrepared(c *core.Ctx, in *preparedInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	k, _, err := s.prepared(c, in.WorkGroup, in.StatementName)
+	k, ps, err := s.prepared(c, in.WorkGroup, in.StatementName)
+	if ps == nil && code(err) == "ResourceNotFoundException" {
+		return nil, notFound("PreparedStatement %s was not found in WorkGroup %s", in.StatementName, cmp.Or(in.WorkGroup, "primary"))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -680,32 +788,73 @@ func (s *Service) catalog(c *core.Ctx, name string) (obj, error) {
 		return dc, nil
 	}
 	if !strings.EqualFold(name, "AwsDataCatalog") {
-		return nil, invalid("Catalog %s is not found.", name)
+		return nil, invalid("DataCatalog %s was not found.", name)
 	}
 	dc := obj{"Name": "AwsDataCatalog", "Type": "GLUE", "Description": "", "Parameters": obj{"catalog-id": c.Account}, "Status": "CREATE_COMPLETE"}
 	s.st.Catalogs[k] = dc
 	return dc, nil
 }
 
+// validCatalog checks a data catalog's name and the parameters its type needs.
+func validCatalog(name, typ string, params map[string]string) error {
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '@' || r == '-') {
+			return invalid("DataCatalog name %s is invalid.", name)
+		}
+	}
+	switch typ {
+	case "LAMBDA":
+		fn, meta, rec := params["function"], params["metadata-function"], params["record-function"]
+		if len(params) == 0 {
+			return invalid("Lambda catalog parameters cannot be empty.")
+		}
+		if !(fn != "" && meta == "" && rec == "" || fn == "" && meta != "" && rec != "") {
+			return invalid("Lambda catalogs require that either the metadata-function and record-function parameters or the function parameter be set, but not both.")
+		}
+	case "HIVE":
+		if params["metadata-function"] == "" {
+			return invalid("Hive catalog parameter metadata-function is required, but not set.")
+		}
+	}
+	return nil
+}
+
 func (s *Service) createCatalog(c *core.Ctx, in *catalogInput) (any, error) {
 	if in.Name == "" || in.Type == "" {
 		return nil, invalid("Name and Type are required.")
 	}
+	if err := validCatalog(in.Name, in.Type, in.Parameters); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.catalog(c, in.Name); err == nil {
-		return nil, invalid("Catalog %s already exists.", in.Name)
+		return nil, invalid("DataCatalog %s has already been created.", in.Name)
 	}
-	dc := obj{"Name": in.Name, "Type": in.Type, "Description": in.Description, "Parameters": in.Parameters, "Status": "CREATE_COMPLETE"}
+	dc := obj{"Name": in.Name, "Type": in.Type, "Description": in.Description, "Parameters": catalogParams(in.Name, in.Type, in.Parameters)}
+	if in.Type == "GLUE" {
+		dc["Status"] = "CREATE_COMPLETE"
+	}
 	s.st.Catalogs[key(c, strings.ToLower(in.Name))] = dc
 	s.addTags(key(c, "datacatalog", in.Name), in.Tags)
-	return obj{"DataCatalog": dc}, nil
+	return obj{}, nil
+}
+
+// catalogParams expands a Lambda catalog's function into the metadata and record functions, and names the catalog.
+func catalogParams(name, typ string, p map[string]string) map[string]string {
+	if typ != "LAMBDA" || p["function"] == "" {
+		return p
+	}
+	return map[string]string{"catalog": name, "metadata-function": p["function"], "record-function": p["function"]}
 }
 
 func (s *Service) getCatalog(c *core.Ctx, in *catalogInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	dc, err := s.catalog(c, in.Name)
+	if err == nil && strings.EqualFold(in.Name, "AwsDataCatalog") { // listed, but GetDataCatalog does not know it
+		err = invalid("DataCatalog %s was not found.", in.Name)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -713,12 +862,15 @@ func (s *Service) getCatalog(c *core.Ctx, in *catalogInput) (any, error) {
 }
 
 func (s *Service) listCatalogs(c *core.Ctx, in *catalogInput) (any, error) {
+	if err := badToken(in.NextToken); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	s.catalog(c, "AwsDataCatalog")
 	var out []obj
 	for _, k := range core.SortedKeys(s.st.Catalogs) {
 		if dc := s.st.Catalogs[k]; strings.HasPrefix(k, key(c, "")) {
-			out = append(out, obj{"CatalogName": dc["Name"], "Type": dc["Type"], "Status": dc["Status"]})
+			out = append(out, obj{"CatalogName": dc["Name"], "Type": dc["Type"], "Status": "CREATE_COMPLETE"})
 		}
 	}
 	s.mu.Unlock()
@@ -731,10 +883,13 @@ func (s *Service) updateCatalog(c *core.Ctx, in *catalogInput) (any, error) {
 	defer s.mu.Unlock()
 	dc, err := s.catalog(c, in.Name)
 	if err != nil {
+		return nil, invalid("DataCatalog %s does not exist.", in.Name)
+	}
+	if err := validCatalog(in.Name, cmp.Or(in.Type, str(dc["Type"])), in.Parameters); err != nil {
 		return nil, err
 	}
 	dc = maps.Clone(dc)
-	dc["Type"], dc["Description"], dc["Parameters"] = cmp.Or(in.Type, str(dc["Type"])), in.Description, in.Parameters
+	dc["Type"], dc["Description"], dc["Parameters"] = cmp.Or(in.Type, str(dc["Type"])), in.Description, catalogParams(str(dc["Name"]), cmp.Or(in.Type, str(dc["Type"])), in.Parameters)
 	s.st.Catalogs[key(c, strings.ToLower(in.Name))] = dc
 	return nil, nil
 }
@@ -743,15 +898,16 @@ func (s *Service) deleteCatalog(c *core.Ctx, in *catalogInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strings.EqualFold(in.Name, "AwsDataCatalog") {
-		return nil, invalid("AwsDataCatalog cannot be deleted.")
+		return nil, invalid("Cannot delete AwsDataCatalog.")
 	}
 	dc, err := s.catalog(c, in.Name)
 	if err != nil {
-		return nil, err
+		return nil, athErr("DATACATALOG_NOT_FOUND", "DataCatalog %s was not found", in.Name)
 	}
 	delete(s.st.Catalogs, key(c, strings.ToLower(in.Name)))
 	delete(s.st.Tags, key(c, "datacatalog", in.Name))
-	return obj{"DataCatalog": dc}, nil
+	_ = dc
+	return obj{}, nil
 }
 
 // ---- tags ----
@@ -786,6 +942,9 @@ func (s *Service) tagKey(c *core.Ctx, arn string) (string, error) {
 	if !ok || name == "" {
 		return "", invalid("Invalid ARN %s", arn)
 	}
+	if account != "" && account != c.Account {
+		return "", invalid("Resource ARN account does not match caller account")
+	}
 	rc := &core.Ctx{Account: cmp.Or(account, c.Account), Region: cmp.Or(region, c.Region)}
 	var err error
 	switch kind {
@@ -793,11 +952,13 @@ func (s *Service) tagKey(c *core.Ctx, arn string) (string, error) {
 		_, err = s.workgroup(rc, name)
 	case "datacatalog":
 		_, err = s.catalog(rc, name)
+	case "capacity-reservation":
+		_, err = s.reservation(rc, name)
 	default:
 		err = errors.New("unknown")
 	}
 	if err != nil {
-		return "", notFound("Resource %s does not exist.", arn)
+		return "", &core.ErrorWith{E: core.Errorf(400, "ResourceNotFoundException", "Could not find valid resource from ARN: %s", arn), Extra: obj{"ResourceName": arn}}
 	}
 	return key(rc, kind, name), nil
 }
@@ -807,6 +968,11 @@ func (s *Service) tagResource(c *core.Ctx, in *tagInput) (any, error) {
 	defer s.mu.Unlock()
 	k, err := s.tagKey(c, in.ResourceARN)
 	if err == nil {
+		for _, t := range in.Tags {
+			if strings.HasPrefix(strings.ToLower(t.Key), "aws:") {
+				return nil, invalid("System Tags (such as those with the prefix 'aws:') are not allowed to be modified.")
+			}
+		}
 		s.addTags(k, in.Tags)
 	}
 	return nil, err
@@ -845,12 +1011,13 @@ func (s *Service) listTags(c *core.Ctx, in *tagInput) (any, error) {
 // ---- query executions ----
 
 type startInput struct {
-	QueryString           string
-	ClientRequestToken    string
-	QueryExecutionContext *execContext
-	ResultConfiguration   *resultConfig
-	WorkGroup             string
-	ExecutionParameters   []string
+	QueryString              string
+	ClientRequestToken       string
+	QueryExecutionContext    *execContext
+	ResultReuseConfiguration obj
+	ResultConfiguration      *resultConfig
+	WorkGroup                string
+	ExecutionParameters      []string
 }
 
 // startQuery queues a query; it runs in the background.
@@ -861,9 +1028,6 @@ func (s *Service) startQuery(c *core.Ctx, in *startInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tk := key(c, "query", in.ClientRequestToken)
-	if id := s.st.Tokens[tk]; id != "" && in.ClientRequestToken != "" {
-		return obj{"QueryExecutionId": id}, nil
-	}
 	wg, err := s.workgroup(c, in.WorkGroup)
 	if err != nil {
 		return nil, err
@@ -877,21 +1041,42 @@ func (s *Service) startQuery(c *core.Ctx, in *startInput) (any, error) {
 	if in.ResultConfiguration != nil && in.ResultConfiguration.OutputLocation != "" && (out == "" || cfg["EnforceWorkGroupConfiguration"] != true) {
 		out = in.ResultConfiguration.OutputLocation
 	}
-	if out == "" {
-		return nil, invalid("No output location provided. An output location is required either through the Workgroup result configuration setting or as an API input.")
+	managed, _ := cfg["ManagedQueryResultsConfiguration"].(obj)
+	if out == "" && managed["Enabled"] == true { // Athena keeps the results: they are read with GetQueryResults only
+		managed = obj{"Enabled": true, "TimeToLive": obj{"Unit": "DAYS", "Value": 1}}
+	} else {
+		managed = nil
 	}
-	if !strings.HasPrefix(out, "s3://") {
-		return nil, invalid("%s is not a valid S3 output location.", out)
+	if out == "" && managed == nil {
+		return nil, invalid("No output location provided. You did not provide an output location for  your query results. Either specify an S3 bucket location or enable Athena managed query results in your workgroup settings.")
+	}
+	if out != "" && !strings.HasPrefix(out, "s3://") {
+		return nil, invalid("outputLocation is not a valid S3 path.")
+	}
+	loc := func(id string) string {
+		if out == "" {
+			return ""
+		}
+		return strings.TrimSuffix(out, "/") + "/" + id + extFor(in.QueryString)
+	}
+	if id := s.st.Tokens[tk]; id != "" && in.ClientRequestToken != "" {
+		if q := s.st.Queries[key(c, id)]; q != nil && (q.X.Query != in.QueryString || q.X.WorkGroup != wg["Name"] ||
+			q.X.QueryExecutionContext != orCtx(in.QueryExecutionContext) || q.X.ResultConfiguration.OutputLocation != loc(id)) {
+			return nil, invalid("Idempotent parameters do not match")
+		}
+		return obj{"QueryExecutionId": id}, nil
+	}
+	if firstWord(in.QueryString) == "CREATE" {
+		if err := s.checkCreate(in.QueryString); err != nil {
+			return nil, athErr("MALFORMED_QUERY", "%s", err.Error())
+		}
 	}
 	id, kind := core.UUID(), statementType(in.QueryString)
-	ext := ".txt"
-	if kind == "DML" {
-		ext = ".csv"
-	}
 	s.st.Seq++
 	q := &query{Account: c.Account, Region: c.Region, Seq: s.st.Seq, X: execution{QueryExecutionId: id, Query: in.QueryString, StatementType: kind,
-		ResultConfiguration: resultConfig{strings.TrimSuffix(out, "/") + "/" + id + ext}, QueryExecutionContext: in.QueryExecutionContext,
-		Status: status{State: "QUEUED", SubmissionDateTime: now()}, WorkGroup: str(wg["Name"]), EngineVersion: cfg["EngineVersion"].(obj),
+		ResultConfiguration: resultConfig{loc(id)}, ManagedQueryResultsConfiguration: managed, QueryExecutionContext: orCtx(in.QueryExecutionContext), SubstatementType: substatementType(in.QueryString),
+		ResultReuseConfiguration: reuse(in.ResultReuseConfiguration),
+		Status:                   status{State: "QUEUED", SubmissionDateTime: now()}, WorkGroup: str(wg["Name"]), EngineVersion: cfg["EngineVersion"].(obj),
 		ExecutionParameters: in.ExecutionParameters}}
 	s.st.Queries[key(c, id)] = q
 	if in.ClientRequestToken != "" {
@@ -903,12 +1088,76 @@ func (s *Service) startQuery(c *core.Ctx, in *startInput) (any, error) {
 	return obj{"QueryExecutionId": id}, nil
 }
 
+// extFor is the extension of a statement's result file: .csv for a query, .txt for the rest.
+func extFor(sql string) string {
+	if statementType(sql) == "DML" {
+		return ".csv"
+	}
+	return ".txt"
+}
+
+// orCtx is a query's context; Athena names the catalog in lower case.
+func orCtx(c *execContext) execContext {
+	if c == nil {
+		return execContext{}
+	}
+	return execContext{Database: c.Database, Catalog: strings.ToLower(c.Catalog)}
+}
+
+// reuse is the result reuse setting a query shows: off unless asked for.
+func reuse(r obj) obj {
+	if r == nil {
+		return obj{"ResultReuseByAgeConfiguration": obj{"Enabled": false}}
+	}
+	return r
+}
+
+// substatementType names a statement the way Athena does: its leading words joined by "_",
+// SELECT for a plain query (CREATE EXTERNAL TABLE is CREATE_TABLE).
+func substatementType(sql string) string {
+	toks, _ := lex(sql, false)
+	var w []string
+	for _, t := range toks {
+		if t.k == 'w' {
+			w = append(w, strings.ToUpper(t.s))
+		} else if !t.is("(") || len(w) > 0 {
+			break
+		}
+	}
+	if len(w) == 0 {
+		return ""
+	}
+	skip := map[string]bool{"EXTERNAL": true, "IF": true, "NOT": true, "EXISTS": true, "OR": true, "REPLACE": true}
+	var out []string
+	for _, x := range w {
+		if !skip[x] {
+			out = append(out, x)
+		}
+	}
+	switch out[0] {
+	case "WITH", "VALUES", "TABLE":
+		return "SELECT"
+	case "DESC":
+		return "DESCRIBE"
+	case "SELECT", "INSERT", "UNLOAD", "EXECUTE", "EXPLAIN", "MSCK", "UPDATE", "DELETE", "MERGE", "DESCRIBE":
+		return out[0]
+	}
+	n := 2
+	if out[0] == "SHOW" && len(out) > 2 && out[1] == "CREATE" {
+		n = 3
+	}
+	if sub := strings.Join(out[:min(len(out), n)], "_"); sub != "CREATE_TABLE" || !slices.Contains(w, "AS") {
+		return sub
+	}
+	return "CREATE_TABLE_AS_SELECT"
+}
+
 // query returns a query execution; lock held.
 func (s *Service) query(c *core.Ctx, id string) (*query, error) {
 	if q := s.st.Queries[key(c, id)]; q != nil {
 		return q, nil
 	}
-	return nil, invalid("QueryExecution %s was not found", id)
+	return nil, athErr("QUERY_EXECUTION_NOT_FOUND", "QueryExecution %s was not found", id)
 }
 
 type queryInput struct {
@@ -925,25 +1174,47 @@ func (s *Service) getQuery(c *core.Ctx, in *queryInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return obj{"QueryExecution": q.X}, nil
+	return obj{"QueryExecution": q.X, "QueryExecutionDetail": detail(q.X)}, nil
+}
+
+// detail is the older view of an execution that Athena still sends beside QueryExecution.
+func detail(x execution) obj {
+	d := obj{"OutputLocation": x.ResultConfiguration.OutputLocation, "Query": x.Query, "QueryExecutionContext": x.QueryExecutionContext,
+		"QueryExecutionId": x.QueryExecutionId, "ResultConfiguration": x.ResultConfiguration, "Status": x.Status, "WorkGroup": x.WorkGroup}
+	if st := x.Statistics; st != nil {
+		d["Stats"] = obj{"EngineExecutionTimeInMillis": st.EngineExecutionTimeInMillis, "ProcessedBytes": st.DataScannedInBytes, "ProcessedInputBytes": 0,
+			"ProcessedInputRows": 0, "ProcessedRows": 0, "ResultReuseInformation": st.ResultReuseInformation}
+	}
+	return d
 }
 
 func (s *Service) batchGetQuery(c *core.Ctx, in *queryInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	found, missing := []execution{}, []obj{}
+	seen := map[string]bool{}
 	for _, id := range in.QueryExecutionIds {
+		if seen[id] {
+			return nil, invalid("Duplicate keys in queryExecutionIds")
+		}
+		seen[id] = true
 		if q, err := s.query(c, id); err == nil {
 			found = append(found, q.X)
 		} else {
-			missing = append(missing, obj{"QueryExecutionId": id, "ErrorCode": "INVALID_INPUT", "ErrorMessage": core.AsError(err).Msg})
+			missing = append(missing, obj{"QueryExecutionId": id, "ErrorCode": "QUERY_EXECUTION_NOT_FOUND", "ErrorMessage": core.AsError(err).Msg})
 		}
+	}
+	if len(found) == 0 {
+		return nil, invalid("At least one valid query execution Id is required.")
 	}
 	return obj{"QueryExecutions": found, "UnprocessedQueryExecutionIds": missing}, nil
 }
 
 // listQueries lists a workgroup's query executions, newest first.
 func (s *Service) listQueries(c *core.Ctx, in *queryInput) (any, error) {
+	if err := badToken(in.NextToken); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	wg, err := s.workgroup(c, in.WorkGroup)
 	var qs []*query
@@ -982,20 +1253,54 @@ func (s *Service) getResults(c *core.Ctx, in *queryInput) (any, error) {
 		return nil, invalid("Query has not yet finished. Current state: %s", st.State)
 	}
 	rows, next := page(q.Rows, in.NextToken, min(in.MaxResults, 1000), 1000)
-	out := make([]obj, len(rows))
+	out, plain := make([]obj, len(rows)), make([]obj, len(rows))
 	for i, r := range rows {
-		data := make([]obj, len(r))
+		data, strs := make([]obj, len(r)), make([]string, len(r))
 		for j, v := range r {
 			data[j] = obj{}
 			if v != nil {
-				data[j]["VarCharValue"] = *v
+				data[j]["VarCharValue"], strs[j] = *v, *v
 			}
 		}
-		out[i] = obj{"Data": data}
+		out[i], plain[i] = obj{"Data": data}, obj{"Data": strs}
 	}
-	res := listOut("ResultSet", obj{"Rows": out, "ResultSetMetadata": obj{"ColumnInfo": orEmpty(q.Cols)}}, next)
+	// ColumnInfos and ResultRows are members Athena sends that its API model does not list.
+	res := listOut("ResultSet", obj{"Rows": out, "ResultRows": plain, "ColumnInfos": orEmpty(q.Cols), "ResultSetMetadata": obj{"ColumnInfo": orEmpty(q.Cols)}}, next)
 	res["UpdateCount"] = 0
+	if q.X.StatementType != "DML" { // a utility statement's text, too
+		var text []string
+		for _, r := range q.Rows {
+			var cells []string
+			for _, v := range r {
+				cells = append(cells, cmp.Or(ptrStr(v)))
+			}
+			text = append(text, strings.Join(cells, "\t"))
+		}
+		res["Output"] = strings.Join(text, "\n")
+	}
 	return res, nil
+}
+
+// getRuntimeStatistics reports the timeline and row counts of a finished query.
+func (s *Service) getRuntimeStatistics(c *core.Ctx, in *queryInput) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, err := s.query(c, in.QueryExecutionId)
+	if err != nil {
+		return nil, err
+	}
+	out := obj{}
+	if st := q.X.Statistics; st != nil {
+		out["Timeline"] = obj{"QueryQueueTimeInMillis": st.QueryQueueTimeInMillis, "ServicePreProcessingTimeInMillis": st.ServicePreProcessingTimeInMillis,
+			"QueryPlanningTimeInMillis": st.QueryPlanningTimeInMillis, "EngineExecutionTimeInMillis": st.EngineExecutionTimeInMillis,
+			"ServiceProcessingTimeInMillis": st.ServiceProcessingTimeInMillis, "TotalExecutionTimeInMillis": st.TotalExecutionTimeInMillis}
+		rows := obj{"InputBytes": st.DataScannedInBytes}
+		if q.X.Status.State == "SUCCEEDED" && len(q.Rows) > 0 && q.X.StatementType == "DML" {
+			rows["OutputRows"] = len(q.Rows) - 1
+		}
+		out["Rows"] = rows
+	}
+	return obj{"QueryRuntimeStatistics": out}, nil
 }
 
 func (s *Service) stopQuery(c *core.Ctx, in *queryInput) (any, error) {
@@ -1029,6 +1334,10 @@ func (q *query) finish(err error) {
 		cat = 1
 	}
 	st.State, st.StateChangeReason, st.AthenaError = "FAILED", err.Error(), &athenaError{ErrorCategory: cat, ErrorMessage: err.Error()}
+	var u *userErr
+	if errors.As(err, &u) {
+		st.AthenaError.ErrorMessage, st.AthenaError.ErrorType = u.msg, u.typ
+	}
 }
 
 // run executes a queued query: DDL through Glue, SELECTs on DuckDB.
@@ -1045,7 +1354,8 @@ func (s *Service) run(k string) {
 	s.stops[k] = stop
 	q.X.Status.State = "RUNNING"
 	x, j := q.X, &job{s: s, ctx: ctx, account: q.Account, region: q.Region, id: q.X.QueryExecutionId, db: "default"}
-	if x.QueryExecutionContext != nil && x.QueryExecutionContext.Database != "" {
+	j.catalog = x.QueryExecutionContext.Catalog
+	if x.QueryExecutionContext.Database != "" {
 		j.db = strings.ToLower(x.QueryExecutionContext.Database)
 	}
 	s.mu.Unlock()
@@ -1053,7 +1363,7 @@ func (s *Service) run(k string) {
 	start := time.Now()
 	res, err := j.execute(x.Query, x.ExecutionParameters, x.WorkGroup)
 	ran := time.Since(start)
-	if err == nil {
+	if err == nil && x.ResultConfiguration.OutputLocation != "" {
 		err = j.write(x.ResultConfiguration.OutputLocation, res)
 	}
 	s.mu.Lock()
@@ -1064,8 +1374,9 @@ func (s *Service) run(k string) {
 	}
 	q.finish(err)
 	sub := time.Time(q.X.Status.SubmissionDateTime)
-	stats := &statistics{EngineExecutionTimeInMillis: ran.Milliseconds(), TotalExecutionTimeInMillis: time.Since(sub).Milliseconds(),
-		QueryQueueTimeInMillis: start.Sub(sub).Milliseconds(), ServiceProcessingTimeInMillis: (time.Since(start) - ran).Milliseconds()}
+	stats := &statistics{EngineExecutionTimeInMillis: ran.Milliseconds(), QueryQueueTimeInMillis: start.Sub(sub).Milliseconds(),
+		ServiceProcessingTimeInMillis: (time.Since(start) - ran).Milliseconds()}
+	stats.TotalExecutionTimeInMillis = stats.QueryQueueTimeInMillis + stats.EngineExecutionTimeInMillis + stats.ServiceProcessingTimeInMillis // the timeline adds up
 	if err == nil {
 		q.Cols, q.Rows, stats.DataScannedInBytes = res.cols, res.rows, res.scanned
 	}
@@ -1147,11 +1458,12 @@ func (s *Service) glueCall(c *core.Ctx, catalog, op string, in, out any) error {
 	s.mu.Lock()
 	_, err := s.catalog(c, catalog)
 	s.mu.Unlock()
-	if err == nil {
-		err = s.hub.Call(c.Account, c.Region, "AWSGlue", op, in, out)
+	if err != nil {
+		return invalid("Cannot find catalog %s.", catalog)
 	}
-	if code(err) == "EntityNotFoundException" {
-		return core.Errorf(400, "MetadataException", "%s", core.AsError(err).Msg)
+	err = s.hub.Call(c.Account, c.Region, "AWSGlue", op, in, out)
+	if code(err) == "EntityNotFoundException" { // Athena relays Glue's error, with the AWS SDK's tail
+		return core.Errorf(400, "MetadataException", "%s (Service: AmazonDataCatalog; Status Code: 400; Error Code: EntityNotFoundException; Request ID: %s; Proxy: null)", core.AsError(err).Msg, core.UUID())
 	}
 	return err
 }
@@ -1266,4 +1578,37 @@ func (s *Service) Inspect(table, id string) any {
 		}
 	}
 	return nil
+}
+
+// ---- catalog of engines ----
+
+func (s *Service) listEngineVersions(c *core.Ctx, in *pageInput) (any, error) {
+	all := []obj{{"Category": "Spark", "SelectedEngineVersion": "Apache Spark version 3.5"}, {"Category": "Presto", "SelectedEngineVersion": "AUTO"},
+		{"Category": "Presto", "SelectedEngineVersion": "Athena engine version 3"}, {"Category": "Spark", "SelectedEngineVersion": "PySpark engine version 3"}}
+	items, next := page(all, in.NextToken, in.MaxResults, 10)
+	return listOut("EngineVersions", items, next), nil
+}
+
+func (s *Service) listDPUSizes(c *core.Ctx, in *pageInput) (any, error) {
+	all := []obj{{"ApplicationRuntimeId": "PySpark Cordinator", "SupportedDPUSizes": []int{1}}, {"ApplicationRuntimeId": "Notebook Server", "SupportedDPUSizes": []int{1}},
+		{"ApplicationRuntimeId": "PySpark Worker", "SupportedDPUSizes": []int{1}}}
+	items, next := page(all, in.NextToken, in.MaxResults, 100)
+	return listOut("ApplicationDPUSizes", items, next), nil
+}
+
+// getResourceDashboard answers for the sessions Athena keeps; pogi keeps none, so a well-formed session ARN is never found.
+func (s *Service) getResourceDashboard(c *core.Ctx, in *struct{ ResourceARN string }) (any, error) {
+	_, _, _, res, ok := core.ParseARN(in.ResourceARN)
+	parts := strings.Split(res, "/")
+	if !ok || len(parts) != 4 || parts[0] != "workgroup" || parts[2] != "session" || parts[1] == "" || parts[3] == "" {
+		return nil, invalid("ResourceARN is not complete or invalid")
+	}
+	return nil, invalid("ResourceARN is not found")
+}
+
+func ptrStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }

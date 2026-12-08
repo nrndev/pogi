@@ -6,9 +6,15 @@
 package iam
 
 import (
+	"bytes"
+	"crypto/sha512"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"slices"
@@ -48,6 +54,9 @@ type Account struct {
 	Certs            map[string]*ServerCert      `json:"certs"`
 	Aliases          []string                    `json:"aliases,omitempty"`
 	PasswordPolicy   *PasswordPolicy             `json:"passwordPolicy,omitempty"`
+	MFA              map[string]*VirtualMFA      `json:"mfa,omitempty"` // virtual MFA devices, by serial number
+	Settings         Settings                    `json:"settings"`
+	Root             *User                       `json:"root,omitempty"` // the account root, which user calls accept by its ARN
 }
 
 // The types below use AWS member names, so they are both the persisted state
@@ -84,6 +93,8 @@ type User struct {
 	Keys                    []AccessKey      `query:"-"`
 	Login                   *LoginProfile    `query:"-"`
 	SSHKeys                 []SSHKey         `query:"-"`
+	SSC                     []SSCred         `query:"-"`
+	Certs                   []SigningCert    `query:"-"`
 	UserPolicyList          []PolicyDetail   `json:"-" query:"UserPolicyList"`
 	GroupList               []string         `json:"-" query:"GroupList"`
 	AttachedManagedPolicies []AttachedPolicy `json:"-" query:"AttachedManagedPolicies"`
@@ -101,6 +112,7 @@ type LoginProfile struct {
 	UserName              string
 	CreateDate            core.Time
 	PasswordResetRequired bool
+	Hashes                []string `json:",omitempty" query:"-"` // hashes of the passwords, newest first
 }
 
 // Group is an IAM group; memberships live on the users.
@@ -123,6 +135,7 @@ type Role struct {
 	PermissionsBoundary         *Boundary
 	Tags                        []Tag
 	RoleLastUsed                *struct{} `json:"-" query:"RoleLastUsed"`
+	SourceRoleTemplate          *sourceTemplate
 	perms
 	RolePolicyList          []PolicyDetail    `json:"-" query:"RolePolicyList"`
 	AttachedManagedPolicies []AttachedPolicy  `json:"-" query:"AttachedManagedPolicies"`
@@ -132,32 +145,100 @@ type Role struct {
 // out is a response copy of the role.
 func (r *Role) out() Role {
 	o := *r
-	o.AssumeRolePolicyDocument = enc(o.AssumeRolePolicyDocument)
+	o.AssumeRolePolicyDocument = enc(canonicalTrust(o.AssumeRolePolicyDocument))
 	return o
+}
+
+// canonicalTrust is a trust policy as AWS returns it: white space removed, and the keys of the document and of
+// each statement in AWS's own order, whatever order they were sent in.
+func canonicalTrust(doc string) string {
+	var top map[string]json.RawMessage
+	if json.Unmarshal([]byte(doc), &top) != nil {
+		return compact(doc)
+	}
+	var stmts []json.RawMessage
+	if raw, ok := top["Statement"]; ok {
+		if json.Unmarshal(raw, &stmts) != nil { // a single statement object
+			stmts = []json.RawMessage{raw}
+			if raw[0] != '{' {
+				return compact(doc)
+			}
+		}
+		for i, st := range stmts {
+			var m map[string]json.RawMessage
+			if json.Unmarshal(st, &m) != nil {
+				return compact(doc)
+			}
+			stmts[i] = json.RawMessage(ordered(m, "Sid", "Effect", "Principal", "NotPrincipal", "Action", "NotAction", "Resource", "NotResource", "Condition"))
+		}
+		list, _ := json.Marshal(stmts)
+		top["Statement"] = list
+	}
+	return ordered(top, "Version", "Id", "Statement")
+}
+
+// ordered writes a JSON object with the given keys first, then any others by name, with no white space.
+func ordered(m map[string]json.RawMessage, first ...string) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	n := 0
+	put := func(k string) {
+		v, ok := m[k]
+		if !ok {
+			return
+		}
+		if n > 0 {
+			b.WriteByte(',')
+		}
+		n++
+		kb, _ := json.Marshal(k)
+		b.Write(kb)
+		b.WriteByte(':')
+		b.WriteString(compact(string(v)))
+		delete(m, k)
+	}
+	for _, k := range first {
+		put(k)
+	}
+	for _, k := range core.SortedKeys(m) {
+		put(k)
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+// compact is a JSON document with its white space removed, as AWS returns a stored document. A document that
+// is not JSON comes back as it is.
+func compact(doc string) string {
+	var b bytes.Buffer
+	if json.Compact(&b, []byte(doc)) != nil {
+		return doc
+	}
+	return b.String()
 }
 
 // InstanceProfile holds at most one role, by name.
 type InstanceProfile struct {
 	Path, InstanceProfileName, InstanceProfileId, Arn string
 	CreateDate                                        core.Time
-	Roles                                             []Role `json:"-" query:"Roles"`
-	Tags                                              []Tag
+	Roles                                             []Role   `json:"-" query:"Roles,empty"`
+	Tags                                              []Tag    `query:",empty"`
 	RoleNames                                         []string `query:"-"`
 }
 
 // OIDCProvider is an OpenID Connect identity provider; Url has no scheme.
 type OIDCProvider struct {
 	Arn, Url                     string
-	ClientIDList, ThumbprintList []string
+	ClientIDList, ThumbprintList []string `query:",empty"`
 	CreateDate                   core.Time
-	Tags                         []Tag
+	Tags                         []Tag `query:",empty"`
 }
 
 // SAMLProvider is a SAML identity provider.
 type SAMLProvider struct {
-	Arn, SAMLMetadataDocument string
-	CreateDate                core.Time
-	Tags                      []Tag
+	Arn, SAMLMetadataDocument, SAMLProviderUUID string
+	CreateDate                                  core.Time
+	Tags                                        []Tag
 }
 
 // CertMeta is ServerCertificateMetadata.
@@ -195,94 +276,134 @@ func New(hub *core.Hub) *Service {
 		hub.Authorize[core.AWS] = s.authorize
 	}
 	ops := map[string]core.Handler{
-		"CreateUser":                              core.H(s.createUser),
-		"GetUser":                                 core.H(s.getUser),
-		"ListUsers":                               core.H(s.listUsers),
-		"UpdateUser":                              core.H(s.updateUser),
-		"DeleteUser":                              core.H(s.deleteUser),
-		"CreateAccessKey":                         core.H(s.createAccessKey),
-		"ListAccessKeys":                          core.H(s.listAccessKeys),
-		"UpdateAccessKey":                         core.H(s.updateAccessKey),
-		"DeleteAccessKey":                         core.H(s.deleteAccessKey),
-		"GetAccessKeyLastUsed":                    core.H(s.getAccessKeyLastUsed),
-		"CreateLoginProfile":                      core.H(s.loginProfile),
-		"GetLoginProfile":                         core.H(s.loginProfile),
-		"UpdateLoginProfile":                      core.H(s.loginProfile),
-		"DeleteLoginProfile":                      core.H(s.loginProfile),
-		"ListMFADevices":                          core.H(s.empty),
-		"ListVirtualMFADevices":                   core.H(s.empty),
-		"UploadSSHPublicKey":                      core.H(s.uploadSSHPublicKey),
-		"GetSSHPublicKey":                         core.H(s.getSSHPublicKey),
-		"ListSSHPublicKeys":                       core.H(s.listSSHPublicKeys),
-		"UpdateSSHPublicKey":                      core.H(s.changeSSHPublicKey),
-		"DeleteSSHPublicKey":                      core.H(s.changeSSHPublicKey),
-		"ListSigningCertificates":                 core.H(s.empty),
-		"ListServiceSpecificCredentials":          core.H(s.empty),
-		"CreateGroup":                             core.H(s.createGroup),
-		"GetGroup":                                core.H(s.getGroup),
-		"ListGroups":                              core.H(s.listGroups),
-		"DeleteGroup":                             core.H(s.deleteGroup),
-		"AddUserToGroup":                          core.H(s.membership),
-		"RemoveUserFromGroup":                     core.H(s.membership),
-		"ListGroupsForUser":                       core.H(s.listGroupsForUser),
-		"CreateRole":                              core.H(s.createRole),
-		"GetRole":                                 core.H(s.getRole),
-		"ListRoles":                               core.H(s.listRoles),
-		"UpdateRole":                              core.H(s.updateRole),
-		"UpdateAssumeRolePolicy":                  core.H(s.updateAssumeRolePolicy),
-		"DeleteRole":                              core.H(s.deleteRole),
-		"CreateServiceLinkedRole":                 core.H(s.createServiceLinkedRole),
-		"DeleteServiceLinkedRole":                 core.H(s.deleteServiceLinkedRole),
-		"GetServiceLinkedRoleDeletionStatus":      core.H(s.deletionStatus),
-		"PutUserPermissionsBoundary":              core.H(s.boundary),
-		"DeleteUserPermissionsBoundary":           core.H(s.boundary),
-		"PutRolePermissionsBoundary":              core.H(s.boundary),
-		"DeleteRolePermissionsBoundary":           core.H(s.boundary),
-		"CreatePolicy":                            core.H(s.createPolicy),
-		"GetPolicy":                               core.H(s.getPolicy),
-		"ListPolicies":                            core.H(s.listPolicies),
-		"DeletePolicy":                            core.H(s.deletePolicy),
-		"CreatePolicyVersion":                     core.H(s.createPolicyVersion),
-		"GetPolicyVersion":                        core.H(s.getPolicyVersion),
-		"ListPolicyVersions":                      core.H(s.listPolicyVersions),
-		"DeletePolicyVersion":                     core.H(s.deletePolicyVersion),
-		"SetDefaultPolicyVersion":                 core.H(s.setDefaultPolicyVersion),
-		"ListEntitiesForPolicy":                   core.H(s.listEntitiesForPolicy),
-		"CreateInstanceProfile":                   core.H(s.createInstanceProfile),
-		"GetInstanceProfile":                      core.H(s.getInstanceProfile),
-		"DeleteInstanceProfile":                   core.H(s.deleteInstanceProfile),
-		"ListInstanceProfiles":                    core.H(s.listInstanceProfiles),
-		"AddRoleToInstanceProfile":                core.H(s.profileRole),
-		"RemoveRoleFromInstanceProfile":           core.H(s.profileRole),
-		"ListInstanceProfilesForRole":             core.H(s.listInstanceProfilesForRole),
-		"CreateOpenIDConnectProvider":             core.H(s.createOIDC),
-		"GetOpenIDConnectProvider":                core.H(s.getOIDC),
-		"DeleteOpenIDConnectProvider":             core.H(s.updateOIDC),
-		"AddClientIDToOpenIDConnectProvider":      core.H(s.updateOIDC),
-		"RemoveClientIDFromOpenIDConnectProvider": core.H(s.updateOIDC),
-		"UpdateOpenIDConnectProviderThumbprint":   core.H(s.updateOIDC),
-		"ListOpenIDConnectProviders":              core.H(s.listOIDC),
-		"CreateSAMLProvider":                      core.H(s.createSAML),
-		"GetSAMLProvider":                         core.H(s.samlProvider),
-		"UpdateSAMLProvider":                      core.H(s.samlProvider),
-		"DeleteSAMLProvider":                      core.H(s.samlProvider),
-		"ListSAMLProviders":                       core.H(s.listSAML),
-		"UploadServerCertificate":                 core.H(s.uploadServerCertificate),
-		"GetServerCertificate":                    core.H(s.serverCertificate),
-		"DeleteServerCertificate":                 core.H(s.serverCertificate),
-		"ListServerCertificates":                  core.H(s.listServerCertificates),
-		"GetAccountSummary":                       core.H(s.accountSummary),
-		"CreateAccountAlias":                      core.H(s.accountAlias),
-		"DeleteAccountAlias":                      core.H(s.accountAlias),
-		"ListAccountAliases":                      core.H(s.accountAlias),
-		"GetAccountPasswordPolicy":                core.H(s.passwordPolicy),
-		"UpdateAccountPasswordPolicy":             core.H(s.passwordPolicy),
-		"DeleteAccountPasswordPolicy":             core.H(s.passwordPolicy),
-		"GenerateServiceLastAccessedDetails":      core.H(s.generateServiceLastAccessedDetails),
-		"GetServiceLastAccessedDetails":           core.H(s.getServiceLastAccessedDetails),
-		"GetAccountAuthorizationDetails":          core.H(s.authorizationDetails),
-		"SimulatePrincipalPolicy":                 core.H(s.simulate),
-		"SimulateCustomPolicy":                    core.H(s.simulate),
+		"CreateUser":                                core.H(s.createUser),
+		"UpdateGroup":                               core.H(s.updateGroup),
+		"GetUser":                                   core.H(s.getUser),
+		"ListUsers":                                 core.H(s.listUsers),
+		"UpdateUser":                                core.H(s.updateUser),
+		"DeleteUser":                                core.H(s.deleteUser),
+		"CreateAccessKey":                           core.H(s.createAccessKey),
+		"ListAccessKeys":                            core.H(s.listAccessKeys),
+		"UpdateAccessKey":                           core.H(s.updateAccessKey),
+		"DeleteAccessKey":                           core.H(s.deleteAccessKey),
+		"GetAccessKeyLastUsed":                      core.H(s.getAccessKeyLastUsed),
+		"CreateLoginProfile":                        core.H(s.loginProfile),
+		"GetLoginProfile":                           core.H(s.loginProfile),
+		"UpdateLoginProfile":                        core.H(s.loginProfile),
+		"DeleteLoginProfile":                        core.H(s.loginProfile),
+		"ListMFADevices":                            core.H(s.listMFADevices),
+		"CreateVirtualMFADevice":                    core.H(s.createVirtualMFADevice),
+		"DeleteVirtualMFADevice":                    core.H(s.deleteVirtualMFADevice),
+		"ListVirtualMFADevices":                     core.H(s.listVirtualMFADevices),
+		"EnableMFADevice":                           core.H(s.mfaDevice),
+		"ResyncMFADevice":                           core.H(s.mfaDevice),
+		"DeactivateMFADevice":                       core.H(s.mfaDevice),
+		"GetMFADevice":                              core.H(s.getMFADevice),
+		"UploadSSHPublicKey":                        core.H(s.uploadSSHPublicKey),
+		"GetSSHPublicKey":                           core.H(s.getSSHPublicKey),
+		"ListSSHPublicKeys":                         core.H(s.listSSHPublicKeys),
+		"UpdateSSHPublicKey":                        core.H(s.changeSSHPublicKey),
+		"DeleteSSHPublicKey":                        core.H(s.changeSSHPublicKey),
+		"UploadSigningCertificate":                  core.H(s.uploadSigningCertificate),
+		"ListSigningCertificates":                   core.H(s.listSigningCertificates),
+		"UpdateSigningCertificate":                  core.H(s.changeSigningCertificate),
+		"DeleteSigningCertificate":                  core.H(s.changeSigningCertificate),
+		"CreateServiceSpecificCredential":           core.H(s.createSSC),
+		"ListServiceSpecificCredentials":            core.H(s.listSSC),
+		"UpdateServiceSpecificCredential":           core.H(s.changeSSC),
+		"ResetServiceSpecificCredential":            core.H(s.changeSSC),
+		"DeleteServiceSpecificCredential":           core.H(s.changeSSC),
+		"CreateGroup":                               core.H(s.createGroup),
+		"GetGroup":                                  core.H(s.getGroup),
+		"ListGroups":                                core.H(s.listGroups),
+		"DeleteGroup":                               core.H(s.deleteGroup),
+		"AddUserToGroup":                            core.H(s.membership),
+		"RemoveUserFromGroup":                       core.H(s.membership),
+		"ListGroupsForUser":                         core.H(s.listGroupsForUser),
+		"CreateRole":                                core.H(s.createRole),
+		"GetRole":                                   core.H(s.getRole),
+		"ListRoles":                                 core.H(s.listRoles),
+		"UpdateRole":                                core.H(s.updateRole),
+		"UpdateAssumeRolePolicy":                    core.H(s.updateAssumeRolePolicy),
+		"DeleteRole":                                core.H(s.deleteRole),
+		"CreateServiceLinkedRole":                   core.H(s.createServiceLinkedRole),
+		"DeleteServiceLinkedRole":                   core.H(s.deleteServiceLinkedRole),
+		"GetServiceLinkedRoleDeletionStatus":        core.H(s.deletionStatus),
+		"PutUserPermissionsBoundary":                core.H(s.boundary),
+		"DeleteUserPermissionsBoundary":             core.H(s.boundary),
+		"PutRolePermissionsBoundary":                core.H(s.boundary),
+		"DeleteRolePermissionsBoundary":             core.H(s.boundary),
+		"CreatePolicy":                              core.H(s.createPolicy),
+		"GetPolicy":                                 core.H(s.getPolicy),
+		"ListPolicies":                              core.H(s.listPolicies),
+		"DeletePolicy":                              core.H(s.deletePolicy),
+		"CreatePolicyVersion":                       core.H(s.createPolicyVersion),
+		"GetPolicyVersion":                          core.H(s.getPolicyVersion),
+		"ListPolicyVersions":                        core.H(s.listPolicyVersions),
+		"DeletePolicyVersion":                       core.H(s.deletePolicyVersion),
+		"SetDefaultPolicyVersion":                   core.H(s.setDefaultPolicyVersion),
+		"ListEntitiesForPolicy":                     core.H(s.listEntitiesForPolicy),
+		"CreateInstanceProfile":                     core.H(s.createInstanceProfile),
+		"GetInstanceProfile":                        core.H(s.getInstanceProfile),
+		"DeleteInstanceProfile":                     core.H(s.deleteInstanceProfile),
+		"ListInstanceProfiles":                      core.H(s.listInstanceProfiles),
+		"AddRoleToInstanceProfile":                  core.H(s.profileRole),
+		"RemoveRoleFromInstanceProfile":             core.H(s.profileRole),
+		"ListInstanceProfilesForRole":               core.H(s.listInstanceProfilesForRole),
+		"CreateOpenIDConnectProvider":               core.H(s.createOIDC),
+		"GetOpenIDConnectProvider":                  core.H(s.getOIDC),
+		"DeleteOpenIDConnectProvider":               core.H(s.updateOIDC),
+		"AddClientIDToOpenIDConnectProvider":        core.H(s.updateOIDC),
+		"RemoveClientIDFromOpenIDConnectProvider":   core.H(s.updateOIDC),
+		"UpdateOpenIDConnectProviderThumbprint":     core.H(s.updateOIDC),
+		"ListOpenIDConnectProviders":                core.H(s.listOIDC),
+		"CreateSAMLProvider":                        core.H(s.createSAML),
+		"GetSAMLProvider":                           core.H(s.samlProvider),
+		"UpdateSAMLProvider":                        core.H(s.samlProvider),
+		"DeleteSAMLProvider":                        core.H(s.samlProvider),
+		"ListSAMLProviders":                         core.H(s.listSAML),
+		"UpdateServerCertificate":                   core.H(s.updateServerCertificate),
+		"UpdateRoleDescription":                     core.H(s.updateRoleDescription),
+		"UploadServerCertificate":                   core.H(s.uploadServerCertificate),
+		"GetServerCertificate":                      core.H(s.serverCertificate),
+		"DeleteServerCertificate":                   core.H(s.serverCertificate),
+		"ListServerCertificates":                    core.H(s.listServerCertificates),
+		"GetAccountSummary":                         core.H(s.accountSummary),
+		"CreateAccountAlias":                        core.H(s.accountAlias),
+		"DeleteAccountAlias":                        core.H(s.accountAlias),
+		"ListAccountAliases":                        core.H(s.accountAlias),
+		"GetAccountPasswordPolicy":                  core.H(s.passwordPolicy),
+		"UpdateAccountPasswordPolicy":               core.H(s.passwordPolicy),
+		"DeleteAccountPasswordPolicy":               core.H(s.passwordPolicy),
+		"GetAccountProperties":                      core.H(s.getAccountProperties),
+		"PutAccountProperties":                      core.H(s.putAccountProperties),
+		"SetSecurityTokenServicePreferences":        core.H(s.setSTSPreferences),
+		"EnableOutboundWebIdentityFederation":       core.H(s.outboundFederation),
+		"DisableOutboundWebIdentityFederation":      core.H(s.outboundFederation),
+		"GetOutboundWebIdentityFederationInfo":      core.H(s.outboundFederation),
+		"GenerateCredentialReport":                  core.H(s.generateCredentialReport),
+		"GetCredentialReport":                       core.H(s.getCredentialReport),
+		"ChangePassword":                            core.H(s.changePassword),
+		"GenerateServiceLastAccessedDetails":        core.H(s.generateServiceLastAccessedDetails),
+		"GetServiceLastAccessedDetails":             core.H(s.getServiceLastAccessedDetails),
+		"GetAccountAuthorizationDetails":            core.H(s.authorizationDetails),
+		"SimulatePrincipalPolicy":                   core.H(s.simulate),
+		"SimulateCustomPolicy":                      core.H(s.simulate),
+		"GetContextKeysForPrincipalPolicy":          core.H(s.contextKeys),
+		"GetContextKeysForCustomPolicy":             core.H(s.contextKeys),
+		"GetRoleTemplateVersion":                    core.H(s.getRoleTemplateVersion),
+		"AcquireRole":                               core.H(s.acquireRole),
+		"ListDelegationRequests":                    core.H(s.listDelegationRequests),
+		"GetDelegationRequest":                      core.H(s.delegationNotFound),
+		"AcceptDelegationRequest":                   core.H(s.delegationNotFound),
+		"RejectDelegationRequest":                   core.H(s.delegationNotFound),
+		"AssociateDelegationRequest":                core.H(s.delegationNotFound),
+		"UpdateDelegationRequest":                   core.H(s.delegationNotFound),
+		"SendDelegationToken":                       core.H(s.delegationNotFound),
+		"CreateDelegationRequest":                   core.H(s.createDelegationRequest),
+		"GetHumanReadableSummary":                   core.H(s.getHumanReadableSummary),
+		"ListPoliciesGrantingServiceAccess":         core.H(s.listPoliciesGrantingServiceAccess),
+		"GetServiceLastAccessedDetailsWithEntities": core.H(s.getServiceLastAccessedDetailsWithEntities),
 	}
 	for _, kind := range []string{"User", "Group", "Role"} {
 		ops["Attach"+kind+"Policy"] = core.H(s.attach)
@@ -293,7 +414,7 @@ func New(hub *core.Hub) *Service {
 		ops["Delete"+kind+"Policy"] = core.H(s.deleteInline)
 		ops["List"+kind+"Policies"] = core.H(s.listInline)
 	}
-	for _, kind := range []string{"User", "Role", "Policy", "InstanceProfile", "OpenIDConnectProvider", "SAMLProvider", "ServerCertificate"} {
+	for _, kind := range []string{"User", "Role", "Policy", "InstanceProfile", "OpenIDConnectProvider", "SAMLProvider", "ServerCertificate", "MFADevice"} {
 		ops["Tag"+kind] = core.H(s.tags)
 		ops["Untag"+kind] = core.H(s.tags)
 		ops["List"+kind+"Tags"] = core.H(s.tags)
@@ -392,10 +513,22 @@ func get[T any](m map[string]*T, kind, name string) (*T, error) {
 	if v := m[lower(name)]; v != nil {
 		return v, nil
 	}
+	if err := checkLookup(kind, name); err != nil {
+		return nil, err
+	}
+	switch kind {
+	case "instance profile":
+		return nil, core.Errorf(404, "NoSuchEntity", "Instance Profile %s cannot be found.", name)
+	case "server certificate":
+		return nil, core.Errorf(404, "NoSuchEntity", "The Server Certificate with name %s cannot be found.", name)
+	}
 	return nil, core.Errorf(404, "NoSuchEntity", "The %s with name %s cannot be found.", kind, name)
 }
 
 func exists(kind, name string) error {
+	if kind == "Instance Profile" {
+		return core.Errorf(409, "EntityAlreadyExists", "Instance Profile %s already exists.", name)
+	}
 	return core.Errorf(409, "EntityAlreadyExists", "%s with name %s already exists.", kind, name)
 }
 
@@ -417,8 +550,36 @@ func without[T any](s []T, i int) []T { return append(s[:i:i], s[i+1:]...) }
 var namePattern = regexp.MustCompile(`^[\w+=,.@-]+$`)
 
 func checkName(field, name string, max int) error {
-	if len(name) == 0 || len(name) > max || !namePattern.MatchString(name) {
-		return core.Errorf(400, "ValidationError", "1 validation error detected: Value '%s' at '%s' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\w+=,.@-]+ and have length between 1 and %d", name, field, max)
+	switch {
+	case len(name) > max:
+		return core.Errorf(400, "ValidationError", "1 validation error detected: Value at '%s' failed to satisfy constraint: Member must have length less than or equal to %d", field, max)
+	case len(name) == 0:
+		return core.Errorf(400, "ValidationError", "1 validation error detected: Value at '%s' failed to satisfy constraint: Member must not be null", field)
+	case !namePattern.MatchString(name):
+		return core.Errorf(400, "ValidationError", "1 validation error detected: Value at '%s' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\w+=,.@-]+", field)
+	}
+	return nil
+}
+
+// checkLookup refuses a name that no entity of that kind could have, as AWS does before it looks, so that an ARN
+// passed for a name is told apart from a missing entity.
+func checkLookup(kind, name string) error {
+	if name == "" || namePattern.MatchString(name) {
+		return nil
+	}
+	switch kind {
+	case "user", "role", "group":
+		return core.Errorf(400, "ValidationError", "The specified value for %sName is invalid. It must contain only alphanumeric characters and/or the following: +=,.@_-", kind)
+	case "instance profile":
+		return core.Errorf(400, "ValidationError", "1 validation error detected: Value at 'instanceProfileName' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\w+=,.@-]+")
+	}
+	return nil
+}
+
+// checkPrefix refuses a PathPrefix that does not begin with a slash.
+func checkPrefix(p string) error {
+	if p != "" && !strings.HasPrefix(p, "/") {
+		return core.Errorf(400, "ValidationError", "The specified value for pathPrefix is invalid. It must begin with the / character and contain only alphanumeric characters and/or / characters.")
 	}
 	return nil
 }
@@ -433,24 +594,51 @@ func checkPath(p string) (string, error) {
 	return p, nil
 }
 
-// page returns one page of items after an offset Marker.
-func page[T any](key string, items []T, marker string, maxItems int) map[string]any {
-	start, _ := strconv.Atoi(marker)
-	start = min(max(start, 0), len(items))
-	if maxItems <= 0 {
-		maxItems = 100
+// page returns one page of items after an offset Marker. MaxItems is 1 to 1000, 100 when not given; a Marker that
+// this service did not hand out is refused.
+// A marker is opaque, as in AWS: the offset, padded and base64 coded.
+func encodeMarker(n int) string {
+	return base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%-96d", n)))
+}
+
+func decodeMarker(m string) (int, error) {
+	b, err := base64.StdEncoding.DecodeString(m)
+	if err != nil {
+		return 0, err
 	}
-	end := min(start+maxItems, len(items))
-	out := map[string]any{key: items[start:end], "IsTruncated": end < len(items)}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err == nil && n < 0 {
+		err = errors.New("negative")
+	}
+	return n, err
+}
+
+func page[T any](key string, items []T, marker string, maxItems *int) (any, error) {
+	start := 0
+	if marker != "" {
+		var err error
+		if start, err = decodeMarker(marker); err != nil || start > len(items) {
+			return nil, core.Errorf(400, "ValidationError", "Invalid Marker.")
+		}
+	}
+	n := 100
+	if maxItems != nil {
+		if err := rangeError("maxItems", *maxItems, 1, 1000); err != nil {
+			return nil, err
+		}
+		n = *maxItems
+	}
+	end := min(start+n, len(items))
+	out := map[string]any{key: core.Listed[T](items[start:end]), "IsTruncated": end < len(items)}
 	if end < len(items) {
-		out["Marker"] = strconv.Itoa(end)
+		out["Marker"] = encodeMarker(end)
 	}
-	return out
+	return out, nil
 }
 
 type listInput struct {
 	PathPrefix, Marker string
-	MaxItems           int
+	MaxItems           *int
 }
 
 func (s *Service) empty(*core.Ctx, *struct{}) (any, error) {
@@ -476,7 +664,7 @@ func (s *Service) createUser(c *core.Ctx, in *struct {
 	if a.Users[lower(in.UserName)] != nil {
 		return nil, exists("User", in.UserName)
 	}
-	b, err := s.boundaryOf(in.PermissionsBoundary)
+	b, err := s.boundaryOf(c, in.PermissionsBoundary)
 	if err != nil {
 		return nil, err
 	}
@@ -495,6 +683,19 @@ func caller(c *core.Ctx) string {
 	return res[strings.LastIndex(res, "/")+1:]
 }
 
+// user is get for a user name. The account root's ARN names a user without a name: it can join groups and
+// has keys, but is not in the user list; lock held.
+func (s *Service) user(c *core.Ctx, name string) (*User, error) {
+	a := s.acct(c.Account)
+	if name != "" && strings.HasPrefix(name, "arn:") && name == "arn:"+strings.Split(c.Principal, ":")[1]+":iam::"+c.Account+":root" {
+		if a.Root == nil {
+			a.Root = &User{UserName: name, Path: "/", UserId: c.Account, Arn: name}
+		}
+		return a.Root, nil
+	}
+	return get(a.Users, "user", name)
+}
+
 // userOrCaller resolves name, or the calling user when name is empty; lock held.
 func (s *Service) userOrCaller(c *core.Ctx, name string) (*User, error) {
 	if name == "" {
@@ -502,12 +703,12 @@ func (s *Service) userOrCaller(c *core.Ctx, name string) (*User, error) {
 			return nil, core.Errorf(400, "ValidationError", "Must specify userName when calling with non-User credentials")
 		}
 	}
-	return get(s.acct(c.Account).Users, "user", name)
+	return s.user(c, name)
 }
 
 func (s *Service) getUser(c *core.Ctx, in *struct{ UserName string }) (any, error) {
 	if in.UserName == "" && strings.HasSuffix(c.Principal, ":root") {
-		return map[string]any{"User": User{UserId: c.Account, Arn: c.Principal, CreateDate: core.Time(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))}}, nil
+		return map[string]any{"User": User{UserId: c.Account, UserName: c.Principal, Path: "/", Arn: c.Principal, CreateDate: core.Time(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))}}, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -519,6 +720,9 @@ func (s *Service) getUser(c *core.Ctx, in *struct{ UserName string }) (any, erro
 }
 
 func (s *Service) listUsers(c *core.Ctx, in *listInput) (any, error) {
+	if err := checkPrefix(in.PathPrefix); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
@@ -528,14 +732,14 @@ func (s *Service) listUsers(c *core.Ctx, in *listInput) (any, error) {
 			out = append(out, *u)
 		}
 	}
-	return page("Users", out, in.Marker, in.MaxItems), nil
+	return page("Users", out, in.Marker, in.MaxItems)
 }
 
 func (s *Service) updateUser(c *core.Ctx, in *struct{ UserName, NewUserName, NewPath string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
-	u, err := get(a.Users, "user", in.UserName)
+	u, err := s.user(c, in.UserName)
 	if err != nil {
 		return nil, err
 	}
@@ -561,18 +765,62 @@ func (s *Service) updateUser(c *core.Ctx, in *struct{ UserName, NewUserName, New
 	return nil, nil
 }
 
+func (s *Service) updateGroup(c *core.Ctx, in *struct{ GroupName, NewGroupName, NewPath string }) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.acct(c.Account)
+	g, err := get(a.Groups, "group", in.GroupName)
+	if err != nil {
+		return nil, err
+	}
+	path, name := g.Path, g.GroupName
+	if in.NewPath != "" {
+		if path, err = checkPath(in.NewPath); err != nil {
+			return nil, err
+		}
+	}
+	if in.NewGroupName != "" {
+		if err := checkName("newGroupName", in.NewGroupName, 128); err != nil {
+			return nil, err
+		}
+		if o := a.Groups[lower(in.NewGroupName)]; o != nil && o != g {
+			return nil, exists("Group", in.NewGroupName)
+		}
+		name = in.NewGroupName
+	}
+	for _, u := range a.Users {
+		for i, n := range u.Groups {
+			if n == g.GroupName {
+				u.Groups[i] = name
+			}
+		}
+	}
+	delete(a.Groups, lower(g.GroupName))
+	g.GroupName, g.Path, g.Arn = name, path, iamARN(c, "group", path, name)
+	a.Groups[lower(name)] = g
+	return nil, nil
+}
+
 func (s *Service) deleteUser(c *core.Ctx, in *struct{ UserName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
-	u, err := get(a.Users, "user", in.UserName)
+	u, err := s.user(c, in.UserName)
 	if err != nil {
 		return nil, err
 	}
 	switch {
 	case len(u.Keys) > 0:
 		return nil, conflict("must delete access keys first")
-	case len(u.Inline) > 0 || len(u.Attached) > 0:
+	case len(u.Certs) > 0:
+		return nil, conflict("must delete signing certificates first")
+	case len(u.SSC) > 0:
+		return nil, conflict("must delete service specific credentials first")
+	case a.mfaOf(u.UserName) > 0:
+		return nil, conflict("must remove tokens from principal first")
+	case len(u.Attached) > 0:
+		return nil, conflict("must detach all policies first")
+	case len(u.Inline) > 0:
 		return nil, conflict("must delete policies first")
 	case len(u.Groups) > 0:
 		return nil, conflict("must remove users from group first")
@@ -650,7 +898,7 @@ func (s *Service) UserKey(account, user string) (akid, secret string, made bool,
 
 func (s *Service) listAccessKeys(c *core.Ctx, in *struct {
 	UserName, Marker string
-	MaxItems         int
+	MaxItems         *int
 }) (any, error) {
 	if in.UserName == "" && caller(c) == "" { // root keys are not modeled
 		return map[string]any{"IsTruncated": false}, nil
@@ -666,11 +914,16 @@ func (s *Service) listAccessKeys(c *core.Ctx, in *struct {
 		k.UserName, k.SecretAccessKey = u.UserName, ""
 		keys[i] = k
 	}
-	return page("AccessKeyMetadata", keys, in.Marker, in.MaxItems), nil
+	return page("AccessKeyMetadata", keys, in.Marker, in.MaxItems)
 }
 
 // key finds an access key of the account (of userName, when given); lock held.
 func (s *Service) key(c *core.Ctx, userName, id string) (*User, int, error) {
+	if userName != "" {
+		if _, err := s.user(c, userName); err != nil {
+			return nil, 0, err
+		}
+	}
 	for _, u := range s.acct(c.Account).Users {
 		if userName != "" && !strings.EqualFold(u.UserName, userName) {
 			continue
@@ -739,10 +992,19 @@ func (s *Service) loginProfile(c *core.Ctx, in *struct {
 	case c.Op == "CreateLoginProfile" && u.Login != nil:
 		return nil, core.Errorf(409, "EntityAlreadyExists", "Login Profile for user %s already exists.", u.UserName)
 	case c.Op == "CreateLoginProfile":
-		u.Login = &LoginProfile{CreateDate: now(), PasswordResetRequired: in.PasswordResetRequired != nil && *in.PasswordResetRequired}
+		lp := &LoginProfile{CreateDate: now(), PasswordResetRequired: in.PasswordResetRequired != nil && *in.PasswordResetRequired}
+		if err := s.acct(c.Account).setPassword(lp, in.Password); err != nil {
+			return nil, err
+		}
+		u.Login = lp
 	case u.Login == nil:
 		return nil, core.Errorf(404, "NoSuchEntity", "Login Profile for User %s cannot be found.", u.UserName)
 	case c.Op == "UpdateLoginProfile":
+		if in.Password != "" {
+			if err := s.acct(c.Account).setPassword(u.Login, in.Password); err != nil {
+				return nil, err
+			}
+		}
 		if in.PasswordResetRequired != nil {
 			u.Login.PasswordResetRequired = *in.PasswordResetRequired
 		}
@@ -757,14 +1019,17 @@ func (s *Service) loginProfile(c *core.Ctx, in *struct {
 }
 
 // boundaryOf validates a permissions boundary policy ARN.
-func (s *Service) boundaryOf(arn string) (*Boundary, error) {
+func (s *Service) boundaryOf(c *core.Ctx, arn string) (*Boundary, error) {
 	if arn == "" {
 		return nil, nil
 	}
-	if _, err := s.policy(arn); err != nil {
+	if _, err := s.attachable(c, arn); err != nil {
+		if e, ok := err.(*core.Error); ok && e.Code == "NoSuchEntity" {
+			err = core.Errorf(404, "NoSuchEntity", "Scope ARN: %s does not exist or is not attachable.", arn)
+		}
 		return nil, err
 	}
-	return &Boundary{"PermissionsBoundaryPolicy", arn}, nil
+	return &Boundary{"Policy", arn}, nil
 }
 
 func (s *Service) boundary(c *core.Ctx, in *struct{ UserName, RoleName, PermissionsBoundary string }) (any, error) {
@@ -772,24 +1037,34 @@ func (s *Service) boundary(c *core.Ctx, in *struct{ UserName, RoleName, Permissi
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
 	var b **Boundary
+	var id string
 	if strings.Contains(c.Op, "User") {
-		u, err := get(a.Users, "user", in.UserName)
+		u, err := s.user(c, in.UserName)
+		if e, ok := err.(*core.Error); ok && e.Code == "NoSuchEntity" {
+			err = core.Errorf(404, "NoSuchEntity", "User %s was not found.", in.UserName)
+		}
 		if err != nil {
 			return nil, err
 		}
-		b = &u.PermissionsBoundary
+		b, id = &u.PermissionsBoundary, u.UserId
 	} else {
 		r, err := get(a.Roles, "role", in.RoleName)
 		if err != nil {
 			return nil, err
 		}
-		b = &r.PermissionsBoundary
+		if err := protectedRole(c, r); err != nil {
+			return nil, err
+		}
+		b, id = &r.PermissionsBoundary, r.RoleId
 	}
 	if strings.HasPrefix(c.Op, "Delete") {
+		if *b == nil {
+			return nil, core.Errorf(404, "NoSuchEntity", "Principal %s does not have scope", id)
+		}
 		*b = nil
 		return nil, nil
 	}
-	nb, err := s.boundaryOf(in.PermissionsBoundary)
+	nb, err := s.boundaryOf(c, in.PermissionsBoundary)
 	if err != nil {
 		return nil, err
 	}
@@ -820,7 +1095,7 @@ func (s *Service) createGroup(c *core.Ctx, in *struct{ GroupName, Path string })
 
 func (s *Service) getGroup(c *core.Ctx, in *struct {
 	GroupName, Marker string
-	MaxItems          int
+	MaxItems          *int
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -835,12 +1110,19 @@ func (s *Service) getGroup(c *core.Ctx, in *struct {
 			users = append(users, *u)
 		}
 	}
-	out := page("Users", users, in.Marker, in.MaxItems)
+	res, err := page("Users", users, in.Marker, in.MaxItems)
+	if err != nil {
+		return nil, err
+	}
+	out := res.(map[string]any)
 	out["Group"] = *g
 	return out, nil
 }
 
 func (s *Service) listGroups(c *core.Ctx, in *listInput) (any, error) {
+	if err := checkPrefix(in.PathPrefix); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
@@ -850,7 +1132,7 @@ func (s *Service) listGroups(c *core.Ctx, in *listInput) (any, error) {
 			out = append(out, *g)
 		}
 	}
-	return page("Groups", out, in.Marker, in.MaxItems), nil
+	return page("Groups", out, in.Marker, in.MaxItems)
 }
 
 func (s *Service) deleteGroup(c *core.Ctx, in *struct{ GroupName string }) (any, error) {
@@ -866,8 +1148,11 @@ func (s *Service) deleteGroup(c *core.Ctx, in *struct{ GroupName string }) (any,
 			return nil, conflict("must remove users from group first")
 		}
 	}
-	if len(g.Inline) > 0 || len(g.Attached) > 0 {
+	if len(g.Inline) > 0 {
 		return nil, conflict("must delete policies first")
+	}
+	if len(g.Attached) > 0 {
+		return nil, conflict("must detach all policies first")
 	}
 	delete(a.Groups, lower(g.GroupName))
 	return nil, nil
@@ -877,16 +1162,18 @@ func (s *Service) membership(c *core.Ctx, in *struct{ GroupName, UserName string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
-	g, err := get(a.Groups, "group", in.GroupName)
+	u, err := s.user(c, in.UserName)
 	if err != nil {
 		return nil, err
 	}
-	u, err := get(a.Users, "user", in.UserName)
+	g, err := get(a.Groups, "group", in.GroupName)
 	if err != nil {
 		return nil, err
 	}
 	i := slices.Index(u.Groups, g.GroupName)
 	switch {
+	case c.Op == "AddUserToGroup" && i < 0 && len(u.Groups) >= 10:
+		return nil, core.Errorf(409, "LimitExceeded", "The maximum number of groups per user is exceeded for user: %s.", u.UserName)
 	case c.Op == "AddUserToGroup" && i < 0:
 		u.Groups = append(u.Groups, g.GroupName)
 	case c.Op == "RemoveUserFromGroup" && i >= 0:
@@ -897,12 +1184,12 @@ func (s *Service) membership(c *core.Ctx, in *struct{ GroupName, UserName string
 
 func (s *Service) listGroupsForUser(c *core.Ctx, in *struct {
 	UserName, Marker string
-	MaxItems         int
+	MaxItems         *int
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
-	u, err := get(a.Users, "user", in.UserName)
+	u, err := s.user(c, in.UserName)
 	if err != nil {
 		return nil, err
 	}
@@ -912,7 +1199,7 @@ func (s *Service) listGroupsForUser(c *core.Ctx, in *struct {
 			out = append(out, *g)
 		}
 	}
-	return page("Groups", out, in.Marker, in.MaxItems), nil
+	return page("Groups", out, in.Marker, in.MaxItems)
 }
 
 // ---- roles ----
@@ -936,7 +1223,7 @@ func (s *Service) createRole(c *core.Ctx, in *struct {
 	if err := checkName("roleName", in.RoleName, 64); err != nil {
 		return nil, err
 	}
-	if err := checkDoc(in.AssumeRolePolicyDocument, true); err != nil {
+	if err := checkDoc(in.AssumeRolePolicyDocument, true, true); err != nil {
 		return nil, err
 	}
 	if in.MaxSessionDuration == 0 {
@@ -951,7 +1238,10 @@ func (s *Service) createRole(c *core.Ctx, in *struct {
 	if a.Roles[lower(in.RoleName)] != nil {
 		return nil, exists("Role", in.RoleName)
 	}
-	b, err := s.boundaryOf(in.PermissionsBoundary)
+	if err := checkTrust(in.AssumeRolePolicyDocument, a.principalExists(c.Account)); err != nil {
+		return nil, err
+	}
+	b, err := s.boundaryOf(c, in.PermissionsBoundary)
 	if err != nil {
 		return nil, err
 	}
@@ -959,7 +1249,33 @@ func (s *Service) createRole(c *core.Ctx, in *struct {
 		AssumeRolePolicyDocument: in.AssumeRolePolicyDocument, Description: in.Description, MaxSessionDuration: in.MaxSessionDuration,
 		PermissionsBoundary: b, Tags: in.Tags}
 	a.Roles[lower(r.RoleName)] = r
-	return map[string]any{"Role": r.out()}, nil
+	o := r.out()
+	o.AssumeRolePolicyDocument = enc(r.AssumeRolePolicyDocument) // CreateRole echoes the document as sent
+	return map[string]any{"Role": o}, nil
+}
+
+// principalExists returns a check for the user and role ARNs of one account; other accounts' ARNs pass.
+func (a *Account) principalExists(account string) func(string) bool {
+	return func(arn string) bool {
+		_, _, owner, res, _ := core.ParseARN(arn)
+		kind, rest, _ := strings.Cut(res, "/")
+		name := rest[strings.LastIndex(rest, "/")+1:]
+		switch {
+		case owner != account:
+			return true
+		case kind == "user":
+			return a.Users[lower(name)] != nil
+		}
+		return a.Roles[lower(name)] != nil
+	}
+}
+
+// protectedRole refuses a change to a service-linked role: only its service may change it.
+func protectedRole(c *core.Ctx, r *Role) error {
+	if c.Internal || !strings.HasPrefix(r.Path, "/aws-service-role/") {
+		return nil
+	}
+	return core.Errorf(400, "UnmodifiableEntity", "Cannot perform the operation on the protected role '%s' - this role is only modifiable by AWS", r.RoleName)
 }
 
 // RoleExists tells STS whether a role exists in an account.
@@ -996,6 +1312,9 @@ func (s *Service) getRole(c *core.Ctx, in *struct{ RoleName string }) (any, erro
 }
 
 func (s *Service) listRoles(c *core.Ctx, in *listInput) (any, error) {
+	if err := checkPrefix(in.PathPrefix); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
@@ -1005,7 +1324,7 @@ func (s *Service) listRoles(c *core.Ctx, in *listInput) (any, error) {
 			out = append(out, r.out())
 		}
 	}
-	return page("Roles", out, in.Marker, in.MaxItems), nil
+	return page("Roles", out, in.Marker, in.MaxItems)
 }
 
 func (s *Service) updateRole(c *core.Ctx, in *struct {
@@ -1024,6 +1343,9 @@ func (s *Service) updateRole(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	if in.MaxSessionDuration != 0 && strings.HasPrefix(r.Path, "/aws-service-role/") {
+		return nil, core.Errorf(400, "UnmodifiableEntity", "%s is an AWS service linked role, max session duration cannot be changed.", r.RoleName)
+	}
 	if in.Description != nil {
 		r.Description = *in.Description
 	}
@@ -1034,13 +1356,20 @@ func (s *Service) updateRole(c *core.Ctx, in *struct {
 }
 
 func (s *Service) updateAssumeRolePolicy(c *core.Ctx, in *struct{ RoleName, PolicyDocument string }) (any, error) {
-	if err := checkDoc(in.PolicyDocument, true); err != nil {
-		return nil, err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, err := get(s.acct(c.Account).Roles, "role", in.RoleName)
+	a := s.acct(c.Account)
+	r, err := get(a.Roles, "role", in.RoleName)
 	if err != nil {
+		return nil, err
+	}
+	if err := protectedRole(c, r); err != nil {
+		return nil, err
+	}
+	if err := checkDoc(in.PolicyDocument, true, true); err != nil {
+		return nil, err
+	}
+	if err := checkTrust(in.PolicyDocument, a.principalExists(c.Account)); err != nil {
 		return nil, err
 	}
 	r.AssumeRolePolicyDocument = in.PolicyDocument
@@ -1055,16 +1384,19 @@ func (s *Service) deleteRole(c *core.Ctx, in *struct{ RoleName string }) (any, e
 	if err != nil {
 		return nil, err
 	}
-	if len(r.Attached) > 0 {
-		return nil, conflict("must detach all policies first")
-	}
-	if len(r.Inline) > 0 {
-		return nil, conflict("must delete policies first")
+	if err := protectedRole(c, r); err != nil {
+		return nil, err
 	}
 	for _, ip := range a.InstanceProfiles {
 		if slices.Contains(ip.RoleNames, r.RoleName) {
 			return nil, conflict("must remove roles from instance profile first")
 		}
+	}
+	if len(r.Attached) > 0 {
+		return nil, conflict("must detach all policies first")
+	}
+	if len(r.Inline) > 0 {
+		return nil, conflict("must delete policies first")
 	}
 	delete(a.Roles, lower(r.RoleName))
 	return nil, nil
@@ -1101,25 +1433,35 @@ func (s *Service) createServiceLinkedRole(c *core.Ctx, in *struct{ AWSServiceNam
 		return nil, core.Errorf(400, "InvalidInput", "Service role name %s has been taken in this account, please try a different suffix.", name)
 	}
 	r := &Role{Path: path, RoleName: name, RoleId: newID("AROA"), Arn: iamARN(c, "role", path, name), CreateDate: now(),
-		AssumeRolePolicyDocument: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":["` + in.AWSServiceName + `"]},"Action":["sts:AssumeRole"]}]}`,
+		AssumeRolePolicyDocument: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"` + in.AWSServiceName + `"},"Action":"sts:AssumeRole"}]}`,
 		Description:              in.Description, MaxSessionDuration: 3600}
 	a.Roles[lower(name)] = r
-	return map[string]any{"Role": r.out()}, nil
+	o := r.out()
+	// the answer to the create shows the document in the form AWS makes it
+	o.AssumeRolePolicyDocument = enc(`{"Version": "2012-10-17", "Statement": [{"Action": ["sts:AssumeRole"], "Effect": "Allow", "Principal": {"Service": ["` + in.AWSServiceName + `"]}}]}`)
+	return map[string]any{"Role": o}, nil
 }
 
 func (s *Service) deleteServiceLinkedRole(c *core.Ctx, in *struct{ RoleName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
-	r, err := get(a.Roles, "role", in.RoleName)
-	if err != nil {
-		return nil, err
+	r := a.Roles[lower(in.RoleName)]
+	if r == nil || !strings.HasPrefix(r.Path, "/aws-service-role/") {
+		return nil, core.Errorf(404, "NoSuchEntity", "Cannot find the service role to delete.")
 	}
 	delete(a.Roles, lower(r.RoleName))
-	return map[string]string{"DeletionTaskId": "task" + r.Path + r.RoleName + "/" + core.UUID()}, nil
+	task := "task" + r.Path + r.RoleName + "/" + core.UUID()
+	a.Settings.DeletionTasks = append(a.Settings.DeletionTasks, task)
+	return map[string]string{"DeletionTaskId": task}, nil
 }
 
-func (s *Service) deletionStatus(*core.Ctx, *struct{ DeletionTaskId string }) (any, error) {
+func (s *Service) deletionStatus(c *core.Ctx, in *struct{ DeletionTaskId string }) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.Contains(s.acct(c.Account).Settings.DeletionTasks, in.DeletionTaskId) {
+		return nil, core.Errorf(404, "NoSuchEntity", "Cannot find deletion status for given id.")
+	}
 	return map[string]string{"Status": "SUCCEEDED"}, nil
 }
 
@@ -1187,6 +1529,9 @@ func (s *Service) deleteInstanceProfile(c *core.Ctx, in *struct{ InstanceProfile
 }
 
 func (s *Service) listInstanceProfiles(c *core.Ctx, in *listInput) (any, error) {
+	if err := checkPrefix(in.PathPrefix); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
@@ -1196,7 +1541,7 @@ func (s *Service) listInstanceProfiles(c *core.Ctx, in *listInput) (any, error) 
 			out = append(out, a.profileOut(ip))
 		}
 	}
-	return page("InstanceProfiles", out, in.Marker, in.MaxItems), nil
+	return page("InstanceProfiles", out, in.Marker, in.MaxItems)
 }
 
 func (s *Service) profileRole(c *core.Ctx, in *struct{ InstanceProfileName, RoleName string }) (any, error) {
@@ -1218,7 +1563,7 @@ func (s *Service) profileRole(c *core.Ctx, in *struct{ InstanceProfileName, Role
 	case c.Op == "AddRoleToInstanceProfile":
 		ip.RoleNames = append(ip.RoleNames, r.RoleName)
 	case i < 0:
-		return nil, core.Errorf(404, "NoSuchEntity", "The role with name %s is not in instance profile %s.", r.RoleName, ip.InstanceProfileName)
+		return nil, core.Errorf(404, "NoSuchEntity", "Role %s in Instance Profile %s cannot be found.", r.RoleName, ip.InstanceProfileName)
 	default:
 		ip.RoleNames = without(ip.RoleNames, i)
 	}
@@ -1227,7 +1572,7 @@ func (s *Service) profileRole(c *core.Ctx, in *struct{ InstanceProfileName, Role
 
 func (s *Service) listInstanceProfilesForRole(c *core.Ctx, in *struct {
 	RoleName, Marker string
-	MaxItems         int
+	MaxItems         *int
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1242,7 +1587,7 @@ func (s *Service) listInstanceProfilesForRole(c *core.Ctx, in *struct {
 			out = append(out, a.profileOut(ip))
 		}
 	}
-	return page("InstanceProfiles", out, in.Marker, in.MaxItems), nil
+	return page("InstanceProfiles", out, in.Marker, in.MaxItems)
 }
 
 // ---- identity providers ----
@@ -1271,6 +1616,9 @@ func (s *Service) createOIDC(c *core.Ctx, in *struct {
 func (s *Service) oidc(c *core.Ctx, arn string) (*OIDCProvider, error) {
 	if p := s.acct(c.Account).OIDC[arn]; p != nil {
 		return p, nil
+	}
+	if strings.HasPrefix(c.Op, "Delete") || strings.Contains(c.Op, "Tag") {
+		return nil, core.Errorf(404, "NoSuchEntity", "OpenId connect Provider %s cannot be found.", arn)
 	}
 	return nil, core.Errorf(404, "NoSuchEntity", "OpenIDConnect Provider not found for arn %s", arn)
 }
@@ -1301,6 +1649,8 @@ func (s *Service) updateOIDC(c *core.Ctx, in *struct {
 		delete(s.acct(c.Account).OIDC, p.Arn)
 	case c.Op == "UpdateOpenIDConnectProviderThumbprint":
 		p.ThumbprintList = in.ThumbprintList
+	case c.Op == "AddClientIDToOpenIDConnectProvider" && i < 0 && len(p.ClientIDList) >= 100:
+		return nil, core.Errorf(409, "LimitExceeded", "Cannot exceed quota for ClientIdsPerOpenIdConnectProvider: 100")
 	case c.Op == "AddClientIDToOpenIDConnectProvider" && i < 0:
 		p.ClientIDList = append(p.ClientIDList, in.ClientID)
 	case c.Op == "RemoveClientIDFromOpenIDConnectProvider" && i >= 0:
@@ -1309,14 +1659,23 @@ func (s *Service) updateOIDC(c *core.Ctx, in *struct {
 	return nil, nil
 }
 
-type arnEntry struct{ Arn string }
+type arnEntry struct {
+	Arn                                 string
+	IsTrustedIdentityPropagationEnabled bool
+}
+
+type samlEntry struct {
+	Arn                                 string
+	CreateDate, ValidUntil              core.Time
+	IsTrustedIdentityPropagationEnabled bool
+}
 
 func (s *Service) listOIDC(c *core.Ctx, _ *struct{}) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []arnEntry
 	for _, arn := range core.SortedKeys(s.acct(c.Account).OIDC) {
-		out = append(out, arnEntry{arn})
+		out = append(out, arnEntry{Arn: arn})
 	}
 	return map[string]any{"OpenIDConnectProviderList": out}, nil
 }
@@ -1333,9 +1692,9 @@ func (s *Service) createSAML(c *core.Ctx, in *struct {
 	a := s.acct(c.Account)
 	arn := c.GlobalARN("iam", "saml-provider/"+in.Name)
 	if a.SAML[arn] != nil {
-		return nil, exists("SAML provider", in.Name)
+		return nil, exists("Provider", in.Name)
 	}
-	a.SAML[arn] = &SAMLProvider{Arn: arn, SAMLMetadataDocument: in.SAMLMetadataDocument, CreateDate: now(), Tags: in.Tags}
+	a.SAML[arn] = &SAMLProvider{Arn: arn, SAMLMetadataDocument: in.SAMLMetadataDocument, SAMLProviderUUID: "SAMLSP" + core.RandString(16, core.UpperNum), CreateDate: now(), Tags: in.Tags}
 	return map[string]any{"SAMLProviderArn": arn, "Tags": in.Tags}, nil
 }
 
@@ -1343,9 +1702,12 @@ func (s *Service) samlProvider(c *core.Ctx, in *struct{ SAMLProviderArn, SAMLMet
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
+	if _, _, _, res, ok := core.ParseARN(in.SAMLProviderArn); !ok || !strings.HasPrefix(res, "saml-provider/") {
+		return nil, core.Errorf(400, "ValidationError", "Invalid resource type in ARN")
+	}
 	p := a.SAML[in.SAMLProviderArn]
 	if p == nil {
-		return nil, core.Errorf(404, "NoSuchEntity", "SAMLProvider %s does not exist.", in.SAMLProviderArn)
+		return nil, core.Errorf(404, "NoSuchEntity", "Manifest not found for arn %s", in.SAMLProviderArn)
 	}
 	switch c.Op {
 	case "DeleteSAMLProvider":
@@ -1355,16 +1717,61 @@ func (s *Service) samlProvider(c *core.Ctx, in *struct{ SAMLProviderArn, SAMLMet
 		p.SAMLMetadataDocument = in.SAMLMetadataDocument
 		return map[string]string{"SAMLProviderArn": p.Arn}, nil
 	}
-	return *p, nil
+	if p.SAMLProviderUUID == "" {
+		p.SAMLProviderUUID = "SAMLSP" + core.RandString(16, core.UpperNum)
+	}
+	issuer, hashes, until := samlInfo(p.SAMLMetadataDocument)
+	type keyHash struct {
+		IssuerURL string
+		KeyHashes []string
+	}
+	return struct {
+		SAMLProviderUUID, SAMLMetadataDocument string
+		PrivateKeyList                         core.Listed[string]
+		SAMLKeyHash                            core.Listed[keyHash]
+		ValidUntil                             core.Time
+		AssertionEncryptionMode                string
+		Tags                                   []Tag `query:",empty"`
+		CreateDate                             core.Time
+	}{p.SAMLProviderUUID, p.SAMLMetadataDocument, core.Listed[string]{}, core.Listed[keyHash]{{issuer, hashes}}, until, "Allowed", p.Tags, p.CreateDate}, nil
+}
+
+var (
+	samlEntity = regexp.MustCompile(`entityID="([^"]*)"`)
+	samlCert   = regexp.MustCompile(`<(?:\w+:)?X509Certificate>([^<]*)<`)
+)
+
+// samlInfo reads what GetSAMLProvider reports from the metadata: the issuer, a SHA-384 hash of the public
+// key of each signing certificate, and when the last of the certificates ends.
+func samlInfo(doc string) (issuer string, hashes []string, until core.Time) {
+	if m := samlEntity.FindStringSubmatch(doc); m != nil {
+		issuer = m[1]
+	}
+	var last time.Time
+	for _, m := range samlCert.FindAllStringSubmatch(doc, -1) {
+		der, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(m[1]), ""))
+		if err != nil {
+			continue
+		}
+		if cert, err := x509.ParseCertificate(der); err == nil {
+			sum := sha512.Sum384(cert.RawSubjectPublicKeyInfo)
+			hashes = append(hashes, hex.EncodeToString(sum[:]))
+			if cert.NotAfter.After(last) {
+				last = cert.NotAfter
+			}
+		}
+	}
+	return issuer, hashes, core.Time(last)
 }
 
 func (s *Service) listSAML(c *core.Ctx, _ *struct{}) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
-	var out []SAMLProvider
+	var out []samlEntry
 	for _, arn := range core.SortedKeys(a.SAML) {
-		out = append(out, SAMLProvider{Arn: arn, CreateDate: a.SAML[arn].CreateDate})
+		_, _, until := samlInfo(a.SAML[arn].SAMLMetadataDocument)
+		out = append(out, samlEntry{arn, a.SAML[arn].CreateDate, until, false})
 	}
 	return map[string]any{"SAMLProviderList": out}, nil
 }
@@ -1457,6 +1864,49 @@ func (s *Service) serverCertificate(c *core.Ctx, in *struct{ ServerCertificateNa
 	return map[string]any{"ServerCertificate": *sc}, nil
 }
 
+func (s *Service) updateServerCertificate(c *core.Ctx, in *struct{ ServerCertificateName, NewServerCertificateName, NewPath string }) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.acct(c.Account)
+	sc, err := get(a.Certs, "server certificate", in.ServerCertificateName)
+	if err != nil {
+		return nil, err
+	}
+	m := &sc.ServerCertificateMetadata
+	path, name := m.Path, m.ServerCertificateName
+	if in.NewPath != "" {
+		if path, err = checkPath(in.NewPath); err != nil {
+			return nil, err
+		}
+	}
+	if in.NewServerCertificateName != "" {
+		if err := checkName("newServerCertificateName", in.NewServerCertificateName, 128); err != nil {
+			return nil, err
+		}
+		if o := a.Certs[lower(in.NewServerCertificateName)]; o != nil && o != sc {
+			return nil, exists("Server Certificate", in.NewServerCertificateName)
+		}
+		name = in.NewServerCertificateName
+	}
+	delete(a.Certs, lower(m.ServerCertificateName))
+	m.Path, m.ServerCertificateName, m.Arn = path, name, iamARN(c, "server-certificate", path, name)
+	a.Certs[lower(name)] = sc
+	return nil, nil
+}
+
+func (s *Service) updateRoleDescription(c *core.Ctx, in *struct{ RoleName, Description string }) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, err := get(s.acct(c.Account).Roles, "role", in.RoleName)
+	if err != nil {
+		return nil, err
+	}
+	r.Description = in.Description
+	o := r.out()
+	o.RoleLastUsed = &struct{}{}
+	return map[string]any{"Role": o}, nil
+}
+
 func (s *Service) listServerCertificates(c *core.Ctx, in *listInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1467,7 +1917,7 @@ func (s *Service) listServerCertificates(c *core.Ctx, in *listInput) (any, error
 			out = append(out, m)
 		}
 	}
-	return page("ServerCertificateMetadataList", out, in.Marker, in.MaxItems), nil
+	return page("ServerCertificateMetadataList", out, in.Marker, in.MaxItems)
 }
 
 // ---- account ----
@@ -1476,6 +1926,11 @@ func (s *Service) accountSummary(c *core.Ctx, _ *struct{}) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
+	mfas, mfaUse := a.mfaCount()
+	tokenVersion := 1
+	if a.Settings.TokenV2 {
+		tokenVersion = 2
+	}
 	versions := 0
 	for _, p := range a.Policies {
 		versions += len(p.Versions)
@@ -1489,8 +1944,8 @@ func (s *Service) accountSummary(c *core.Ctx, _ *struct{}) (any, error) {
 		"AccessKeysPerUserQuota": 2, "SigningCertificatesPerUserQuota": 2, "GroupsPerUserQuota": 10,
 		"AttachedPoliciesPerUserQuota": 10, "AttachedPoliciesPerGroupQuota": 10, "AttachedPoliciesPerRoleQuota": 10,
 		"PolicySizeQuota": 6144, "UserPolicySizeQuota": 2048, "GroupPolicySizeQuota": 5120, "RolePolicySizeQuota": 10240,
-		"AssumeRolePolicySizeQuota": 2048, "MFADevices": 0, "MFADevicesInUse": 0, "AccountMFAEnabled": 0,
-		"AccountAccessKeysPresent": 0, "AccountSigningCertificatesPresent": 0, "GlobalEndpointTokenVersion": 1,
+		"AssumeRolePolicySizeQuota": 2048, "MFADevices": mfas, "MFADevicesInUse": mfaUse, "AccountMFAEnabled": 0,
+		"AccountAccessKeysPresent": 0, "AccountSigningCertificatesPresent": 0, "GlobalEndpointTokenVersion": tokenVersion,
 	}}, nil
 }
 
@@ -1498,7 +1953,7 @@ var aliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
 
 func (s *Service) accountAlias(c *core.Ctx, in *struct {
 	AccountAlias, Marker string
-	MaxItems             int
+	MaxItems             *int
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1506,10 +1961,10 @@ func (s *Service) accountAlias(c *core.Ctx, in *struct {
 	switch c.Op {
 	case "CreateAccountAlias":
 		if !aliasPattern.MatchString(in.AccountAlias) || strings.Contains(in.AccountAlias, "--") {
-			return nil, core.Errorf(400, "ValidationError", "Account alias %q must be 3-63 lowercase letters, digits and single hyphens.", in.AccountAlias)
+			return nil, core.Errorf(400, "ValidationError", "The specified value for accountAlias is invalid. It must be a minimum length of 3 characters and maximum length of 63 characters, contain only digits, lowercase letters, and hyphens (-), but cannot begin or end with a hyphen.")
 		}
-		for id, o := range s.st.Accounts {
-			if id != c.Account && slices.Contains(o.Aliases, in.AccountAlias) {
+		for _, o := range s.st.Accounts {
+			if slices.Contains(o.Aliases, in.AccountAlias) {
 				return nil, core.Errorf(409, "EntityAlreadyExists", "The account alias %s already exists.", in.AccountAlias)
 			}
 		}
@@ -1520,27 +1975,54 @@ func (s *Service) accountAlias(c *core.Ctx, in *struct {
 		}
 		a.Aliases = nil
 	default:
-		return page("AccountAliases", a.Aliases, in.Marker, in.MaxItems), nil
+		return page("AccountAliases", a.Aliases, in.Marker, in.MaxItems)
 	}
 	return nil, nil
 }
 
-func (s *Service) passwordPolicy(c *core.Ctx, in *PasswordPolicy) (any, error) {
+func rangeError(field string, v, lo, hi int) error {
+	switch {
+	case v < lo:
+		return core.Errorf(400, "ValidationError", "1 validation error detected: Value at '%s' failed to satisfy constraint: Member must have value greater than or equal to %d", field, lo)
+	case v > hi:
+		return core.Errorf(400, "ValidationError", "1 validation error detected: Value at '%s' failed to satisfy constraint: Member must have value less than or equal to %d", field, hi)
+	}
+	return nil
+}
+
+func (s *Service) passwordPolicy(c *core.Ctx, raw *struct {
+	PasswordPolicy
+	MinimumPasswordLength, MaxPasswordAge, PasswordReusePrevention *int
+}) (any, error) {
+	in := &raw.PasswordPolicy
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
 	switch {
 	case c.Op == "UpdateAccountPasswordPolicy": // unspecified settings revert to defaults, like AWS
 		p := *in
-		if p.MinimumPasswordLength == 0 {
-			p.MinimumPasswordLength = 6
-		}
-		if p.MinimumPasswordLength < 6 || p.MinimumPasswordLength > 128 {
-			return nil, core.Errorf(400, "ValidationError", "MinimumPasswordLength must be between 6 and 128.")
+		p.MinimumPasswordLength = 6
+		for _, f := range []struct {
+			name   string
+			in     *int
+			lo, hi int
+			to     *int
+		}{{"minimumPasswordLength", raw.MinimumPasswordLength, 6, 128, &p.MinimumPasswordLength},
+			{"maxPasswordAge", raw.MaxPasswordAge, 0, 1095, &p.MaxPasswordAge},
+			{"passwordReusePrevention", raw.PasswordReusePrevention, 1, 24, &p.PasswordReusePrevention}} {
+			if f.in == nil {
+				continue
+			}
+			if err := rangeError(f.name, *f.in, f.lo, f.hi); err != nil {
+				return nil, err
+			}
+			*f.to = *f.in
 		}
 		p.ExpirePasswords = p.MaxPasswordAge > 0
 		a.PasswordPolicy = &p
 		return nil, nil
+	case a.PasswordPolicy == nil && c.Op == "DeleteAccountPasswordPolicy":
+		return nil, core.Errorf(404, "NoSuchEntity", "The account policy with name PasswordPolicy cannot be found.")
 	case a.PasswordPolicy == nil:
 		return nil, core.Errorf(404, "NoSuchEntity", "The Password Policy with domain name %s cannot be found.", c.Account)
 	case c.Op == "DeleteAccountPasswordPolicy":
@@ -1555,10 +2037,10 @@ func (s *Service) passwordPolicy(c *core.Ctx, in *PasswordPolicy) (any, error) {
 type tagInput struct {
 	UserName, RoleName, PolicyArn, InstanceProfileName string
 	OpenIDConnectProviderArn, SAMLProviderArn          string
-	ServerCertificateName, Marker                      string
+	ServerCertificateName, SerialNumber, Marker        string
 	Tags                                               []Tag
 	TagKeys                                            []string
-	MaxItems                                           int
+	MaxItems                                           *int
 }
 
 // tags serves Tag*, Untag* and List*Tags for every taggable resource.
@@ -1571,7 +2053,7 @@ func (s *Service) tags(c *core.Ctx, in *tagInput) (any, error) {
 	}
 	switch {
 	case strings.HasPrefix(c.Op, "Tag"):
-		if err := checkTags(in.Tags); err != nil {
+		if err := checkTags(in.Tags, c.Op == "TagUser" || c.Op == "TagRole"); err != nil {
 			return nil, err
 		}
 		out := slices.Clone(*t)
@@ -1591,7 +2073,7 @@ func (s *Service) tags(c *core.Ctx, in *tagInput) (any, error) {
 			return slices.ContainsFunc(in.TagKeys, func(k string) bool { return strings.EqualFold(k, x.Key) })
 		})
 	default:
-		return page("Tags", *t, in.Marker, in.MaxItems), nil
+		return page("Tags", *t, in.Marker, in.MaxItems)
 	}
 	return nil, nil
 }
@@ -1600,7 +2082,8 @@ var tagChars = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$`)
 
 // checkTags applies IAM's tag rules to one request: keys are 1-128 characters
 // (case-insensitive, no duplicates, no "aws:" prefix), values at most 256.
-func checkTags(tags []Tag) error {
+// checkTags: user and role tag calls add a note to the duplicate key message; the others do not.
+func checkTags(tags []Tag, note bool) error {
 	seen := map[string]bool{}
 	for _, t := range tags {
 		k := strings.ToLower(t.Key)
@@ -1610,9 +2093,11 @@ func checkTags(tags []Tag) error {
 		case len(t.Value) > 256 || !tagChars.MatchString(t.Value):
 			return core.Errorf(400, "InvalidInput", "Tag value for key %q is invalid: it must be at most 256 characters of letters, numbers, spaces and _ . : / = + - @.", t.Key)
 		case strings.HasPrefix(k, "aws:"):
-			return core.Errorf(400, "InvalidInput", "Tag key %q is invalid: the aws: prefix is reserved.", t.Key)
-		case seen[k]:
+			return core.Errorf(400, "InvalidInput", "Tag keys beginning with aws: are reserved for system use.")
+		case seen[k] && note:
 			return core.Errorf(400, "InvalidInput", "Duplicate tag keys found. Please note that Tag keys are case insensitive.")
+		case seen[k]:
+			return core.Errorf(400, "InvalidInput", "Duplicate tag keys found.")
 		}
 		seen[k] = true
 	}
@@ -1624,7 +2109,7 @@ func (s *Service) tagsOf(c *core.Ctx, in *tagInput) (*[]Tag, error) {
 	a := s.acct(c.Account)
 	switch {
 	case in.UserName != "":
-		u, err := get(a.Users, "user", in.UserName)
+		u, err := s.user(c, in.UserName)
 		if err != nil {
 			return nil, err
 		}
@@ -1657,7 +2142,13 @@ func (s *Service) tagsOf(c *core.Ctx, in *tagInput) (*[]Tag, error) {
 		if p := a.SAML[in.SAMLProviderArn]; p != nil {
 			return &p.Tags, nil
 		}
-		return nil, core.Errorf(404, "NoSuchEntity", "SAMLProvider %s does not exist.", in.SAMLProviderArn)
+		return nil, core.Errorf(404, "NoSuchEntity", "Manifest not found for arn %s", in.SAMLProviderArn)
+	case in.SerialNumber != "":
+		m := a.MFA[in.SerialNumber]
+		if m == nil {
+			return nil, mfaMissing(in.SerialNumber)
+		}
+		return &m.Tags, nil
 	case in.ServerCertificateName != "":
 		sc, err := get(a.Certs, "server certificate", in.ServerCertificateName)
 		if err != nil {

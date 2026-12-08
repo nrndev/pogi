@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"hash/crc64"
@@ -39,7 +40,15 @@ type Service struct {
 	stop func() // ends the lifecycle sweep
 	mu   sync.RWMutex
 	st   state
-	j    *core.Journal // wal mode
+	j    *core.Journal      // wal mode
+	sess map[string]session // CreateSession keys; guarded by mu
+}
+
+// session is what a CreateSession key may do: one bucket, read-only or read-write, until it expires.
+type session struct {
+	bucket   string
+	readOnly bool
+	expires  time.Time
 }
 
 type state struct {
@@ -60,22 +69,23 @@ type Bucket struct {
 
 // Object is one version of an object (or a delete marker).
 type Object struct {
-	Key          string            `json:"key"`
-	VersionID    string            `json:"versionId"`
-	Data         []byte            `json:"data,omitempty"`
-	ETag         string            `json:"etag"`
-	Modified     time.Time         `json:"modified"`
-	ContentType  string            `json:"contentType,omitempty"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	Meta         map[string]string `json:"meta,omitempty"`
-	Tags         map[string]string `json:"tags,omitempty"`
-	Grants       map[string]string `json:"grants,omitempty"` // permission → x-amz-grant-* header value
-	ChecksumAlgo string            `json:"checksumAlgo,omitempty"`
-	Checksum     string            `json:"checksum,omitempty"`
-	ChecksumType string            `json:"checksumType,omitempty"`
-	StorageClass string            `json:"storageClass,omitempty"`
-	Parts        int               `json:"parts,omitempty"`
-	DeleteMarker bool              `json:"deleteMarker,omitempty"`
+	Key          string                 `json:"key"`
+	VersionID    string                 `json:"versionId"`
+	Data         []byte                 `json:"data,omitempty"`
+	ETag         string                 `json:"etag"`
+	Modified     time.Time              `json:"modified"`
+	ContentType  string                 `json:"contentType,omitempty"`
+	Headers      map[string]string      `json:"headers,omitempty"`
+	Meta         map[string]string      `json:"meta,omitempty"`
+	Tags         map[string]string      `json:"tags,omitempty"`
+	Grants       map[string]string      `json:"grants,omitempty"` // permission → x-amz-grant-* header value
+	ChecksumAlgo string                 `json:"checksumAlgo,omitempty"`
+	Checksum     string                 `json:"checksum,omitempty"`
+	ChecksumType string                 `json:"checksumType,omitempty"`
+	StorageClass string                 `json:"storageClass,omitempty"`
+	Parts        int                    `json:"parts,omitempty"`
+	DeleteMarker bool                   `json:"deleteMarker,omitempty"`
+	Annotations  map[string]*Annotation `json:"annotations,omitempty"`
 }
 
 // New creates the S3 service.
@@ -217,7 +227,11 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	c.Op = op
 	w.Header().Set("x-amz-request-id", c.RequestID)
-	w.Header().Set("x-amz-id-2", c.RequestID)
+	if err := s.checkSession(r, c, bucket); err != nil {
+		writeErr(w, r, c, bucket, err)
+		return
+	}
+	w.Header().Set("x-amz-id-2", hostID(c.RequestID))
 	if r.Header.Get("Origin") != "" && s.cors(w, r, bucket) {
 		return
 	}
@@ -243,7 +257,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := checkPaging(r.URL.Query()); err != nil {
+	if err := checkPaging(r.URL.Query(), op); err != nil {
 		writeErr(w, r, c, bucket, err)
 		return
 	}
@@ -254,7 +268,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // checkPaging refuses a paging parameter that is not a whole number from 0 to 2^31-1, as S3 does.
 // A value above 1000 is fine: the list calls cap it. max-buckets must be 1 to 10000.
-func checkPaging(q url.Values) error {
+func checkPaging(q url.Values, op string) error {
 	for _, name := range []string{"max-keys", "max-uploads", "max-parts", "part-number-marker", "max-buckets"} {
 		v := q.Get(name)
 		if v == "" {
@@ -263,12 +277,24 @@ func checkPaging(q url.Values) error {
 		n, err := strconv.ParseInt(v, 10, 32)
 		switch {
 		case name == "max-buckets" && (err != nil || n < 1 || n > 10000):
-			return core.Errorf(400, "InvalidArgument", "Argument max-buckets must be an integer between 1 and 10000")
+			if err != nil {
+				return argErr(name, v, "Provided max-buckets not an integer or within integer range")
+			}
+			return argErr(name, v, "Argument max-buckets must be an integer between 1 and 10000")
+		case err == nil && n < 0 && name == "max-keys" && op == "ListObjectsV2":
+			return argErr("maxKeys", v, "Argument maxKeys must be an integer between 0 and 2147483647")
+		case err == nil && n < 0 && name == "max-keys" && op == "ListObjectVersions":
+			return withExtra(core.Errorf(400, "InvalidArgument", "max-keys cannot be negative"), "ArgumentName", name)
 		case err != nil || n < 0:
-			return core.Errorf(400, "InvalidArgument", "Provided %s not an integer or within integer range", name)
+			return argErr(name, v, "Provided %s not an integer or within integer range", name)
 		}
 	}
 	return nil
+}
+
+// argErr is an InvalidArgument error that names the argument and its value, as S3 does.
+func argErr(name, value, format string, a ...any) error {
+	return withExtra(core.Errorf(400, "InvalidArgument", format, a...), "ArgumentName", name, "ArgumentValue", value)
 }
 
 // route maps method + subresource to an operation.
@@ -278,19 +304,34 @@ func (s *Service) route(r *http.Request, bucket, key string) (string, handler) {
 	switch {
 	case bucket == "":
 		if r.Method == http.MethodGet {
+			if q.Get("x-id") == "ListDirectoryBuckets" || q.Has("max-directory-buckets") || strings.Contains(r.Header.Get("Authorization"), "/s3express/aws4_request") { // the SDK signs it "s3express"
+				return "ListDirectoryBuckets", s.listDirectoryBuckets
+			}
 			return "ListBuckets", s.listBuckets
 		}
 		return "Unknown", nil
 	case key == "":
+		if f := familyOf(q); f != nil {
+			return s.routeFamily(f, r)
+		}
 		switch r.Method {
 		case http.MethodHead:
 			return "HeadBucket", s.headBucket
 		case http.MethodPut:
+			for sub, op := range map[string]string{"metadataJournalTable": "UpdateBucketMetadataJournalTableConfiguration",
+				"metadataInventoryTable": "UpdateBucketMetadataInventoryTableConfiguration", "metadataAnnotationTable": "UpdateBucketMetadataAnnotationTableConfiguration"} {
+				if has(sub) {
+					return op, s.updateMetadata(sub)
+				}
+			}
 			if sub := subresource(q); sub != "" {
 				return "PutBucket" + opName(sub), s.putConfig(sub)
 			}
 			return "CreateBucket", s.createBucket
 		case http.MethodDelete:
+			if has("metadataConfiguration") {
+				return "DeleteBucketMetadataConfiguration", s.deleteMetadata
+			}
 			if sub := subresource(q); sub != "" {
 				return "DeleteBucket" + opName(sub), s.deleteConfig(sub)
 			}
@@ -299,6 +340,9 @@ func (s *Service) route(r *http.Request, bucket, key string) (string, handler) {
 			if has("delete") {
 				return "DeleteObjects", s.deleteObjects
 			}
+			if has("metadataConfiguration") {
+				return "CreateBucketMetadataConfiguration", s.createMetadata
+			}
 			if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 				return "PostObject", s.postObject
 			}
@@ -306,6 +350,14 @@ func (s *Service) route(r *http.Request, bucket, key string) (string, handler) {
 			switch {
 			case has("location"):
 				return "GetBucketLocation", s.getLocation
+			case has("metadataConfiguration"):
+				return "GetBucketMetadataConfiguration", s.getMetadata
+			case has("session"):
+				if isDirectoryName(bucket) {
+					return "CreateSession", s.createSession
+				}
+			case has("policyStatus"):
+				return "GetBucketPolicyStatus", s.policyStatus
 			case has("uploads"):
 				return "ListMultipartUploads", s.listUploads
 			case has("versions"):
@@ -319,6 +371,19 @@ func (s *Service) route(r *http.Request, bucket, key string) (string, handler) {
 			return "ListObjects", s.listObjects
 		}
 	default:
+		if has("annotation") {
+			switch r.Method {
+			case http.MethodPut:
+				return "PutObjectAnnotation", s.putAnnotation
+			case http.MethodGet, http.MethodHead:
+				if has("annotationName") {
+					return "GetObjectAnnotation", s.getAnnotation
+				}
+				return "ListObjectAnnotations", s.listAnnotations
+			case http.MethodDelete:
+				return "DeleteObjectAnnotation", s.deleteAnnotation
+			}
+		}
 		switch r.Method {
 		case http.MethodPut:
 			switch {
@@ -395,7 +460,7 @@ func target(r *http.Request, hostname string) (bucket, key string) {
 // virtualBucket is the bucket of <bucket>.s3.<host>, <bucket>.<hostname> and
 // <bucket>.localhost.
 func virtualBucket(host, hostname string) string {
-	if net.ParseIP(host) != nil || strings.HasPrefix(host, "s3.") || strings.HasPrefix(host, "s3-") {
+	if net.ParseIP(host) != nil || strings.HasPrefix(host, "s3.") || strings.HasPrefix(host, "s3-") || strings.HasPrefix(host, "s3express-control.") {
 		return ""
 	}
 	for _, sep := range []string{".s3.", ".s3-"} {
@@ -414,6 +479,24 @@ var bucketErrors = map[string]bool{"NoSuchBucket": true, "BucketNotEmpty": true,
 	"InvalidBucketName": true, "NoSuchTagSet": true, "NoSuchBucketPolicy": true, "NoSuchLifecycleConfiguration": true, "NoSuchCORSConfiguration": true,
 	"NoSuchWebsiteConfiguration": true, "ReplicationConfigurationNotFoundError": true, "ObjectLockConfigurationNotFoundError": true,
 	"NoSuchPublicAccessBlockConfiguration": true, "OwnershipControlsNotFoundError": true}
+
+// s3Error is an error with extra elements in its answer, as S3 adds them (<Key>, <ArgumentName> and so on).
+type s3Error struct {
+	Err   *core.Error
+	Extra []string // element name, value, element name, value...
+}
+
+func (e *s3Error) Error() string { return e.Err.Error() }
+func (e *s3Error) Unwrap() error { return e.Err }
+
+// withExtra adds elements to an error's answer.
+func withExtra(e *core.Error, extra ...string) error { return &s3Error{e, extra} }
+
+// hostID is the x-amz-id-2 value and the <HostId> of an answer: a stable, long, opaque string made from the request id.
+func hostID(requestID string) string {
+	h := sha512.Sum384([]byte(requestID))
+	return base64.StdEncoding.EncodeToString(h[:])
+}
 
 func writeErr(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket string, err error) {
 	e := core.AsError(err)
@@ -439,7 +522,23 @@ func writeErr(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket string
 		xml.EscapeText(&b, []byte(bucket))
 		b.WriteString("</BucketName>")
 	}
-	b.WriteString("<RequestId>" + c.RequestID + "</RequestId></Error>")
+	var extra *s3Error
+	if e.Code == "MethodNotAllowed" && !errors.As(err, &extra) { // a delete marker (or a torrent) was asked for by method
+		kind := "DeleteMarker"
+		if r.URL.Query().Has("torrent") {
+			kind = "TORRENT"
+		}
+		extra = &s3Error{e, []string{"Method", r.Method, "ResourceType", kind}}
+		err = extra
+	}
+	if errors.As(err, &extra) {
+		for i := 0; i+1 < len(extra.Extra); i += 2 {
+			b.WriteString("<" + extra.Extra[i] + ">")
+			xml.EscapeText(&b, []byte(extra.Extra[i+1]))
+			b.WriteString("</" + extra.Extra[i] + ">")
+		}
+	}
+	b.WriteString("<RequestId>" + c.RequestID + "</RequestId><HostId>" + hostID(c.RequestID) + "</HostId></Error>")
 	if control {
 		b.WriteString("<RequestId>" + c.RequestID + "</RequestId></ErrorResponse>")
 	}
@@ -467,11 +566,11 @@ func (s *Service) accept(w http.ResponseWriter, r *http.Request, c *core.Ctx, bu
 }
 
 func errNoBucket(name string) error {
-	return core.Errorf(404, "NoSuchBucket", "The specified bucket does not exist: %s", name)
+	return core.Errorf(404, "NoSuchBucket", "The specified bucket does not exist")
 }
 
 func errNoKey(key string) error {
-	return core.Errorf(404, "NoSuchKey", "The specified key does not exist: %s", key)
+	return withExtra(core.Errorf(404, "NoSuchKey", "The specified key does not exist."), "Key", key)
 }
 
 // bucket returns a bucket under the read lock's protection of the caller.
@@ -496,6 +595,7 @@ func (b *Bucket) latest(key string) *Object {
 
 // put stores a new version according to the bucket's versioning state.
 func (b *Bucket) put(o *Object) {
+	b.defaultEncryption(o)
 	b.applyDefaultRetention(o)
 	switch b.Versioning {
 	case "Enabled":
@@ -649,11 +749,11 @@ func checksum(algo string, data []byte) string {
 	case "SHA256":
 		h := sha256.Sum256(data)
 		sum = h[:]
-	case "MD5":
-		h := md5.Sum(data)
-		sum = h[:]
 	case "SHA512":
 		h := sha512.Sum512(data)
+		sum = h[:]
+	case "MD5":
+		h := md5.Sum(data)
 		sum = h[:]
 	default:
 		return ""
