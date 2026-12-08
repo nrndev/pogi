@@ -174,6 +174,21 @@ pogi's core doesn't need Docker. S3, SQS, SNS, DynamoDB, Lambda in Python and No
 
 4. Start Docker Desktop, OrbStack, Colima or Podman. If your engine uses a non-default socket, set `DOCKER_HOST`. Run `pogi doctor` again.
 
+## A Lambda function fails with "exec format error"
+
+A function whose runtime is `provided.*` runs its `bootstrap` program on your machine. If the function's architecture (`arm64` or `x86_64`) is not your machine's, Linux cannot run the program. The error names both architectures:
+
+```text title="Output"
+cannot start provided.al2023 runtime: fork/exec …/bootstrap: exec format error: the function is built for arm64 but this machine is x86_64. …
+```
+
+Pick one fix:
+
+- Register QEMU for that architecture: `docker run --privileged --rm tonistiigi/binfmt --install arm64`. Docker Desktop on a Mac has it already.
+- Build the function for your machine's architecture, and set `Architectures` to match.
+
+`--lambda docker` alone doesn't help: the container needs QEMU too.
+
 ## Azure Storage ports 10000 to 10002 are taken
 
 Blob, Queue and Table Storage use ports 10000, 10001 and 10002, the same as Azurite (Microsoft's storage emulator). If another program holds them, pogi still starts and prints `Ready.`, but those three services are off. With `--headless`, the banner names each port it could not open:

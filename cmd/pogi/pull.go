@@ -167,6 +167,9 @@ func allImages() []want {
 			w = append(w, want{"cloudsql", i})
 		}
 	}
+	for _, d := range docker.DefaultImages() { // the other services register their own (docker.RegisterImage)
+		w = append(w, want{d.Service, d.Image})
+	}
 	return w
 }
 

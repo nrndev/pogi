@@ -155,7 +155,7 @@ You'll ask pogi for a token the way code running on Azure does. `pogi env` sets 
 
 ## Limits
 
-- Cognito: signing in through an outside identity provider, passkeys and the hosted sign-up page are not supported yet. A user whose MFA (second factor) method was only switched on has no authenticator, so the code 123456 passes.
+- Cognito: signing in through an outside identity provider and the hosted sign-up page are not supported yet. Passkeys can be registered, listed and deleted, but not used to sign in. A user whose MFA (second factor) method was only switched on has no authenticator, so the code 123456 passes.
 - Firebase Auth: tenants, MFA and email-link sign-in are not supported yet.
 - Azure: pogi serves managed identity tokens, and Microsoft Entra ID tokens for client secrets, passwords and device codes. The Azure CLI signs in with a service principal, as in [Azure CLI](connect-your-tools.md#azure-cli). Its browser sign-in is not served.
 

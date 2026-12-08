@@ -1175,8 +1175,8 @@ var vtlUtil = map[string]func(e *venv, a []any) any{
 	"unauthorized": func(e *venv, _ []any) any {
 		panic(&resolveErr{Message: fmt.Sprintf("Not Authorized to access %v on type %v", e.rc.info["fieldName"], e.rc.info["parentTypeName"]), Type: "Unauthorized"})
 	},
-	"log.info":                                func(e *venv, a []any) any { e.rc.logs = append(e.rc.logs, logLine(a)); return "" },
-	"log.error":                               func(e *venv, a []any) any { e.rc.logs = append(e.rc.logs, logLine(a)); return "" },
+	"log.info":                                func(e *venv, a []any) any { e.rc.logs = append(e.rc.logs, "INFO - "+logLine(a)); return "" },
+	"log.error":                               func(e *venv, a []any) any { e.rc.logs = append(e.rc.logs, "ERROR - "+logLine(a)); return "" },
 	"time.nowISO8601":                         func(*venv, []any) any { return time.Now().UTC().Format("2006-01-02T15:04:05.000Z") },
 	"time.nowEpochSeconds":                    func(*venv, []any) any { return time.Now().Unix() },
 	"time.nowEpochMilliSeconds":               func(*venv, []any) any { return time.Now().UnixMilli() },
@@ -1237,10 +1237,29 @@ func plainValue(v any) any {
 	return out
 }
 
+// logLine formats $util.log.info(format, args...): each {} takes the next argument; without a
+// format string the arguments are joined with spaces.
 func logLine(a []any) string {
-	var parts []string
-	for _, v := range a {
-		parts = append(parts, render(v))
+	if len(a) == 0 {
+		return ""
 	}
-	return strings.Join(parts, " ")
+	format, ok := a[0].(string)
+	if !ok || !strings.Contains(format, "{}") {
+		var parts []string
+		for _, v := range a {
+			parts = append(parts, render(v))
+		}
+		return strings.Join(parts, " ")
+	}
+	args := a[1:]
+	var b strings.Builder
+	for _, piece := range strings.SplitAfter(format, "{}") {
+		if !strings.HasSuffix(piece, "{}") || len(args) == 0 {
+			b.WriteString(piece)
+			continue
+		}
+		b.WriteString(strings.TrimSuffix(piece, "{}") + render(args[0]))
+		args = args[1:]
+	}
+	return b.String()
 }

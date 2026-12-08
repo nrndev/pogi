@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nrndev/pogi/internal/aws/pattern"
 	"github.com/nrndev/pogi/internal/core"
@@ -40,6 +41,7 @@ type state struct { // every map is keyed account/region/name
 	Replays      map[string]*Replay         `json:"replays"`
 	Connections  map[string]*Connection     `json:"connections"`
 	Destinations map[string]*APIDestination `json:"destinations"`
+	Endpoints    map[string]*Endpoint       `json:"endpoints"`
 }
 
 // Bus is an event bus and its rules.
@@ -49,6 +51,10 @@ type Bus struct {
 	Region      string            `json:"region"`
 	Description string            `json:"description,omitempty"`
 	Policy      string            `json:"policy,omitempty"`
+	HadPolicy   bool              `json:"hadPolicy,omitempty"` // a policy was set once: removing a missing statement then names the statement
+	LogConfig   *logConfig        `json:"logConfig,omitempty"`
+	DeadLetter  string            `json:"deadLetter,omitempty"` // the ARN of the dead-letter queue
+	KmsKey      string            `json:"kmsKey,omitempty"`     // the ARN of the key
 	Tags        map[string]string `json:"tags,omitempty"`
 	Created     time.Time         `json:"created"`
 	Modified    time.Time         `json:"modified"`
@@ -59,6 +65,7 @@ type Bus struct {
 type Rule struct {
 	Name               string            `json:"name"`
 	Description        string            `json:"description,omitempty"`
+	DescribeEmpty      bool              `json:"describeEmpty,omitempty"` // Description was sent as "" and DescribeRule says so
 	EventPattern       string            `json:"eventPattern,omitempty"`
 	ScheduleExpression string            `json:"scheduleExpression,omitempty"`
 	State              string            `json:"state"`
@@ -97,44 +104,63 @@ func New(hub *core.Hub) *Service {
 	s := &Service{hub: hub}
 	s.Reset()
 	s.rpc = &core.RPC{JSONVersion: "1.1", Ops: map[string]core.Handler{
-		"CreateEventBus":         core.H(s.createEventBus),
-		"DeleteEventBus":         core.H(s.deleteEventBus),
-		"DescribeEventBus":       core.H(s.describeEventBus),
-		"ListEventBuses":         core.H(s.listEventBuses),
-		"PutRule":                core.H(s.putRule),
-		"DescribeRule":           core.H(s.describeRule),
-		"ListRules":              core.H(s.listRules),
-		"DeleteRule":             core.H(s.deleteRule),
-		"EnableRule":             core.H(s.setState("ENABLED")),
-		"DisableRule":            core.H(s.setState("DISABLED")),
-		"PutTargets":             core.H(s.putTargets),
-		"RemoveTargets":          core.H(s.removeTargets),
-		"ListTargetsByRule":      core.H(s.listTargetsByRule),
-		"ListRuleNamesByTarget":  core.H(s.listRuleNamesByTarget),
-		"PutEvents":              core.H(s.putEvents),
-		"TestEventPattern":       core.H(s.testEventPattern),
-		"TagResource":            core.H(s.tagResource),
-		"UntagResource":          core.H(s.untagResource),
-		"ListTagsForResource":    core.H(s.listTagsForResource),
-		"PutPermission":          core.H(s.putPermission),
-		"RemovePermission":       core.H(s.removePermission),
-		"CreateArchive":          core.H(s.createArchive),
-		"DescribeArchive":        core.H(s.describeArchive),
-		"ListArchives":           core.H(s.listArchives),
-		"UpdateArchive":          core.H(s.updateArchive),
-		"DeleteArchive":          core.H(s.deleteArchive),
-		"StartReplay":            core.H(s.startReplay),
-		"DescribeReplay":         core.H(s.describeReplay),
-		"ListReplays":            core.H(s.listReplays),
-		"CancelReplay":           core.H(s.cancelReplay),
-		"CreateConnection":       core.H(s.createConnection),
-		"DescribeConnection":     core.H(s.describeConnection),
-		"ListConnections":        core.H(s.listConnections),
-		"DeleteConnection":       core.H(s.deleteConnection),
-		"CreateApiDestination":   core.H(s.createAPIDestination),
-		"DescribeApiDestination": core.H(s.describeAPIDestination),
-		"ListApiDestinations":    core.H(s.listAPIDestinations),
-		"DeleteApiDestination":   core.H(s.deleteAPIDestination),
+		"CreateEventBus":                 core.H(s.createEventBus),
+		"UpdateEventBus":                 core.H(s.updateEventBus),
+		"DeleteEventBus":                 core.H(s.deleteEventBus),
+		"DescribeEventBus":               core.H(s.describeEventBus),
+		"ListEventBuses":                 core.H(s.listEventBuses),
+		"PutRule":                        core.H(s.putRule),
+		"DescribeRule":                   core.H(s.describeRule),
+		"ListRules":                      core.H(s.listRules),
+		"DeleteRule":                     core.H(s.deleteRule),
+		"EnableRule":                     core.H(s.setState("ENABLED")),
+		"DisableRule":                    core.H(s.setState("DISABLED")),
+		"PutTargets":                     core.H(s.putTargets),
+		"RemoveTargets":                  core.H(s.removeTargets),
+		"ListTargetsByRule":              core.H(s.listTargetsByRule),
+		"ListRuleNamesByTarget":          core.H(s.listRuleNamesByTarget),
+		"PutEvents":                      core.H(s.putEvents),
+		"TestEventPattern":               core.H(s.testEventPattern),
+		"TagResource":                    core.H(s.tagResource),
+		"UntagResource":                  core.H(s.untagResource),
+		"ListTagsForResource":            core.H(s.listTagsForResource),
+		"PutPermission":                  core.H(s.putPermission),
+		"RemovePermission":               core.H(s.removePermission),
+		"CreateArchive":                  core.H(s.createArchive),
+		"DescribeArchive":                core.H(s.describeArchive),
+		"ListArchives":                   core.H(s.listArchives),
+		"UpdateArchive":                  core.H(s.updateArchive),
+		"DeleteArchive":                  core.H(s.deleteArchive),
+		"StartReplay":                    core.H(s.startReplay),
+		"DescribeReplay":                 core.H(s.describeReplay),
+		"ListReplays":                    core.H(s.listReplays),
+		"CancelReplay":                   core.H(s.cancelReplay),
+		"CreateConnection":               core.H(s.createConnection),
+		"DescribeConnection":             core.H(s.describeConnection),
+		"ListConnections":                core.H(s.listConnections),
+		"DeleteConnection":               core.H(s.deleteConnection),
+		"CreateApiDestination":           core.H(s.createAPIDestination),
+		"DescribeApiDestination":         core.H(s.describeAPIDestination),
+		"ListApiDestinations":            core.H(s.listAPIDestinations),
+		"DeleteApiDestination":           core.H(s.deleteAPIDestination),
+		"UpdateApiDestination":           core.H(s.updateAPIDestination),
+		"UpdateConnection":               core.H(s.updateConnection),
+		"DeauthorizeConnection":          core.H(s.deauthorizeConnection),
+		"ListPartnerEventSources":        core.H(s.listPartnerSources),
+		"ListPartnerEventSourceAccounts": core.H(s.listPartnerAccounts),
+		"DescribeEventSource":            core.H(s.describeEventSource),
+		"PutPartnerEvents":               core.H(s.putPartnerEvents),
+		"CreatePartnerEventSource":       core.H(s.partnerRefuse),
+		"DeletePartnerEventSource":       core.H(s.partnerRefuse),
+		"DescribePartnerEventSource":     core.H(s.partnerRefuse),
+		"ListEventSources":               core.H(s.listEventSources),
+		"ActivateEventSource":            core.H(s.eventSourceMissing),
+		"DeactivateEventSource":          core.H(s.eventSourceMissing),
+		"CreateEndpoint":                 core.H(s.createEndpoint),
+		"DescribeEndpoint":               core.H(s.describeEndpoint),
+		"UpdateEndpoint":                 core.H(s.updateEndpoint),
+		"ListEndpoints":                  core.H(s.listEndpoints),
+		"DeleteEndpoint":                 core.H(s.deleteEndpoint),
 	}}
 	hub.OnDeliver("events", s.deliver)
 	s.stop = core.Every(time.Second, s.Tick)
@@ -191,6 +217,9 @@ func (st *state) fill() {
 	if st.Destinations == nil {
 		st.Destinations = map[string]*APIDestination{}
 	}
+	if st.Endpoints == nil {
+		st.Endpoints = map[string]*Endpoint{}
+	}
 	for _, b := range st.Buses {
 		if b.Rules == nil {
 			b.Rules = map[string]*Rule{}
@@ -213,6 +242,9 @@ func invalid(format string, a ...any) error {
 }
 
 func compilePattern(src string) (*pattern.Pattern, error) {
+	if err := pattern.Check(src); err != nil {
+		return nil, core.Errorf(400, "InvalidEventPatternException", "Event pattern is not valid. Reason: %v", err)
+	}
 	p, err := pattern.Compile(src)
 	if err != nil {
 		return nil, core.Errorf(400, "InvalidEventPatternException", "Event pattern is not valid. Reason: %v", err)
@@ -237,6 +269,10 @@ func (b *Bus) ruleARN(rule string) string {
 	return core.ARN("events", b.Region, b.Account, "rule/"+rule)
 }
 
+type logConfig struct{ IncludeDetail, Level string }
+
+type deadLetter struct{ Arn string }
+
 type busOut struct {
 	Name             string
 	Arn              string
@@ -244,10 +280,74 @@ type busOut struct {
 	Policy           string `json:",omitempty"`
 	CreationTime     float64
 	LastModifiedTime float64
+	KmsKeyIdentifier string      `json:",omitempty"`
+	LogConfig        *logConfig  `json:",omitempty"`
+	DeadLetterConfig *deadLetter `json:",omitempty"`
 }
 
+// out is the bus as ListEventBuses shows it; DescribeEventBus adds the settings (see describeEventBus).
 func (b *Bus) out() busOut {
-	return busOut{b.Name, b.arn(), b.Description, b.Policy, core.Unix(b.Created), core.Unix(b.Modified)}
+	return busOut{Name: b.Name, Arn: b.arn(), Description: b.Description, Policy: b.Policy,
+		CreationTime: core.Unix(b.Created), LastModifiedTime: core.Unix(b.Modified)}
+}
+
+func (b *Bus) full() busOut {
+	o := b.out()
+	o.KmsKeyIdentifier, o.LogConfig = b.KmsKey, b.LogConfig
+	if b.DeadLetter != "" {
+		o.DeadLetterConfig = &deadLetter{b.DeadLetter}
+	}
+	return o
+}
+
+// busSettings are the members CreateEventBus and UpdateEventBus share. They are checked before the bus is
+// looked up or changed.
+type busSettings struct {
+	Description, KmsKeyIdentifier string
+	LogConfig                     *logConfig
+	DeadLetterConfig              *deadLetter
+}
+
+func (in *busSettings) check() error {
+	if lc := in.LogConfig; lc != nil {
+		switch {
+		case lc.IncludeDetail == "":
+			return invalid("Parameter IncludeDetail is not valid.")
+		case lc.Level == "":
+			return invalid("Parameter Level is not valid.")
+		}
+	}
+	if d := in.DeadLetterConfig; d != nil {
+		if len(d.Arn) > 1600 {
+			return invalid("1 validation error detected: Value '%s' at 'deadLetterConfig.arn' failed to satisfy constraint: Member must have length less than or equal to 1600", d.Arn)
+		}
+		if _, _, _, _, ok := core.ParseARN(d.Arn); !ok {
+			return badARN(d.Arn)
+		}
+	}
+	return nil
+}
+
+// apply sets the members that the request names; the others stay.
+func (b *Bus) apply(in *busSettings, region, account string) {
+	if in.Description != "" {
+		b.Description = in.Description
+	}
+	if in.LogConfig != nil {
+		b.LogConfig = in.LogConfig
+	}
+	if in.DeadLetterConfig != nil {
+		b.DeadLetter = in.DeadLetterConfig.Arn
+	}
+	if k := in.KmsKeyIdentifier; k != "" {
+		if _, _, _, _, ok := core.ParseARN(k); !ok {
+			if !strings.HasPrefix(k, "alias/") {
+				k = "key/" + k
+			}
+			k = core.ARN("kms", region, account, k)
+		}
+		b.KmsKey = k
+	}
 }
 
 // busRef splits a bus name or ARN into account, region and name.
@@ -294,11 +394,18 @@ func (s *Service) findRule(c *core.Ctx, bus, name string) (*Bus, *Rule, error) {
 type tag struct{ Key, Value string }
 
 func (s *Service) createEventBus(c *core.Ctx, in *struct {
-	Name, Description string
-	Tags              []tag
+	Name string
+	busSettings
+	Tags []tag
 }) (any, error) {
+	if err := busName(in.Name); err != nil {
+		return nil, err
+	}
 	if !busRe.MatchString(in.Name) {
 		return nil, invalid("Event bus name %s is not valid.", in.Name)
+	}
+	if err := in.check(); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -306,13 +413,43 @@ func (s *Service) createEventBus(c *core.Ctx, in *struct {
 		return nil, exists("Event bus %s already exists.", in.Name)
 	}
 	now := time.Now().UTC()
-	b := &Bus{Name: in.Name, Account: c.Account, Region: c.Region, Description: in.Description,
+	b := &Bus{Name: in.Name, Account: c.Account, Region: c.Region,
 		Tags: addTags(nil, in.Tags), Created: now, Modified: now, Rules: map[string]*Rule{}}
+	b.apply(&in.busSettings, c.Region, c.Account)
 	s.st.Buses[key(c.Account, c.Region, in.Name)] = b
+	o := b.full()
 	return &struct {
-		EventBusArn string
-		Description string `json:",omitempty"`
-	}{b.arn(), in.Description}, nil
+		EventBusArn      string
+		Description      string      `json:",omitempty"`
+		KmsKeyIdentifier string      `json:",omitempty"`
+		LogConfig        *logConfig  `json:",omitempty"`
+		DeadLetterConfig *deadLetter `json:",omitempty"`
+	}{b.arn(), o.Description, o.KmsKeyIdentifier, o.LogConfig, o.DeadLetterConfig}, nil
+}
+
+func (s *Service) updateEventBus(c *core.Ctx, in *struct {
+	Name string
+	busSettings
+}) (any, error) {
+	if err := in.check(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := s.findBus(c, in.Name)
+	if err != nil {
+		return nil, err
+	}
+	b.apply(&in.busSettings, b.Region, b.Account)
+	b.Modified = time.Now().UTC()
+	o := b.full()
+	return &struct {
+		Arn, Name        string
+		Description      string      `json:",omitempty"`
+		KmsKeyIdentifier string      `json:",omitempty"`
+		LogConfig        *logConfig  `json:",omitempty"`
+		DeadLetterConfig *deadLetter `json:",omitempty"`
+	}{o.Arn, o.Name, o.Description, o.KmsKeyIdentifier, o.LogConfig, o.DeadLetterConfig}, nil
 }
 
 func (s *Service) deleteEventBus(c *core.Ctx, in *struct{ Name string }) (any, error) {
@@ -325,14 +462,28 @@ func (s *Service) deleteEventBus(c *core.Ctx, in *struct{ Name string }) (any, e
 	return nil, nil
 }
 
+// busName refuses the names a custom bus can never have.
+func busName(name string) error {
+	switch {
+	case strings.HasPrefix(name, "aws."):
+		return invalid("EventBus name starting with 'aws.' is not valid.")
+	case strings.Contains(name, "/") && !strings.HasPrefix(name, "arn:"):
+		return invalid("Event bus name must not contain '/'.")
+	}
+	return nil
+}
+
 func (s *Service) describeEventBus(c *core.Ctx, in *struct{ Name string }) (any, error) {
+	if err := busName(in.Name); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, err := s.findBus(c, in.Name)
 	if err != nil {
 		return nil, err
 	}
-	return b.out(), nil
+	return b.full(), nil
 }
 
 type listInput struct {
@@ -350,25 +501,35 @@ func (s *Service) listEventBuses(c *core.Ctx, in *listInput) (any, error) {
 			out = append(out, b.out())
 		}
 	}
-	items, next := page(out, func(b busOut) string { return b.Name }, in.NextToken, in.Limit)
+	items, next, err := page(out, func(b busOut) string { return b.Name }, in.NextToken, in.Limit)
+	if err != nil {
+		return nil, err
+	}
 	return list("EventBuses", items, next), nil
 }
 
 // ---- rules ----
 
 type ruleOut struct {
-	Name, Arn, EventBusName, State, CreatedBy              string
-	EventPattern, ScheduleExpression, Description, RoleArn string `json:",omitempty"`
+	Name, Arn, EventBusName, State            string
+	CreatedBy                                 string  `json:",omitempty"` // ListRules leaves it out
+	EventPattern, ScheduleExpression, RoleArn string  `json:",omitempty"`
+	Description                               *string `json:",omitempty"`
 }
 
 func (b *Bus) ruleOut(r *Rule) ruleOut {
-	return ruleOut{Name: r.Name, Arn: b.ruleARN(r.Name), EventBusName: b.Name, State: r.State, CreatedBy: b.Account,
-		EventPattern: r.EventPattern, ScheduleExpression: r.ScheduleExpression, Description: r.Description, RoleArn: r.RoleArn}
+	var desc *string
+	if r.Description != "" || r.DescribeEmpty {
+		desc = &r.Description
+	}
+	return ruleOut{Description: desc, Name: r.Name, Arn: b.ruleARN(r.Name), EventBusName: b.Name, State: r.State, CreatedBy: b.Account,
+		EventPattern: r.EventPattern, ScheduleExpression: r.ScheduleExpression, RoleArn: r.RoleArn}
 }
 
 func (s *Service) putRule(c *core.Ctx, in *struct {
-	Name, Description, EventBusName, EventPattern, RoleArn, ScheduleExpression, State string
-	Tags                                                                              []tag
+	Name, EventBusName, EventPattern, RoleArn, ScheduleExpression, State string
+	Description                                                          *string
+	Tags                                                                 []tag
 }) (any, error) {
 	state := cmp.Or(in.State, "ENABLED")
 	switch {
@@ -378,6 +539,9 @@ func (s *Service) putRule(c *core.Ctx, in *struct {
 		return nil, invalid("Parameter(s) EventPattern or ScheduleExpression must be specified.")
 	case state != "ENABLED" && state != "DISABLED" && state != "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS":
 		return nil, invalid("State %s is not valid.", state)
+	}
+	if len(in.EventPattern) > 2048 {
+		return nil, core.Errorf(400, "InvalidEventPatternException", "Parameter EventPattern for rule %s exceeds limit of 2048.", in.Name)
 	}
 	if in.EventPattern != "" {
 		if _, err := compilePattern(in.EventPattern); err != nil {
@@ -404,7 +568,11 @@ func (s *Service) putRule(c *core.Ctx, in *struct {
 		b.Rules[in.Name] = r
 	}
 	// Updating replaces the rule's settings, as in AWS; targets and tags stay.
-	r.Description, r.EventPattern, r.ScheduleExpression, r.State, r.RoleArn = in.Description, in.EventPattern, in.ScheduleExpression, state, in.RoleArn
+	r.Description, r.DescribeEmpty = "", in.Description != nil && *in.Description == ""
+	if in.Description != nil {
+		r.Description = *in.Description
+	}
+	r.EventPattern, r.ScheduleExpression, r.State, r.RoleArn = in.EventPattern, in.ScheduleExpression, state, in.RoleArn
 	r.Next, r.pat, r.Tags = nextRun(in.ScheduleExpression, time.Now()), nil, addTags(r.Tags, in.Tags)
 	return map[string]string{"RuleArn": b.ruleARN(in.Name)}, nil
 }
@@ -434,10 +602,15 @@ func (s *Service) listRules(c *core.Ctx, in *struct {
 	var out []ruleOut
 	for _, r := range b.Rules {
 		if strings.HasPrefix(r.Name, in.NamePrefix) {
-			out = append(out, b.ruleOut(r))
+			o := b.ruleOut(r)
+			o.CreatedBy = ""
+			out = append(out, o)
 		}
 	}
-	items, next := page(out, func(r ruleOut) string { return r.Name }, in.NextToken, in.Limit)
+	items, next, err := page(out, func(r ruleOut) string { return r.Name }, in.NextToken, in.Limit)
+	if err != nil {
+		return nil, err
+	}
 	return list("Rules", items, next), nil
 }
 
@@ -511,13 +684,8 @@ func (s *Service) putTargets(c *core.Ctx, in *struct {
 	Rule, EventBusName string
 	Targets            []*Target
 }) (any, error) {
-	if len(in.Targets) == 0 || len(in.Targets) > 10 {
-		return nil, invalid("Targets must contain between 1 and 10 items.")
-	}
-	for _, t := range in.Targets {
-		if err := t.check(); err != nil {
-			return nil, err
-		}
+	if err := validTargets(c.Account, in.Targets); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -525,7 +693,17 @@ func (s *Service) putTargets(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	n := len(r.Targets)
 	for _, t := range in.Targets {
+		if !slices.ContainsFunc(r.Targets, func(x *Target) bool { return x.Id == t.Id }) {
+			n++
+		}
+	}
+	if n > maxTargets {
+		return nil, core.Errorf(400, "LimitExceededException", "The requested resource exceeds the maximum number allowed.")
+	}
+	for _, t := range in.Targets {
+		t.normalize()
 		if i := slices.IndexFunc(r.Targets, func(x *Target) bool { return x.Id == t.Id }); i >= 0 {
 			r.Targets[i] = t
 		} else {
@@ -539,6 +717,9 @@ func (s *Service) removeTargets(c *core.Ctx, in *struct {
 	Rule, EventBusName string
 	Ids                []string
 }) (any, error) {
+	if len(in.Ids) > maxBatch {
+		return nil, invalid("At most %d targets allowed for each request.", maxBatch)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, r, err := s.findRule(c, in.EventBusName, in.Rule)
@@ -559,7 +740,10 @@ func (s *Service) listTargetsByRule(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
-	items, next := page(slices.Clone(r.Targets), func(t *Target) string { return t.Id }, in.NextToken, in.Limit)
+	items, next, err := page(slices.Clone(r.Targets), func(t *Target) string { return t.Id }, in.NextToken, in.Limit)
+	if err != nil {
+		return nil, err
+	}
 	return list("Targets", items, next), nil
 }
 
@@ -569,6 +753,9 @@ func (s *Service) listRuleNamesByTarget(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, _, _, _, ok := core.ParseARN(in.TargetArn); !ok {
+		return nil, badARN(in.TargetArn)
+	}
 	b, err := s.findBus(c, in.EventBusName)
 	if err != nil {
 		return nil, err
@@ -579,7 +766,10 @@ func (s *Service) listRuleNamesByTarget(c *core.Ctx, in *struct {
 			names = append(names, r.Name)
 		}
 	}
-	items, next := page(names, func(n string) string { return n }, in.NextToken, in.Limit)
+	items, next, err := page(names, func(n string) string { return n }, in.NextToken, in.Limit)
+	if err != nil {
+		return nil, err
+	}
 	return list("RuleNames", items, next), nil
 }
 
@@ -634,9 +824,55 @@ func newEvent(account, region string, e *entry) (*event, error) {
 		Time: t.UTC().Format(timeFormat), Region: region, Resources: append([]string{}, e.Resources...), Detail: json.RawMessage(e.Detail)}, nil
 }
 
-func (s *Service) putEvents(c *core.Ctx, in *struct{ Entries []entry }) (any, error) {
+// viaEndpoint checks that an entry sent through a global endpoint names one of the endpoint's own buses.
+func (s *Service) viaEndpoint(c *core.Ctx, id, bus string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.st.Endpoints {
+		if e.EndpointId != id {
+			continue
+		}
+		for _, b := range e.EventBuses {
+			if b.EventBusArn == bus || strings.HasSuffix(b.EventBusArn, "/"+bus) && !strings.Contains(bus, "/") {
+				return nil
+			}
+		}
+		return core.Errorf(400, "InvalidArgument", "Parameter EventBusName is not valid. Reason: The endpoint is not associated with the event bus %s.", bus)
+	}
+	return core.Errorf(400, "InvalidArgument", "Parameter EndpointId is not valid. Reason: The endpoint %s does not exist.", id)
+}
+
+// refuseCaller holds back what only AWS services may put: sources that start with "aws.". Other services
+// publish through the hub, not through PutEvents, so internal events are not affected.
+func refuseCaller(e *entry) error {
+	if utf8.RuneCountInString(e.DetailType) > 128 {
+		return core.Errorf(400, "InvalidArgument", "Parameter DetailType is not valid. Reason: DetailType can't have more than 128 characters.")
+	}
+	if strings.HasPrefix(e.Source, "aws.") {
+		return core.Errorf(400, "NotAuthorizedForSourceException", "Not authorized for the source.")
+	}
+	return nil
+}
+
+func (s *Service) putEvents(c *core.Ctx, in *struct {
+	Entries    []entry
+	EndpointId string
+}) (any, error) {
 	if len(in.Entries) == 0 || len(in.Entries) > 10 {
 		return nil, invalid("Entries must contain between 1 and 10 items.")
+	}
+	size := 0
+	for _, e := range in.Entries {
+		size += len(e.Source) + len(e.DetailType) + len(e.Detail)
+		if e.Time != nil {
+			size += 14
+		}
+		for _, r := range e.Resources {
+			size += len(r)
+		}
+	}
+	if size > 1<<20 {
+		return nil, invalid("Total size of the entries in the request is over the limit.")
 	}
 	type result struct {
 		EventId, ErrorCode, ErrorMessage string `json:",omitempty"`
@@ -648,6 +884,12 @@ func (s *Service) putEvents(c *core.Ctx, in *struct{ Entries []entry }) (any, er
 	for i := range in.Entries {
 		account, region, bus := busRef(c.Account, c.Region, in.Entries[i].EventBusName)
 		ev, err := newEvent(account, region, &in.Entries[i])
+		if err == nil {
+			err = refuseCaller(&in.Entries[i])
+		}
+		if err == nil && in.EndpointId != "" {
+			err = s.viaEndpoint(c, in.EndpointId, in.Entries[i].EventBusName)
+		}
 		if err != nil {
 			e := core.AsError(err)
 			out.Entries = append(out.Entries, result{ErrorCode: e.Code, ErrorMessage: e.Msg})
@@ -1017,21 +1259,30 @@ func advance(expr string, prev, now time.Time) time.Time {
 
 // tags finds the tag map of a bus or rule ARN; lock held.
 func (s *Service) tags(arn string) (*map[string]string, error) {
-	_, region, account, res, _ := core.ParseARN(arn)
+	svc, region, account, res, ok := core.ParseARN(arn)
 	kind, name, _ := strings.Cut(res, "/")
+	if !ok || svc != "events" || len(name) > 256+64 {
+		return nil, badARN(arn)
+	}
 	switch kind {
 	case "event-bus":
 		if b := s.bus(account, region, name); b != nil {
 			return &b.Tags, nil
 		}
+		return nil, notFound("Event bus %s does not exist.", name)
 	case "rule":
 		bus, rule := "default", name
 		if i := strings.LastIndexByte(name, '/'); i >= 0 {
 			bus, rule = name[:i], name[i+1:]
 		}
-		if b := s.bus(account, region, bus); b != nil && b.Rules[rule] != nil {
+		b := s.bus(account, region, bus)
+		if b == nil {
+			return nil, notFound("Event bus %s does not exist.", bus)
+		}
+		if b.Rules[rule] != nil {
 			return &b.Rules[rule].Tags, nil
 		}
+		return nil, notFound("Rule %s does not exist on EventBus %s.", rule, bus)
 	}
 	return nil, notFound("Resource %s does not exist.", arn)
 }
@@ -1135,14 +1386,17 @@ func (s *Service) putPermission(c *core.Ctx, in *struct {
 	}
 	st := statement{Sid: in.StatementId, Effect: "Allow", Principal: "*", Action: in.Action, Resource: b.arn()}
 	if in.Principal != "*" {
-		st.Principal = map[string]string{"AWS": core.GlobalARN("iam", c.Region, in.Principal, "root")}
+		st.Principal = map[string]string{"AWS": in.Principal}
+		if in.Principal == c.Account { // the bus's own account id is shown as its root
+			st.Principal = map[string]string{"AWS": core.GlobalARN("iam", c.Region, in.Principal, "root")}
+		}
 	}
 	if in.Condition != nil {
 		st.Condition = map[string]map[string]string{in.Condition.Type: {in.Condition.Key: in.Condition.Value}}
 	}
 	p := b.policy()
 	p.Statement = append(slices.DeleteFunc(p.Statement, func(x statement) bool { return x.Sid == in.StatementId }), st)
-	b.Policy, b.Modified = marshal(p), time.Now().UTC()
+	b.Policy, b.Modified, b.HadPolicy = marshal(p), time.Now().UTC(), true
 	return nil, nil
 }
 
@@ -1160,7 +1414,7 @@ func (s *Service) removePermission(c *core.Ctx, in *struct {
 		b.Policy = ""
 		return nil, nil
 	}
-	if b.Policy == "" {
+	if b.Policy == "" && !b.HadPolicy {
 		return nil, notFound("EventBus does not have a policy.")
 	}
 	p := b.policy()
@@ -1225,19 +1479,29 @@ func (s *Service) PutEvent(account, region, bus, source, detailType, detail stri
 // ---- helpers ----
 
 // page sorts items by key and returns those after token, at most limit (default 100).
-func page[T any](items []T, key func(T) string, token string, limit int) ([]T, string) {
+// tokenPrefix marks the NextTokens pogi issues; any other token is refused as AWS refuses one it never issued.
+const tokenPrefix = "pogi1."
+
+func page[T any](items []T, key func(T) string, token string, limit int) ([]T, string, error) {
+	after := ""
+	if token != "" {
+		var ok bool
+		if after, ok = strings.CutPrefix(token, tokenPrefix); !ok {
+			return nil, "", invalid("Parameter NextToken is not valid.")
+		}
+	}
 	sort.Slice(items, func(i, j int) bool { return key(items[i]) < key(items[j]) })
-	items = items[sort.Search(len(items), func(i int) bool { return key(items[i]) > token }):]
+	items = items[sort.Search(len(items), func(i int) bool { return key(items[i]) > after }):]
 	if limit <= 0 {
 		limit = 100
 	}
 	if len(items) > limit {
-		return items[:limit], key(items[limit-1])
+		return items[:limit], tokenPrefix + key(items[limit-1]), nil
 	}
 	if items == nil {
 		items = []T{}
 	}
-	return items, ""
+	return items, "", nil
 }
 
 func list(name string, items any, next string) map[string]any {

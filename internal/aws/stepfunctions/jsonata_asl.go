@@ -48,7 +48,7 @@ func (t *thread) jeval(src, field string, b bind) (any, error) {
 	v, ok, err := jsonataRun(src, b.input, vars)
 	switch {
 	case err != nil:
-		return nil, t.jfail(src, field, "threw an error during evaluation: "+err.Error())
+		return nil, t.jfail(src, field, "threw an error during evaluation. "+err.Error())
 	case !ok:
 		return nil, t.jfail(src, field, "returned nothing (undefined).")
 	}
@@ -58,8 +58,11 @@ func (t *thread) jeval(src, field string, b bind) (any, error) {
 // jfail records an EvaluationFailed event and returns the state's error. reason finishes the
 // sentence "The JSONata expression ... specified for the field ... <reason>".
 func (t *thread) jfail(src, field, reason string) error {
-	cause := fmt.Sprintf("An error occurred while executing the state '%s' (entered at the event id #%d). The JSONata expression '%s' specified for the field '%s' %s",
-		t.state, t.enterID, src, field, reason)
+	src = strings.TrimSpace(src)
+	cause := fmt.Sprintf("The JSONata expression '%s' specified for the field '%s' %s", src, field, reason)
+	if !t.test { // TestState runs outside an execution, so there is no state entry to name
+		cause = fmt.Sprintf("An error occurred while executing the state '%s' (entered at the event id #%d). ", t.state, t.enterID) + cause
+	}
 	t.event("EvaluationFailed", map[string]any{"error": queryErr, "cause": cause, "location": field, "state": t.state})
 	return &failure{queryErr, cause}
 }
@@ -74,7 +77,7 @@ func (t *thread) jtemplate(v any, field string, b bind) (any, error) {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for _, k := range core.SortedKeys(x) {
-			r, err := t.jtemplate(x[k], field, b)
+			r, err := t.jtemplate(x[k], field+"/"+k, b)
 			if err != nil {
 				return nil, err
 			}
@@ -84,7 +87,7 @@ func (t *thread) jtemplate(v any, field string, b bind) (any, error) {
 	case []any:
 		out := make([]any, len(x))
 		for i, e := range x {
-			r, err := t.jtemplate(e, field, b)
+			r, err := t.jtemplate(e, fmt.Sprintf("%s[%d]", field, i), b)
 			if err != nil {
 				return nil, err
 			}
@@ -118,8 +121,9 @@ func (t *thread) jfinish(assign, output any, b bind, def any) (any, error) {
 // jchoice picks the first rule whose Condition is true.
 func (t *thread) jchoice(st *State, raw any) (any, string, error) {
 	b := bind{input: raw}
-	for _, r := range st.Choices {
+	for ri, r := range st.Choices {
 		var ok bool
+		field := fmt.Sprintf("Choices[%d]/Condition", ri)
 		switch c := r["Condition"].(type) {
 		case bool:
 			ok = c
@@ -128,13 +132,13 @@ func (t *thread) jchoice(st *State, raw any) (any, string, error) {
 			if !isExpr {
 				return nil, "", runtimeErr("The Condition of a Choice rule must be true, false or a JSONata expression: %q", c)
 			}
-			v, err := t.jeval(src, "Condition", b)
+			v, err := t.jeval(src, field, b)
 			if err != nil {
 				return nil, "", err
 			}
 			var isBool bool
 			if ok, isBool = v.(bool); !isBool {
-				return nil, "", t.jfail(src, "Condition", "returned a value that is not a boolean: "+js(v))
+				return nil, "", t.jfail(src, field, "returned a value that is not a boolean: "+js(v))
 			}
 		}
 		if ok {
@@ -144,7 +148,7 @@ func (t *thread) jchoice(st *State, raw any) (any, string, error) {
 		}
 	}
 	if st.Default == "" {
-		return nil, "", &failure{"States.NoChoiceMatched", "No Choice Rules matched and no Default was specified"}
+		return nil, "", runtimeErr("Failed to transition out of the state. The state does not point to a next state.")
 	}
 	out, err := t.jfinish(st.Assign, st.Output, b, raw)
 	return out, st.Default, err
@@ -263,7 +267,7 @@ func (st *State) validateLang(loc, top string) (out []diag) {
 		only(f.name, f.present, "JSONata")
 	}
 	for i, c := range st.Catch {
-		cl := fmt.Sprintf("/Catch/%d/", i)
+		cl := fmt.Sprintf("/Catch[%d]/", i)
 		only(cl[1:]+"ResultPath", c.ResultPath.isSet(), "JSONPath")
 		only(cl[1:]+"Output", c.Output != nil, "JSONata")
 	}
@@ -272,9 +276,9 @@ func (st *State) validateLang(loc, top string) (out []diag) {
 			switch k {
 			case "Next", "Assign", "Comment":
 			case "Output", "Condition":
-				only(fmt.Sprintf("Choices/%d/%s", i, k), true, "JSONata")
+				only(fmt.Sprintf("Choices[%d]/%s", i, k), true, "JSONata")
 			default:
-				only(fmt.Sprintf("Choices/%d/%s", i, k), true, "JSONPath")
+				only(fmt.Sprintf("Choices[%d]/%s", i, k), true, "JSONPath")
 			}
 		}
 	}
@@ -321,12 +325,12 @@ func (st *State) validateLang(loc, top string) (out []diag) {
 		check(loc2(loc, f.name), f.v)
 	}
 	for i, c := range st.Catch {
-		check(fmt.Sprintf("%s/Catch/%d/Output", loc, i), c.Output)
-		check(fmt.Sprintf("%s/Catch/%d/Assign", loc, i), c.Assign)
+		check(fmt.Sprintf("%s/Catch[%d]/Output", loc, i), c.Output)
+		check(fmt.Sprintf("%s/Catch[%d]/Assign", loc, i), c.Assign)
 	}
 	for i, r := range st.Choices {
 		for _, k := range []string{"Condition", "Output", "Assign"} {
-			check(fmt.Sprintf("%s/Choices/%d/%s", loc, i, k), r[k])
+			check(fmt.Sprintf("%s/Choices[%d]/%s", loc, i, k), r[k])
 		}
 	}
 	return

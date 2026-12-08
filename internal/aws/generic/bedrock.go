@@ -1,7 +1,6 @@
 package generic
 
 import (
-	"strconv"
 	"strings"
 	"time"
 )
@@ -99,19 +98,6 @@ func init() {
 			}
 		}
 		return nil, c.NotFound("Could not resolve the foundation model from the provided model identifier.")
-	})
-
-	// Guardrails start as the DRAFT; CreateGuardrailVersion freezes a numbered copy of it.
-	aiSeed("bedrock", "CreateGuardrail", func(c *Call, r *Resource) { r.Data["version"] = "DRAFT" })
-	Override("bedrock", "CreateGuardrailVersion", func(c *Call) (map[string]any, error) {
-		r := aiFind(c, "Guardrail", "guardrailIdentifier")
-		if r == nil {
-			return nil, c.NotFound("Guardrail %s not found", str(c.In["guardrailIdentifier"]))
-		}
-		n, _ := strconv.Atoi(str(r.Data["latestVersion"]))
-		r.Data["latestVersion"] = strconv.Itoa(n + 1)
-		c.Put(r)
-		return map[string]any{"guardrailId": r.ID, "version": strconv.Itoa(n + 1)}, nil
 	})
 
 	// Provisioned throughput is in service at once; the id is its ARN's tail, the name works too.

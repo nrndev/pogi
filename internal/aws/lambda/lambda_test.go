@@ -509,7 +509,7 @@ func TestListEventInvokeConfigs(t *testing.T) {
 	must(c.PutFunctionEventInvokeConfig(ctx, &lambda.PutFunctionEventInvokeConfigInput{FunctionName: aws.String("f"), MaximumRetryAttempts: aws.Int32(1)}))
 	l := must(c.ListFunctionEventInvokeConfigs(ctx, &lambda.ListFunctionEventInvokeConfigsInput{FunctionName: aws.String("f")}))
 	if len(l.FunctionEventInvokeConfigs) != 1 || aws.ToInt32(l.FunctionEventInvokeConfigs[0].MaximumRetryAttempts) != 1 ||
-		!strings.HasSuffix(aws.ToString(l.FunctionEventInvokeConfigs[0].FunctionArn), ":function:f") {
+		!strings.HasSuffix(aws.ToString(l.FunctionEventInvokeConfigs[0].FunctionArn), ":function:f:$LATEST") {
 		t.Fatalf("after put: %+v", l.FunctionEventInvokeConfigs)
 	}
 	must(c.DeleteFunctionEventInvokeConfig(ctx, &lambda.DeleteFunctionEventInvokeConfigInput{FunctionName: aws.String("f")}))

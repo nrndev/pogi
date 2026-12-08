@@ -159,7 +159,7 @@ func AnonymousAllowed(c *core.Ctx, policy string) bool {
 	doc, _ := json.Marshal(map[string]any{"Statement": public})
 	resource, keys := resourceOf(c), contextKeys(c)
 	for _, a := range s3Accesses(c, access{actionOf("s3", c.Op), resource, keys}) {
-		if d, _, _ := decide([]namedDoc{{"a bucket policy", string(doc)}}, a.action, a.resource, a.keys); d != "allowed" {
+		if d, _, _ := decide([]namedDoc{{name: "a bucket policy", body: string(doc)}}, a.action, a.resource, a.keys); d != "allowed" {
 			return false
 		}
 	}

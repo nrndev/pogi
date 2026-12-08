@@ -11,6 +11,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -35,19 +36,23 @@ type Service struct {
 }
 
 type state struct {
-	Groups  map[string]*group               `json:"groups"`  // account/region/name
-	Configs map[string]*LaunchConfiguration `json:"configs"` // account/region/name
+	Groups  map[string]*group               `json:"groups"`         // account/region/name
+	Configs map[string]*LaunchConfiguration `json:"configs"`        // account/region/name
+	Gone    map[string][]Activity           `json:"gone,omitempty"` // activities of deleted groups, account/region/name
 }
 
 // group is a group with what the API returns separately.
 type group struct {
 	Group
-	Account    string             `json:"account"`
-	Region     string             `json:"region"`
-	Policies   map[string]*Policy `json:"policies"`
-	Actions    map[string]*action `json:"actions"`
-	Hooks      map[string]*Hook   `json:"hooks"`
-	Activities []Activity         `json:"activities,omitempty"`
+	Account       string              `json:"account"`
+	Region        string              `json:"region"`
+	Policies      map[string]*Policy  `json:"policies"`
+	Actions       map[string]*action  `json:"actions"`
+	Hooks         map[string]*Hook    `json:"hooks"`
+	Activities    []Activity          `json:"activities,omitempty"`
+	Notifications []Notification      `json:"notifications,omitempty"`
+	Refreshes     []*Refresh          `json:"refreshes,omitempty"`
+	Launches      map[string]launched `json:"launches,omitempty"` // by client token
 }
 
 // Group is an Auto Scaling group in its wire shape; CreateAutoScalingGroup
@@ -63,17 +68,19 @@ type Group struct {
 	DesiredCapacity                  int
 	DefaultCooldown                  int
 	AvailabilityZones                []string
-	LoadBalancerNames                []string
-	TargetGroupARNs                  []string
+	AvailabilityZoneIds              []string
+	LoadBalancerNames                []string        `query:",empty"`
+	TargetGroupARNs                  []string        `query:",empty"`
+	TrafficSources                   []TrafficSource `query:",empty"`
 	HealthCheckType                  string
 	HealthCheckGracePeriod           int
-	Instances                        []Instance
+	Instances                        []Instance `query:",empty"`
 	CreatedTime                      core.Time
-	SuspendedProcesses               []Process
+	SuspendedProcesses               []Process `query:",empty"`
 	PlacementGroup                   string
-	VPCZoneIdentifier                string
-	EnabledMetrics                   []EnabledMetric
-	Tags                             []Tag
+	VPCZoneIdentifier                string          `query:",empty"`
+	EnabledMetrics                   []EnabledMetric `query:",empty"`
+	Tags                             []Tag           `query:",empty"`
 	TerminationPolicies              []string
 	NewInstancesProtectedFromScaleIn bool
 	ServiceLinkedRoleARN             string
@@ -85,11 +92,30 @@ type Group struct {
 	DesiredCapacityType              string
 	DefaultInstanceWarmup            int
 	InstanceMaintenancePolicy        *struct{ MinHealthyPercentage, MaxHealthyPercentage int }
+	CapacityReservationSpecification *struct{ CapacityReservationPreference string }
+	AvailabilityZoneDistribution     *struct{ CapacityDistributionStrategy string }
+	InstanceLifecyclePolicy          *struct {
+		RetentionTriggers struct{ TerminateHookAbandon string }
+	}
+	DeletionProtection string
 }
+
+// TrafficSource is a load balancer target group (or other source) attached to a group.
+type TrafficSource struct{ Identifier, Type string }
 
 // TemplateSpec names a launch template and version.
 type TemplateSpec struct {
-	LaunchTemplateId, LaunchTemplateName, Version string
+	LaunchTemplateId, LaunchTemplateName string
+	Version                              *string `json:",omitempty"`
+}
+
+// forRun is the reference RunInstances takes: the id (or the name, when there is no id) and the version.
+func (t *TemplateSpec) forRun() TemplateSpec {
+	r := TemplateSpec{Version: t.Version}
+	if r.LaunchTemplateId = t.LaunchTemplateId; r.LaunchTemplateId == "" {
+		r.LaunchTemplateName = t.LaunchTemplateName
+	}
+	return r
 }
 
 // MixedPolicy is a mixed instances policy.
@@ -97,14 +123,21 @@ type TemplateSpec struct {
 type MixedPolicy struct {
 	LaunchTemplate *struct {
 		LaunchTemplateSpecification *TemplateSpec
-		Overrides                   []struct {
-			InstanceType, WeightedCapacity string
-			LaunchTemplateSpecification    *TemplateSpec
-		}
+		Overrides                   []Override
 	}
 	InstancesDistribution *struct {
 		OnDemandAllocationStrategy, SpotAllocationStrategy, SpotMaxPrice             string
 		OnDemandBaseCapacity, OnDemandPercentageAboveBaseCapacity, SpotInstancePools *int
+	}
+}
+
+// Override is one launch template override of a mixed instances policy.
+// ponytail: instance requirements keep their vCPU and memory ranges only.
+type Override struct {
+	InstanceType, WeightedCapacity string
+	LaunchTemplateSpecification    *TemplateSpec
+	InstanceRequirements           *struct {
+		VCpuCount, MemoryMiB *struct{ Min, Max *int }
 	}
 }
 
@@ -118,6 +151,7 @@ type Instance struct {
 	LaunchConfigurationName string
 	LaunchTemplate          *TemplateSpec
 	ProtectedFromScaleIn    bool
+	AvailabilityZoneId      string
 }
 
 // Tag is a group tag.
@@ -180,20 +214,36 @@ type action struct {
 
 // Policy is a scaling policy in its wire shape.
 type Policy struct {
-	AutoScalingGroupName        string
-	PolicyName                  string
-	PolicyARN                   string
-	PolicyType                  string
-	AdjustmentType              string
-	MinAdjustmentMagnitude      *int
-	ScalingAdjustment           *int
-	Cooldown                    *int
-	StepAdjustments             []StepAdjustment
-	MetricAggregationType       string
-	EstimatedInstanceWarmup     *int
-	Alarms                      []Alarm
-	TargetTrackingConfiguration *Tracking
-	Enabled                     bool
+	AutoScalingGroupName           string
+	PolicyName                     string
+	PolicyARN                      string
+	PolicyType                     string
+	AdjustmentType                 string
+	MinAdjustmentMagnitude         *int
+	ScalingAdjustment              *int
+	Cooldown                       *int
+	StepAdjustments                []StepAdjustment `query:",empty"`
+	MetricAggregationType          string
+	EstimatedInstanceWarmup        *int
+	Alarms                         []Alarm `query:",empty"`
+	TargetTrackingConfiguration    *Tracking
+	PredictiveScalingConfiguration *Predictive
+	Enabled                        bool
+}
+
+// Predictive is a predictive scaling configuration: pogi stores it and forecasts nothing.
+// ponytail: customized metric specifications are not kept.
+type Predictive struct {
+	MetricSpecifications []struct {
+		TargetValue                          float64 `query:",double"`
+		PredefinedMetricPairSpecification    *struct{ PredefinedMetricType, ResourceLabel string }
+		PredefinedScalingMetricSpecification *struct{ PredefinedMetricType, ResourceLabel string }
+		PredefinedLoadMetricSpecification    *struct{ PredefinedMetricType, ResourceLabel string }
+	}
+	Mode                      string
+	SchedulingBufferTime      *int
+	MaxCapacityBreachBehavior string
+	MaxCapacityBuffer         *int
 }
 
 // LaunchConfiguration is a launch configuration in its wire shape.
@@ -228,54 +278,84 @@ func New(hub *core.Hub) *Service {
 	s := &Service{hub: hub}
 	s.Reset()
 	s.rpc = &core.RPC{XMLNS: "http://autoscaling.amazonaws.com/doc/2011-01-01/", Ops: map[string]core.Handler{
-		"CreateAutoScalingGroup":              core.H(s.createGroup),
-		"DescribeAutoScalingGroups":           core.H(s.describeGroups),
-		"UpdateAutoScalingGroup":              core.H(s.updateGroup),
-		"DeleteAutoScalingGroup":              core.H(s.deleteGroup),
-		"SetDesiredCapacity":                  core.H(s.setDesiredCapacity),
-		"DescribeAutoScalingInstances":        core.H(s.describeInstances),
-		"AttachInstances":                     core.H(s.attachInstances),
-		"DetachInstances":                     core.H(s.detachInstances),
-		"TerminateInstanceInAutoScalingGroup": core.H(s.terminateInstance),
-		"SetInstanceProtection":               core.H(s.setInstanceProtection),
-		"SetInstanceHealth":                   core.H(s.setInstanceHealth),
-		"AttachLoadBalancerTargetGroups":      core.H(s.targetGroups(true)),
-		"DetachLoadBalancerTargetGroups":      core.H(s.targetGroups(false)),
-		"DescribeLoadBalancerTargetGroups":    core.H(s.describeTargetGroups),
-		"AttachLoadBalancers":                 core.H(s.loadBalancers(true)),
-		"DetachLoadBalancers":                 core.H(s.loadBalancers(false)),
-		"DescribeLoadBalancers":               core.H(s.describeLoadBalancers),
-		"DescribeScalingActivities":           core.H(s.describeActivities),
-		"CreateLaunchConfiguration":           core.H(s.createLaunchConfiguration),
-		"DescribeLaunchConfigurations":        core.H(s.describeLaunchConfigurations),
-		"DeleteLaunchConfiguration":           core.H(s.deleteLaunchConfiguration),
-		"PutScalingPolicy":                    core.H(s.putPolicy),
-		"DescribePolicies":                    core.H(s.describePolicies),
-		"DeletePolicy":                        core.H(s.deletePolicy),
-		"ExecutePolicy":                       core.H(s.executePolicy),
-		"PutScheduledUpdateGroupAction":       core.H(s.putAction),
-		"DescribeScheduledActions":            core.H(s.describeActions),
-		"DeleteScheduledAction":               core.H(s.deleteAction),
-		"PutLifecycleHook":                    core.H(s.putHook),
-		"DescribeLifecycleHooks":              core.H(s.describeHooks),
-		"DeleteLifecycleHook":                 core.H(s.deleteHook),
-		"CompleteLifecycleAction":             core.H(s.lifecycleAction),
-		"RecordLifecycleActionHeartbeat":      core.H(s.lifecycleAction),
-		"SuspendProcesses":                    core.H(s.processes(true)),
-		"ResumeProcesses":                     core.H(s.processes(false)),
-		"EnableMetricsCollection":             core.H(s.metrics(true)),
-		"DisableMetricsCollection":            core.H(s.metrics(false)),
-		"CreateOrUpdateTags":                  core.H(s.tags(true)),
-		"DeleteTags":                          core.H(s.tags(false)),
-		"DescribeTags":                        core.H(s.describeTags),
-		"PutWarmPool":                         core.H(s.putWarmPool),
-		"DescribeWarmPool":                    core.H(s.describeWarmPool),
-		"DeleteWarmPool":                      core.H(s.deleteWarmPool),
-		"DescribeAccountLimits":               core.H(s.describeAccountLimits),
+		"CreateAutoScalingGroup":              h(s.createGroup),
+		"DescribeAutoScalingGroups":           h(s.describeGroups),
+		"UpdateAutoScalingGroup":              h(s.updateGroup),
+		"DeleteAutoScalingGroup":              h(s.deleteGroup),
+		"SetDesiredCapacity":                  h(s.setDesiredCapacity),
+		"DescribeAutoScalingInstances":        h(s.describeInstances),
+		"LaunchInstances":                     h(s.launchInstances),
+		"GetPredictiveScalingForecast":        h(s.predictiveForecast),
+		"StartInstanceRefresh":                h(s.startRefresh),
+		"DescribeInstanceRefreshes":           h(s.describeRefreshes),
+		"CancelInstanceRefresh":               h(s.cancelRefresh),
+		"RollbackInstanceRefresh":             h(s.rollbackRefresh),
+		"AttachTrafficSources":                h(s.trafficSources(true)),
+		"DetachTrafficSources":                h(s.trafficSources(false)),
+		"DescribeTrafficSources":              h(s.describeTrafficSources),
+		"EnterStandby":                        h(s.enterStandby),
+		"ExitStandby":                         h(s.exitStandby),
+		"AttachInstances":                     h(s.attachInstances),
+		"DetachInstances":                     h(s.detachInstances),
+		"TerminateInstanceInAutoScalingGroup": h(s.terminateInstance),
+		"SetInstanceProtection":               h(s.setInstanceProtection),
+		"SetInstanceHealth":                   h(s.setInstanceHealth),
+		"AttachLoadBalancerTargetGroups":      h(s.targetGroups(true)),
+		"DetachLoadBalancerTargetGroups":      h(s.targetGroups(false)),
+		"DescribeLoadBalancerTargetGroups":    h(s.describeTargetGroups),
+		"AttachLoadBalancers":                 h(s.loadBalancers(true)),
+		"DetachLoadBalancers":                 h(s.loadBalancers(false)),
+		"DescribeLoadBalancers":               h(s.describeLoadBalancers),
+		"DescribeScalingActivities":           h(s.describeActivities),
+		"CreateLaunchConfiguration":           h(s.createLaunchConfiguration),
+		"DescribeLaunchConfigurations":        h(s.describeLaunchConfigurations),
+		"DeleteLaunchConfiguration":           h(s.deleteLaunchConfiguration),
+		"PutScalingPolicy":                    h(s.putPolicy),
+		"DescribePolicies":                    h(s.describePolicies),
+		"DeletePolicy":                        h(s.deletePolicy),
+		"ExecutePolicy":                       h(s.executePolicy),
+		"PutScheduledUpdateGroupAction":       h(s.putAction),
+		"DescribeScheduledActions":            h(s.describeActions),
+		"DeleteScheduledAction":               h(s.deleteAction),
+		"BatchPutScheduledUpdateGroupAction":  h(s.batchPutActions),
+		"BatchDeleteScheduledAction":          h(s.batchDeleteActions),
+		"PutNotificationConfiguration":        h(s.putNotification),
+		"DescribeNotificationConfigurations":  h(s.describeNotifications),
+		"DeleteNotificationConfiguration":     h(s.deleteNotification),
+		"PutLifecycleHook":                    h(s.putHook),
+		"DescribeLifecycleHooks":              h(s.describeHooks),
+		"DeleteLifecycleHook":                 h(s.deleteHook),
+		"CompleteLifecycleAction":             h(s.lifecycleAction),
+		"RecordLifecycleActionHeartbeat":      h(s.lifecycleAction),
+		"SuspendProcesses":                    h(s.processes(true)),
+		"ResumeProcesses":                     h(s.processes(false)),
+		"EnableMetricsCollection":             h(s.metrics(true)),
+		"DisableMetricsCollection":            h(s.metrics(false)),
+		"CreateOrUpdateTags":                  h(s.tags(true)),
+		"DeleteTags":                          h(s.tags(false)),
+		"DescribeTags":                        h(s.describeTags),
+		"PutWarmPool":                         h(s.putWarmPool),
+		"DescribeWarmPool":                    h(s.describeWarmPool),
+		"DeleteWarmPool":                      h(s.deleteWarmPool),
+		"DescribeAccountLimits":               h(s.describeAccountLimits),
 	}}
+	for op, h := range s.catalogOps() {
+		s.rpc.Ops[op] = h
+	}
 	hub.OnDeliver("autoscaling", s.deliver)
 	s.stop = core.Every(10*time.Second, s.Tick)
 	return s
+}
+
+// h is core.H, but a request that does not decode answers MalformedInput with no message, as Auto Scaling does.
+func h[In any](fn func(*core.Ctx, *In) (any, error)) core.Handler {
+	return func(c *core.Ctx, decode func(any) error) (any, error) {
+		in := new(In)
+		if err := decode(in); err != nil {
+			return nil, &core.Error{Status: 400, Code: "MalformedInput"}
+		}
+		return fn(c, in)
+	}
 }
 
 func (s *Service) Info() core.Info {
@@ -294,7 +374,7 @@ func (s *Service) Close() error {
 
 func (s *Service) Reset() {
 	s.mu.Lock()
-	s.st = state{Groups: map[string]*group{}, Configs: map[string]*LaunchConfiguration{}}
+	s.st = state{Groups: map[string]*group{}, Configs: map[string]*LaunchConfiguration{}, Gone: map[string][]Activity{}}
 	s.mu.Unlock()
 }
 
@@ -305,7 +385,7 @@ func (s *Service) Save() ([]byte, error) {
 }
 
 func (s *Service) Load(b []byte) error {
-	st := state{Groups: map[string]*group{}, Configs: map[string]*LaunchConfiguration{}}
+	st := state{Groups: map[string]*group{}, Configs: map[string]*LaunchConfiguration{}, Gone: map[string][]Activity{}}
 	if err := json.Unmarshal(b, &st); err != nil {
 		return err
 	}
@@ -322,6 +402,9 @@ func (g *group) init() *group {
 	if g.Policies == nil {
 		g.Policies, g.Actions, g.Hooks = map[string]*Policy{}, map[string]*action{}, map[string]*Hook{}
 	}
+	if g.Launches == nil {
+		g.Launches = map[string]launched{}
+	}
 	return g
 }
 
@@ -330,12 +413,26 @@ func key(account, region, name string) string { return account + "/" + region + 
 func invalid(format string, a ...any) error { return core.Errorf(400, "ValidationError", format, a...) }
 
 // group finds a group; lock held.
-func (s *Service) group(c *core.Ctx, name string) (*group, error) {
+// msg is the operation's own "not found" wording (AWS words it differently per operation), with %s for the name.
+func (s *Service) group(c *core.Ctx, name string, msg ...string) (*group, error) {
 	if g := s.st.Groups[key(c.Account, c.Region, name)]; g != nil {
 		return g, nil
 	}
-	return nil, invalid("AutoScalingGroup name not found - AutoScalingGroup %s not found", name)
+	m := cmp.Or(strings.Join(msg, ""), "AutoScalingGroup name not found - AutoScalingGroup %s not found")
+	if !strings.Contains(m, "%s") {
+		return nil, invalid("%s", m)
+	}
+	return nil, invalid(m, name)
 }
+
+// The "not found" wordings, by the operations that share them.
+const (
+	notFoundNull    = "AutoScalingGroup name not found - null"
+	notFoundNamed   = "AutoScalingGroup name not found - Could not find Auto Scaling group named '%s'"
+	notFoundNoSuch  = "AutoScalingGroup name not found - No such Auto Scaling group: %s"
+	notFoundBare    = "Group %s not found"
+	notFoundNoGroup = "AutoScalingGroup name not found - no such group: %s"
+)
 
 func (g *group) suspended(process string) bool {
 	return slices.ContainsFunc(g.SuspendedProcesses, func(p Process) bool { return p.ProcessName == process })
@@ -383,15 +480,35 @@ func (s *Service) createGroup(c *core.Ctx, in *struct {
 	switch {
 	case !groupName.MatchString(n) || strings.Contains(n, ":"):
 		return nil, invalid("1 validation error detected: Value '%s' at 'autoScalingGroupName' failed to satisfy constraint", n)
-	case sources != 1:
-		return nil, invalid("Valid requests must contain either LaunchTemplate, LaunchConfigurationName, InstanceId or MixedInstancesPolicy parameter.")
 	case g.MinSize > g.MaxSize:
 		return nil, invalid("Max bound, %d, must be greater than or equal to min bound, %d", g.MaxSize, g.MinSize)
+	case sources != 1:
+		return nil, invalid("Valid requests must contain either LaunchTemplate, LaunchConfigurationName, InstanceId or MixedInstancesPolicy parameter.")
 	case g.DesiredCapacity < g.MinSize || g.DesiredCapacity > g.MaxSize:
 		return nil, invalid("Desired capacity:%d must be between the specified min size:%d and max size:%d", g.DesiredCapacity, g.MinSize, g.MaxSize)
-	case len(g.AvailabilityZones) == 0 && g.VPCZoneIdentifier == "":
-		return nil, invalid("At least one Availability Zone or VPC Subnet is required.")
 	}
+	vpcs, err := s.placement(c, &g.Group)
+	if err != nil {
+		return nil, err
+	}
+	if g.LaunchTemplate != nil {
+		if err := s.template(c, g.LaunchTemplate, false, vpcs); err != nil {
+			return nil, err
+		}
+	}
+	if g.MixedInstancesPolicy != nil {
+		if err := s.checkMixed(c, g.MixedInstancesPolicy, vpcs); err != nil {
+			return nil, err
+		}
+	}
+	if err := checkGroupFields(&g.Group); err != nil {
+		return nil, err
+	}
+	g.CapacityReservationSpecification = &struct{ CapacityReservationPreference string }{"default"}
+	g.AvailabilityZoneDistribution = &struct{ CapacityDistributionStrategy string }{"balanced-best-effort"}
+	g.InstanceLifecyclePolicy = &struct {
+		RetentionTriggers struct{ TerminateHookAbandon string }
+	}{struct{ TerminateHookAbandon string }{"terminate"}}
 	g.AutoScalingGroupARN = c.ARN("autoscaling", "autoScalingGroup:"+core.UUID()+":autoScalingGroupName/"+n)
 	g.DefaultCooldown, g.HealthCheckType = cmp.Or(g.DefaultCooldown, 300), cmp.Or(g.HealthCheckType, "EC2")
 	g.ServiceLinkedRoleARN = cmp.Or(g.ServiceLinkedRoleARN, c.GlobalARN("iam", "role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling"))
@@ -443,7 +560,24 @@ func tagged(fs []filter, tags []Tag) bool {
 func (s *Service) describeGroups(c *core.Ctx, in *struct {
 	AutoScalingGroupNames []string
 	Filters               []filter
+	MaxRecords            *int
+	NextToken             string
 }) (any, error) {
+	const bad = "The filter criteria isn't valid. "
+	if len(in.AutoScalingGroupNames) > 0 && len(in.Filters) > 0 {
+		return nil, invalid(bad + "Filtering Auto Scaling groups by group name isn't supported.")
+	}
+	for _, f := range in.Filters {
+		k, isTag := strings.CutPrefix(f.Name, "tag:")
+		switch {
+		case f.Name == "":
+			return nil, invalid(bad + "The Name attribute is required to specify the type of filter being applied.")
+		case f.Name != "tag-key" && f.Name != "tag-value" && !(isTag && k != ""):
+			return nil, invalid(bad + "Valid filter types for the Name attribute of filters are: tag-key, tag-value and tag:<key>.")
+		case len(f.Values) == 0:
+			return nil, invalid(bad + "The Values attribute and one or more filter values are required.")
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := []Group{}
@@ -454,13 +588,13 @@ func (s *Service) describeGroups(c *core.Ctx, in *struct {
 			out = append(out, g.view())
 		}
 	}
-	return map[string]any{"AutoScalingGroups": out}, nil
+	return page(out, "AutoScalingGroups", in.MaxRecords, in.NextToken, 50, 100, "The token '%s' was invalid")
 }
 
-func (s *Service) updateGroup(c *core.Ctx, in *struct {
+type updateInput = struct {
 	AutoScalingGroupName                                                        string
 	LaunchConfigurationName, HealthCheckType, PlacementGroup, VPCZoneIdentifier *string
-	ServiceLinkedRoleARN, Context, DesiredCapacityType                          *string
+	ServiceLinkedRoleARN, Context, DesiredCapacityType, DeletionProtection      *string
 	LaunchTemplate                                                              *TemplateSpec
 	MixedInstancesPolicy                                                        *MixedPolicy
 	MinSize, MaxSize, DesiredCapacity, DefaultCooldown, HealthCheckGracePeriod  *int
@@ -468,14 +602,44 @@ func (s *Service) updateGroup(c *core.Ctx, in *struct {
 	NewInstancesProtectedFromScaleIn, CapacityRebalance                         *bool
 	AvailabilityZones, TerminationPolicies                                      []string
 	InstanceMaintenancePolicy                                                   *struct{ MinHealthyPercentage, MaxHealthyPercentage int }
-}) (any, error) {
-	s.mu.Lock()
-	g, err := s.group(c, in.AutoScalingGroupName)
+}
+
+func (s *Service) updateGroup(c *core.Ctx, in *updateInput) (any, error) {
+	s.rec.Lock() // reconciliation changes instances: not while the group is swapped
+	old, desired, err := s.applyUpdate(c, in)
+	s.rec.Unlock()
 	if err != nil {
-		s.mu.Unlock()
 		return nil, err
 	}
+	s.reconcile(c.Account, c.Region, in.AutoScalingGroupName,
+		fmt.Sprintf("a user request update of AutoScalingGroup constraints changing the desired capacity from %d to %d", old, desired))
+	return nil, nil
+}
+
+func (s *Service) applyUpdate(c *core.Ctx, in *updateInput) (old, desired int, err error) {
+	sources := 0
+	for _, set := range []bool{in.LaunchTemplate != nil, in.MixedInstancesPolicy != nil, in.LaunchConfigurationName != nil} {
+		if set {
+			sources++
+		}
+	}
+	s.mu.Lock()
+	g, err := s.group(c, in.AutoScalingGroupName, notFoundNull)
+	if err != nil {
+		s.mu.Unlock()
+		return 0, 0, err
+	}
 	next := g.Group
+	s.mu.Unlock()
+	if sources > 1 {
+		return 0, 0, invalid("Valid requests must contain either LaunchTemplate, LaunchConfigurationName or MixedInstancesPolicy parameter.")
+	}
+	if in.HealthCheckType != nil && !slices.Contains([]string{"EC2", "ELB", "EBS", "VPC_LATTICE"}, *in.HealthCheckType) {
+		return 0, 0, invalid("Valid health check types are: [EC2, ELB, EBS, VPC_LATTICE].")
+	}
+	if in.HealthCheckGracePeriod != nil && *in.HealthCheckGracePeriod < 0 {
+		return 0, 0, invalid("Grace period must be a positive integer.")
+	}
 	switch { // a new source replaces the old one
 	case in.LaunchTemplate != nil:
 		next.LaunchConfigurationName, next.MixedInstancesPolicy = "", nil
@@ -494,6 +658,9 @@ func (s *Service) updateGroup(c *core.Ctx, in *struct {
 			t.Set(f)
 		}
 	}
+	if next.DeletionProtection == "none" {
+		next.DeletionProtection = ""
+	}
 	if in.DesiredCapacity == nil { // new bounds move the desired capacity into them
 		next.DesiredCapacity = min(max(next.DesiredCapacity, next.MinSize), next.MaxSize)
 	}
@@ -502,20 +669,35 @@ func (s *Service) updateGroup(c *core.Ctx, in *struct {
 		err = invalid("Max bound, %d, must be greater than or equal to min bound, %d", next.MaxSize, next.MinSize)
 	case next.DesiredCapacity < next.MinSize || next.DesiredCapacity > next.MaxSize:
 		err = invalid("Desired capacity:%d must be between the specified min size:%d and max size:%d", next.DesiredCapacity, next.MinSize, next.MaxSize)
-	case next.LaunchConfigurationName != "" && s.st.Configs[key(c.Account, c.Region, next.LaunchConfigurationName)] == nil:
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	if in.VPCZoneIdentifier != nil || len(in.AvailabilityZones) > 0 {
+		if in.VPCZoneIdentifier != nil && len(in.AvailabilityZones) == 0 {
+			next.AvailabilityZones, next.AvailabilityZoneIds = nil, nil // they follow the new subnets
+		}
+		if _, err = s.placement(c, &next); err != nil {
+			return 0, 0, err
+		}
+	}
+	if in.LaunchTemplate != nil {
+		lt := *in.LaunchTemplate
+		if err = s.template(c, &lt, false, nil); err != nil {
+			return 0, 0, err
+		}
+		next.LaunchTemplate = &lt
+	}
+	s.mu.Lock()
+	g, err = s.group(c, in.AutoScalingGroupName, notFoundNull)
+	if err == nil && next.LaunchConfigurationName != "" && s.st.Configs[key(c.Account, c.Region, next.LaunchConfigurationName)] == nil {
 		err = invalid("Launch configuration name not found - Launch configuration %s not found", next.LaunchConfigurationName)
 	}
-	old := g.DesiredCapacity
 	if err == nil {
-		g.Group = next
+		old, g.Group = g.DesiredCapacity, next
 	}
 	s.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	s.reconcile(c.Account, c.Region, in.AutoScalingGroupName,
-		fmt.Sprintf("a user request update of AutoScalingGroup constraints changing the desired capacity from %d to %d", old, next.DesiredCapacity))
-	return nil, nil
+	return old, next.DesiredCapacity, err
 }
 
 func (s *Service) deleteGroup(c *core.Ctx, in *struct {
@@ -525,7 +707,10 @@ func (s *Service) deleteGroup(c *core.Ctx, in *struct {
 	s.rec.Lock()
 	defer s.rec.Unlock()
 	s.mu.Lock()
-	g, err := s.group(c, in.AutoScalingGroupName)
+	g, err := s.group(c, in.AutoScalingGroupName, "AutoScalingGroup name not found - AutoScalingGroup '%s' not found")
+	if err == nil && (g.DeletionProtection == "prevent-all-deletion" || g.DeletionProtection == "prevent-force-deletion" && in.ForceDelete) {
+		err = invalid("You cannot delete this group because its deletion protection is set to %s. If you are sure that you want to delete this group, remove deletion protection for the group and try again.", g.DeletionProtection)
+	}
 	if err == nil && len(g.Instances) > 0 && !in.ForceDelete {
 		err = core.Errorf(400, "ResourceInUse", "You cannot delete an AutoScalingGroup while there are instances or pending Spot instance request(s) still in the group.")
 	}
@@ -534,6 +719,7 @@ func (s *Service) deleteGroup(c *core.Ctx, in *struct {
 		return nil, err
 	}
 	delete(s.st.Groups, key(c.Account, c.Region, in.AutoScalingGroupName))
+	s.st.Gone[key(c.Account, c.Region, in.AutoScalingGroupName)] = g.Activities
 	var alarms []Alarm
 	for _, p := range g.Policies {
 		alarms = append(alarms, p.Alarms...)
@@ -560,7 +746,7 @@ func (s *Service) setDesiredCapacity(c *core.Ctx, in *struct {
 	HonorCooldown        bool
 }) (any, error) {
 	s.mu.Lock()
-	g, err := s.group(c, in.AutoScalingGroupName)
+	g, err := s.group(c, in.AutoScalingGroupName, notFoundNull)
 	if err == nil && in.DesiredCapacity > g.MaxSize {
 		err = invalid("New SetDesiredCapacity value %d is above max value %d for the AutoScalingGroup.", in.DesiredCapacity, g.MaxSize)
 	} else if err == nil && in.DesiredCapacity < g.MinSize {
@@ -595,7 +781,8 @@ func (s *Service) reconcile(account, region, name, cause string) {
 		s.mu.Unlock()
 		return
 	}
-	gap, have := g.DesiredCapacity-len(g.Instances), len(g.Instances)
+	have := len(g.Instances) - g.standby()
+	gap := g.DesiredCapacity - have
 	var victims []Instance
 	if gap < 0 && !g.suspended("Terminate") {
 		victims = g.victims(-gap)
@@ -616,6 +803,11 @@ func (s *Service) reconcile(account, region, name, cause string) {
 
 	var launched []Instance
 	var failed error
+	var zoneIDs map[string]string
+	if gap > 0 {
+		zoneIDs = s.zoneIDs(account, region)
+		proto.LaunchTemplate = s.pinned(account, region, proto.LaunchTemplate)
+	}
 	for k := range max(gap, 0) {
 		place := strings.TrimSpace(places[(have+k)%len(places)])
 		in["SubnetId"], in["Placement"] = nil, nil
@@ -637,6 +829,7 @@ func (s *Service) reconcile(account, region, name, cause string) {
 		}
 		i := proto
 		i.InstanceId, i.InstanceType, i.AvailabilityZone = out.Instances[0].InstanceId, out.Instances[0].InstanceType, out.Instances[0].Placement.AvailabilityZone
+		i.AvailabilityZoneId = zoneIDs[i.AvailabilityZone]
 		launched = append(launched, i)
 	}
 	gone := instanceIDs(victims)
@@ -666,7 +859,7 @@ func (s *Service) reconcile(account, region, name, cause string) {
 // oldest under an Oldest* termination policy; lock held.
 // ponytail: scale-in does not balance zones.
 func (g *group) victims(n int) []Instance {
-	list := slices.DeleteFunc(slices.Clone(g.Instances), func(i Instance) bool { return i.ProtectedFromScaleIn })
+	list := slices.DeleteFunc(slices.Clone(g.Instances), func(i Instance) bool { return i.ProtectedFromScaleIn || i.LifecycleState == "Standby" })
 	if !slices.ContainsFunc(g.TerminationPolicies, func(p string) bool { return strings.HasPrefix(p, "Oldest") }) {
 		slices.Reverse(list)
 	}
@@ -686,9 +879,9 @@ func (g *group) launchInput(lc *LaunchConfiguration) (map[string]any, Instance) 
 	proto := Instance{LifecycleState: "InService", HealthStatus: "Healthy", ProtectedFromScaleIn: g.NewInstancesProtectedFromScaleIn}
 	switch m := g.MixedInstancesPolicy; {
 	case g.LaunchTemplate != nil:
-		in["LaunchTemplate"], proto.LaunchTemplate = *g.LaunchTemplate, g.LaunchTemplate
+		in["LaunchTemplate"], proto.LaunchTemplate = g.LaunchTemplate.forRun(), g.LaunchTemplate
 	case m != nil && m.LaunchTemplate != nil && m.LaunchTemplate.LaunchTemplateSpecification != nil:
-		in["LaunchTemplate"], proto.LaunchTemplate = *m.LaunchTemplate.LaunchTemplateSpecification, m.LaunchTemplate.LaunchTemplateSpecification
+		in["LaunchTemplate"], proto.LaunchTemplate = m.LaunchTemplate.LaunchTemplateSpecification.forRun(), m.LaunchTemplate.LaunchTemplateSpecification
 		if len(m.LaunchTemplate.Overrides) > 0 && m.LaunchTemplate.Overrides[0].InstanceType != "" {
 			in["InstanceType"] = m.LaunchTemplate.Overrides[0].InstanceType
 		}
@@ -768,6 +961,7 @@ func (s *Service) Tick(now time.Time) {
 		if !g.suspended("ScheduledActions") {
 			g.schedule(now)
 		}
+		g.settle(now)
 	}
 	s.mu.Unlock()
 	for _, r := range refs {
@@ -836,25 +1030,32 @@ func (s *Service) check(account, region, name string) {
 
 func (s *Service) describeInstances(c *core.Ctx, in *struct {
 	InstanceIds []string
-	MaxRecords  int
+	MaxRecords  *int
 	NextToken   string
 }) (any, error) {
+	if err := tooMany(in.MaxRecords); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	type details struct {
-		Instance
-		AutoScalingGroupName string
+		InstanceId, InstanceType, AutoScalingGroupName, AvailabilityZone, AvailabilityZoneId, LifecycleState, HealthStatus string
+		LaunchConfigurationName                                                                                            string
+		LaunchTemplate                                                                                                     *TemplateSpec
+		ProtectedFromScaleIn                                                                                               bool
 	}
 	out := []details{}
 	for _, k := range core.SortedKeys(s.st.Groups) {
 		g := s.st.Groups[k]
 		for _, i := range g.Instances {
 			if g.Account == c.Account && g.Region == c.Region && (len(in.InstanceIds) == 0 || slices.Contains(in.InstanceIds, i.InstanceId)) {
-				out = append(out, details{i, g.AutoScalingGroupName})
+				// this call writes the health status in capitals
+				out = append(out, details{i.InstanceId, i.InstanceType, g.AutoScalingGroupName, i.AvailabilityZone, i.AvailabilityZoneId, i.LifecycleState,
+					strings.ToUpper(i.HealthStatus), i.LaunchConfigurationName, i.LaunchTemplate, i.ProtectedFromScaleIn})
 			}
 		}
 	}
-	return map[string]any{"AutoScalingInstances": out}, nil
+	return page(out, "AutoScalingInstances", in.MaxRecords, in.NextToken, 50, 50, "The token '%s' is invalid")
 }
 
 func (s *Service) attachInstances(c *core.Ctx, in *struct {
@@ -864,7 +1065,7 @@ func (s *Service) attachInstances(c *core.Ctx, in *struct {
 	s.rec.Lock()
 	defer s.rec.Unlock()
 	s.mu.Lock()
-	g, err := s.group(c, in.AutoScalingGroupName)
+	g, err := s.group(c, in.AutoScalingGroupName, "AutoScalingGroup name not found - AutoScalingGroup: %s not found")
 	if err == nil && len(g.Instances)+len(in.InstanceIds) > g.MaxSize {
 		err = invalid("Attaching %d instance(s) to the AutoScalingGroup %s would exceed its max size %d.", len(in.InstanceIds), g.AutoScalingGroupName, g.MaxSize)
 	}
@@ -885,20 +1086,21 @@ func (s *Service) attachInstances(c *core.Ctx, in *struct {
 		return nil, invalid("%s", core.AsError(err).Msg)
 	}
 	var add []Instance
+	zoneIDs := s.zoneIDs(c.Account, c.Region)
 	for _, r := range out.Reservations {
 		for _, i := range r.Instances {
 			if i.State.Name != "running" && i.State.Name != "pending" {
 				return nil, invalid("Instance %s is not in correct state. Instance is in %s state.", i.InstanceId, i.State.Name)
 			}
 			add = append(add, Instance{InstanceId: i.InstanceId, InstanceType: i.InstanceType, AvailabilityZone: i.Placement.AvailabilityZone,
-				LifecycleState: "InService", HealthStatus: "Healthy"})
+				AvailabilityZoneId: zoneIDs[i.Placement.AvailabilityZone], LifecycleState: "InService", HealthStatus: "Healthy"})
 		}
 	}
 	s.hub.Call(c.Account, c.Region, "AmazonEC2", "CreateTags", map[string]any{"Resources": in.InstanceIds,
 		"Tags": []map[string]string{{"Key": "aws:autoscaling:groupName", "Value": in.AutoScalingGroupName}}}, nil)
 	s.mu.Lock()
 	var tgs []string
-	if g, err = s.group(c, in.AutoScalingGroupName); err == nil {
+	if g, err = s.group(c, in.AutoScalingGroupName, "AutoScalingGroup name not found - AutoScalingGroup: %s not found"); err == nil {
 		for _, i := range add {
 			g.Instances = append(g.Instances, i)
 			g.record("Attaching an existing EC2 instance: "+i.InstanceId, "a user request attached the instance to the group", "Successful", "")
@@ -911,6 +1113,14 @@ func (s *Service) attachInstances(c *core.Ctx, in *struct {
 	return nil, err
 }
 
+// count is "1 instance" or "3 instances".
+func count(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return strconv.Itoa(n) + " " + noun + "s"
+}
+
 // remove takes instances out of a group, lowering its desired capacity when
 // asked; lock held.
 func (g *group) remove(ids []string, decrement bool, desc string) ([]Activity, error) {
@@ -920,8 +1130,12 @@ func (g *group) remove(ids []string, decrement bool, desc string) ([]Activity, e
 		}
 	}
 	if decrement && g.DesiredCapacity-len(ids) < g.MinSize {
-		return nil, invalid("Currently, desiredCapacity is %d and minSize is %d. Removing %d instance(s) would make desiredCapacity less than minSize.",
-			g.DesiredCapacity, g.MinSize, len(ids))
+		switch desc {
+		case "Terminating EC2 instance: ":
+			return nil, invalid("Currently, desiredSize equals minSize (%d). Terminating instance without replacement will violate group's min size constraint. Either set shouldDecrementDesiredCapacity flag to false or lower group's min size.", g.MinSize)
+		}
+		return nil, invalid("AutoScalingGroup %s has min-size=%d, max-size=%d, and desired-size=%d. To detach %s, please update the AutoScalingGroup sizes appropriately.",
+			g.AutoScalingGroupName, g.MinSize, g.MaxSize, g.DesiredCapacity, count(len(ids), "instance"))
 	}
 	var acts []Activity
 	for _, id := range ids {
@@ -959,19 +1173,22 @@ func (s *Service) detachInstances(c *core.Ctx, in *struct {
 }
 
 // owner finds the group of an instance; lock held.
-func (s *Service) owner(c *core.Ctx, id string) (*group, error) {
+func (s *Service) owner(c *core.Ctx, id string, msg ...string) (*group, error) {
 	for _, g := range s.st.Groups {
 		if g.Account == c.Account && g.Region == c.Region && slices.ContainsFunc(g.Instances, func(i Instance) bool { return i.InstanceId == id }) {
 			return g, nil
 		}
 	}
-	return nil, invalid("Instance Id not found - No managed instance found for instance ID: %s", id)
+	return nil, invalid(cmp.Or(strings.Join(msg, ""), "Instance Id not found - No managed instance found for instance ID: %s"), id)
 }
 
 func (s *Service) terminateInstance(c *core.Ctx, in *struct {
 	InstanceId                     string
-	ShouldDecrementDesiredCapacity bool
+	ShouldDecrementDesiredCapacity *bool
 }) (any, error) {
+	if in.ShouldDecrementDesiredCapacity == nil {
+		return nil, invalid("1 validation error detected: Value null at 'shouldDecrementDesiredCapacity' failed to satisfy constraint: Member must not be null")
+	}
 	s.mu.Lock()
 	g, err := s.owner(c, in.InstanceId)
 	var acts []Activity
@@ -979,7 +1196,7 @@ func (s *Service) terminateInstance(c *core.Ctx, in *struct {
 	var tgs []string
 	if err == nil {
 		name, tgs = g.AutoScalingGroupName, slices.Clone(g.TargetGroupARNs)
-		acts, err = g.remove([]string{in.InstanceId}, in.ShouldDecrementDesiredCapacity, "Terminating EC2 instance: ")
+		acts, err = g.remove([]string{in.InstanceId}, *in.ShouldDecrementDesiredCapacity, "Terminating EC2 instance: ")
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -1016,8 +1233,18 @@ func (s *Service) setInstanceHealth(c *core.Ctx, in *struct {
 	InstanceId, HealthStatus string
 	ShouldRespectGracePeriod bool
 }) (any, error) {
+	switch {
+	case in.InstanceId == "":
+		return nil, invalid("1 validation error detected: Value null at 'instanceId' failed to satisfy constraint: Member must not be null")
+	case len(in.InstanceId) > 19:
+		return nil, invalid("1 validation error detected: Value '%s' at 'instanceId' failed to satisfy constraint: Member must have length less than or equal to 19", in.InstanceId)
+	case in.HealthStatus == "":
+		return nil, invalid("1 validation error detected: Value null at 'healthStatus' failed to satisfy constraint: Member must not be null")
+	case in.HealthStatus != "Healthy" && in.HealthStatus != "Unhealthy":
+		return nil, invalid("Valid instance health states are: [Healthy, Unhealthy].")
+	}
 	s.mu.Lock()
-	g, err := s.owner(c, in.InstanceId)
+	g, err := s.owner(c, in.InstanceId, "Instance Id not found - Instance %s not found")
 	var name string
 	if err == nil {
 		name = g.AutoScalingGroupName
@@ -1046,7 +1273,16 @@ func (s *Service) targetGroups(attach bool) func(*core.Ctx, *struct {
 		TargetGroupARNs      []string
 	}) (any, error) {
 		s.mu.Lock()
-		g, err := s.group(c, in.AutoScalingGroupName)
+		_, err := s.group(c, in.AutoScalingGroupName, notFoundNull)
+		s.mu.Unlock()
+		if err == nil && attach {
+			err = s.instanceTargets(c, in.TargetGroupARNs)
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		g, err := s.group(c, in.AutoScalingGroupName, notFoundNull)
 		var ids []string
 		if err == nil {
 			ids = instanceIDs(g.Instances)
@@ -1071,15 +1307,16 @@ func (s *Service) targetGroups(attach bool) func(*core.Ctx, *struct {
 func (s *Service) describeTargetGroups(c *core.Ctx, in *struct{ AutoScalingGroupName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, err := s.group(c, in.AutoScalingGroupName)
+	g, err := s.group(c, in.AutoScalingGroupName, notFoundNamed)
 	if err != nil {
 		return nil, err
 	}
-	out := []map[string]string{}
+	type state struct{ LoadBalancerTargetGroupARN, State string }
+	out := []state{}
 	for _, t := range g.TargetGroupARNs {
-		out = append(out, map[string]string{"LoadBalancerTargetGroupARN": t, "State": "InService"})
+		out = append(out, state{t, "InService"})
 	}
-	return map[string]any{"LoadBalancerTargetGroups": out}, nil
+	return page(out, "LoadBalancerTargetGroups", nil, "", 100, 100, "The token '%s' is invalid")
 }
 
 // loadBalancers attaches Classic Load Balancers: metadata, there is no ELB Classic.
@@ -1093,7 +1330,7 @@ func (s *Service) loadBalancers(attach bool) func(*core.Ctx, *struct {
 	}) (any, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		g, err := s.group(c, in.AutoScalingGroupName)
+		g, err := s.group(c, in.AutoScalingGroupName, notFoundNull)
 		if err != nil {
 			return nil, err
 		}
@@ -1108,25 +1345,35 @@ func (s *Service) loadBalancers(attach bool) func(*core.Ctx, *struct {
 func (s *Service) describeLoadBalancers(c *core.Ctx, in *struct{ AutoScalingGroupName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, err := s.group(c, in.AutoScalingGroupName)
+	g, err := s.group(c, in.AutoScalingGroupName, notFoundNamed)
 	if err != nil {
 		return nil, err
 	}
-	out := []map[string]string{}
+	type state struct{ LoadBalancerName, State string }
+	out := []state{}
 	for _, n := range g.LoadBalancerNames {
-		out = append(out, map[string]string{"LoadBalancerName": n, "State": "InService"})
+		out = append(out, state{n, "InService"})
 	}
-	return map[string]any{"LoadBalancers": out}, nil
+	return page(out, "LoadBalancers", nil, "", 100, 100, "The token '%s' is invalid")
 }
 
 func (s *Service) describeActivities(c *core.Ctx, in *struct {
 	AutoScalingGroupName string
 	ActivityIds          []string
-	MaxRecords           int
+	MaxRecords           *int
+	NextToken            string
+	IncludeDeletedGroups bool
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := []Activity{}
+	if gone, ok := s.st.Gone[key(c.Account, c.Region, in.AutoScalingGroupName)]; ok && in.IncludeDeletedGroups && s.st.Groups[key(c.Account, c.Region, in.AutoScalingGroupName)] == nil {
+		out = append(out, gone...) // a deleted group's activities, when asked for
+	} else if in.AutoScalingGroupName != "" {
+		if _, err := s.group(c, in.AutoScalingGroupName); err != nil {
+			return nil, err
+		}
+	}
 	for _, k := range core.SortedKeys(s.st.Groups) {
 		g := s.st.Groups[k]
 		if g.Account != c.Account || g.Region != c.Region || in.AutoScalingGroupName != "" && g.AutoScalingGroupName != in.AutoScalingGroupName {
@@ -1138,7 +1385,7 @@ func (s *Service) describeActivities(c *core.Ctx, in *struct {
 			}
 		}
 	}
-	return map[string]any{"Activities": out[:min(len(out), cmp.Or(in.MaxRecords, 100))]}, nil
+	return page(out, "Activities", in.MaxRecords, in.NextToken, 100, 100, "The token '%s' was invalid")
 }
 
 // ---- launch configurations ----
@@ -1173,7 +1420,7 @@ func (s *Service) describeLaunchConfigurations(c *core.Ctx, in *struct{ LaunchCo
 			out = append(out, *lc)
 		}
 	}
-	return map[string]any{"LaunchConfigurations": out}, nil
+	return map[string]any{"LaunchConfigurations": core.Listed[LaunchConfiguration](out)}, nil
 }
 
 func (s *Service) deleteLaunchConfiguration(c *core.Ctx, in *struct{ LaunchConfigurationName string }) (any, error) {
@@ -1201,25 +1448,59 @@ func (s *Service) putPolicy(c *core.Ctx, in *struct {
 }) (any, error) {
 	p := in.Policy
 	p.PolicyType, p.Enabled, p.Alarms = cmp.Or(p.PolicyType, "SimpleScaling"), in.Enabled == nil || *in.Enabled, nil
+	s.mu.Lock()
+	g, err := s.group(c, p.AutoScalingGroupName, notFoundBare)
+	var attached []string
+	if err == nil {
+		attached = slices.Clone(g.TargetGroupARNs)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if p.AdjustmentType != "" && !slices.Contains(adjustmentTypes, p.AdjustmentType) {
+		return nil, invalid("Valid adjustment types are: [PercentChangeInCapacity, ChangeInCapacity, ExactCapacity].")
+	}
+	if p.Cooldown != nil && *p.Cooldown < 0 {
+		return nil, invalid("1 validation error detected: Value '%d' at 'cooldown' failed to satisfy constraint: Member must have value greater than or equal to 0", *p.Cooldown)
+	}
 	switch p.PolicyType {
 	case "SimpleScaling", "StepScaling":
 		p.AdjustmentType = cmp.Or(p.AdjustmentType, "ChangeInCapacity")
 		if p.PolicyType == "StepScaling" {
 			p.MetricAggregationType = cmp.Or(p.MetricAggregationType, "Average")
+			if err := checkSteps(p.StepAdjustments); err != nil {
+				return nil, err
+			}
 		}
-		if p.PolicyType == "SimpleScaling" && p.ScalingAdjustment == nil || p.PolicyType == "StepScaling" && len(p.StepAdjustments) == 0 {
-			return nil, invalid("ScalingAdjustment is required for SimpleScaling and StepAdjustments for StepScaling policies")
+		if p.PolicyType == "SimpleScaling" && p.ScalingAdjustment == nil {
+			return nil, invalid("ScalingAdjustment is required for SimpleScaling policies")
 		}
 	case "TargetTrackingScaling":
 		if p.TargetTrackingConfiguration == nil {
 			return nil, invalid("TargetTrackingConfiguration is required for TargetTrackingScaling policies")
 		}
-	case "PredictiveScaling": // stored only
+		if pm := p.TargetTrackingConfiguration.PredefinedMetricSpecification; pm != nil {
+			if !slices.Contains(trackingMetrics, pm.PredefinedMetricType) {
+				return nil, invalid("1 validation error detected: Value '%s' at 'targetTrackingConfiguration.predefinedMetricSpecification.predefinedMetricType' failed to satisfy constraint: Member must satisfy enum value set: [%s]",
+					pm.PredefinedMetricType, strings.Join(trackingMetrics, ", "))
+			}
+			if pm.PredefinedMetricType == "ALBRequestCountPerTarget" {
+				_, tg, _ := strings.Cut(pm.ResourceLabel, "/targetgroup/")
+				if !slices.ContainsFunc(attached, func(a string) bool { return strings.HasSuffix(a, ":targetgroup/"+tg) }) {
+					return nil, invalid("Target group not attached to the Auto Scaling group")
+				}
+			}
+		}
+	case "PredictiveScaling":
+		if pc := p.PredictiveScalingConfiguration; pc != nil {
+			pc.Mode, pc.MaxCapacityBreachBehavior = cmp.Or(pc.Mode, "ForecastOnly"), cmp.Or(pc.MaxCapacityBreachBehavior, "HonorMaxCapacity")
+		}
 	default:
 		return nil, invalid("Invalid policy type %s", p.PolicyType)
 	}
 	s.mu.Lock()
-	g, err := s.group(c, p.AutoScalingGroupName)
+	g, err = s.group(c, p.AutoScalingGroupName, notFoundBare)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
@@ -1240,9 +1521,38 @@ func (s *Service) putPolicy(c *core.Ctx, in *struct {
 			cur.Alarms = alarms
 		}
 		s.mu.Unlock()
-		return map[string]any{"PolicyARN": p.PolicyARN, "Alarms": alarms}, nil
+		return map[string]any{"PolicyARN": p.PolicyARN, "Alarms": core.Listed[Alarm](alarms)}, nil
 	}
-	return map[string]any{"PolicyARN": p.PolicyARN}, nil
+	return map[string]any{"PolicyARN": p.PolicyARN, "Alarms": core.Listed[Alarm](nil)}, nil
+}
+
+var (
+	adjustmentTypes = []string{"PercentChangeInCapacity", "ChangeInCapacity", "ExactCapacity"}
+	trackingMetrics = []string{"ASGAverageCPUUtilization", "ASGAverageNetworkOut", "ASGAverageNetworkIn", "ASGAverageCPUUtilizationHighResolution", "ALBRequestCountPerTarget"}
+)
+
+// checkSteps checks the steps of a step scaling policy: one to twenty, with intervals that do not overlap.
+func checkSteps(steps []StepAdjustment) error {
+	switch {
+	case len(steps) == 0:
+		return invalid("You should specify at least one StepAdjustment with a StepScaling policy.")
+	case len(steps) > 20:
+		return invalid("Your policies can have at most 20 StepAdjustments.")
+	}
+	lo := func(st StepAdjustment) float64 {
+		if st.MetricIntervalLowerBound == nil {
+			return math.Inf(-1)
+		}
+		return *st.MetricIntervalLowerBound
+	}
+	sorted := slices.Clone(steps)
+	slices.SortFunc(sorted, func(a, b StepAdjustment) int { return cmp.Compare(lo(a), lo(b)) })
+	for i := 1; i < len(sorted); i++ {
+		if up := sorted[i-1].MetricIntervalUpperBound; up == nil || lo(sorted[i]) < *up {
+			return invalid("StepAdjustment intervals cannot overlap.")
+		}
+	}
+	return nil
 }
 
 // metric is the metric a target tracking policy of a group follows.
@@ -1276,6 +1586,8 @@ func (g *group) policy(name string) (*Policy, error) {
 func (s *Service) describePolicies(c *core.Ctx, in *struct {
 	AutoScalingGroupName     string
 	PolicyNames, PolicyTypes []string
+	MaxRecords               *int
+	NextToken                string
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1295,10 +1607,15 @@ func (s *Service) describePolicies(c *core.Ctx, in *struct {
 			}
 		}
 	}
-	return map[string]any{"ScalingPolicies": out}, nil
+	return page(out, "ScalingPolicies", in.MaxRecords, in.NextToken, 50, 100, "The pagination token '%s' is invalid")
 }
 
+const policyNeedsGroup = "The AutoScaling Group name is required when specifying a policy by its name"
+
 func (s *Service) deletePolicy(c *core.Ctx, in *struct{ AutoScalingGroupName, PolicyName string }) (any, error) {
+	if in.AutoScalingGroupName == "" && !strings.HasPrefix(in.PolicyName, "arn:") {
+		return nil, invalid(policyNeedsGroup)
+	}
 	s.mu.Lock()
 	g, err := s.group(c, in.AutoScalingGroupName)
 	var p *Policy
@@ -1321,6 +1638,9 @@ func (s *Service) executePolicy(c *core.Ctx, in *struct {
 	HonorCooldown                    bool
 	MetricValue, BreachThreshold     *float64
 }) (any, error) {
+	if in.AutoScalingGroupName == "" && !strings.HasPrefix(in.PolicyName, "arn:") {
+		return nil, invalid(policyNeedsGroup)
+	}
 	s.mu.Lock()
 	var p *Policy
 	g, err := s.group(c, in.AutoScalingGroupName)
@@ -1423,23 +1743,46 @@ func (s *Service) deliver(arn string, m *core.Message) error {
 // ---- scheduled actions ----
 
 func (s *Service) putAction(c *core.Ctx, in *Action) (any, error) {
+	return nil, s.storeAction(c, in)
+}
+
+// storeAction checks and stores one scheduled action (PutScheduledUpdateGroupAction, and each one of a batch).
+func (s *Service) storeAction(c *core.Ctx, in *Action) error {
+	s.mu.Lock()
+	_, err := s.group(c, in.AutoScalingGroupName, notFoundNull)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	a := &action{Action: *in}
 	a.StartTime = cmp.Or(a.StartTime, a.Time)
 	a.Time = nil
 	now := time.Now()
+	if a.TimeZone != "" {
+		if _, err := time.LoadLocation(a.TimeZone); err != nil {
+			return invalid("Time zone specified does not conform to standardized time zones found in IANA Time Zone Database")
+		}
+	}
+	if a.StartTime != nil && a.EndTime != nil && !time.Time(*a.EndTime).After(time.Time(*a.StartTime)) {
+		return invalid("Given end time must be after start time")
+	}
 	if a.Recurrence != "" {
 		if _, err := events.ParseSchedule(unixCron(a.Recurrence)); err != nil {
-			return nil, invalid("Given recurrence is not a valid cron expression: %s", a.Recurrence)
+			return invalid("Given recurrence string: %s is invalid", a.Recurrence)
+		}
+		if a.StartTime == nil { // AWS starts a recurring action at once
+			t := core.Time(now.UTC())
+			a.StartTime = &t
 		}
 	} else if a.StartTime == nil || time.Time(*a.StartTime).Before(now) {
-		return nil, invalid("Given start time is in the past")
+		return invalid("Given start time is in the past")
 	}
 	a.Next = a.next(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, err := s.group(c, a.AutoScalingGroupName)
+	g, err := s.group(c, a.AutoScalingGroupName, notFoundNull)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	a.ScheduledActionARN = c.ARN("autoscaling", "scheduledUpdateGroupAction:"+core.UUID()+":autoScalingGroupName/"+g.AutoScalingGroupName+
 		":scheduledActionName/"+a.ScheduledActionName)
@@ -1447,7 +1790,51 @@ func (s *Service) putAction(c *core.Ctx, in *Action) (any, error) {
 		a.ScheduledActionARN = old.ScheduledActionARN
 	}
 	g.Actions[a.ScheduledActionName] = a
-	return nil, nil
+	return nil
+}
+
+// failedAction is one entry of a batch that did not go through.
+type failedAction struct{ ScheduledActionName, ErrorCode, ErrorMessage string }
+
+func (s *Service) batchPutActions(c *core.Ctx, in *struct {
+	AutoScalingGroupName        string
+	ScheduledUpdateGroupActions []Action
+}) (any, error) {
+	s.mu.Lock()
+	_, err := s.group(c, in.AutoScalingGroupName, notFoundNull)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	failed := core.Listed[failedAction]{}
+	for _, a := range in.ScheduledUpdateGroupActions {
+		a.AutoScalingGroupName = in.AutoScalingGroupName
+		if err := s.storeAction(c, &a); err != nil {
+			e := core.AsError(err)
+			failed = append(failed, failedAction{a.ScheduledActionName, e.Code, e.Msg})
+		}
+	}
+	return map[string]any{"FailedScheduledUpdateGroupActions": failed}, nil
+}
+
+func (s *Service) batchDeleteActions(c *core.Ctx, in *struct {
+	AutoScalingGroupName string
+	ScheduledActionNames []string
+}) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, err := s.group(c, in.AutoScalingGroupName, notFoundNull)
+	if err != nil {
+		return nil, err
+	}
+	failed := core.Listed[failedAction]{}
+	for _, n := range in.ScheduledActionNames {
+		if g.Actions[n] == nil {
+			failed = append(failed, failedAction{n, "ValidationError", "Scheduled action name not found"})
+		}
+		delete(g.Actions, n)
+	}
+	return map[string]any{"FailedScheduledActions": failed}, nil
 }
 
 // next is when a scheduled action runs after t: its start time once, or its
@@ -1523,10 +1910,12 @@ func (g *group) schedule(now time.Time) {
 func (s *Service) describeActions(c *core.Ctx, in *struct {
 	AutoScalingGroupName string
 	ScheduledActionNames []string
+	MaxRecords           *int
+	NextToken            string
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := []Action{}
+	out := []actionOut{}
 	for _, k := range core.SortedKeys(s.st.Groups) {
 		g := s.st.Groups[k]
 		if g.Account != c.Account || g.Region != c.Region || in.AutoScalingGroupName != "" && g.AutoScalingGroupName != in.AutoScalingGroupName {
@@ -1534,19 +1923,37 @@ func (s *Service) describeActions(c *core.Ctx, in *struct {
 		}
 		for _, n := range core.SortedKeys(g.Actions) {
 			if len(in.ScheduledActionNames) == 0 || slices.Contains(in.ScheduledActionNames, n) {
-				a := g.Actions[n].Action
-				a.Time = a.StartTime
-				out = append(out, a)
+				out = append(out, g.Actions[n].wire())
 			}
 		}
 	}
-	return map[string]any{"ScheduledUpdateGroupActions": out}, nil
+	return page(out, "ScheduledUpdateGroupActions", in.MaxRecords, in.NextToken, 50, 100, "The token '%s' is invalid")
+}
+
+// actionOut is a scheduled action as AWS writes it: times to the second.
+type actionOut struct {
+	AutoScalingGroupName, ScheduledActionName, ScheduledActionARN string
+	Time, StartTime, EndTime                                      string
+	Recurrence                                                    string
+	MinSize, MaxSize, DesiredCapacity                             *int
+	TimeZone                                                      string
+}
+
+func (a *action) wire() actionOut {
+	t := func(p *core.Time) string {
+		if p == nil {
+			return ""
+		}
+		return time.Time(*p).UTC().Format(time.RFC3339)
+	}
+	return actionOut{a.AutoScalingGroupName, a.ScheduledActionName, a.ScheduledActionARN, t(a.StartTime), t(a.StartTime), t(a.EndTime),
+		a.Recurrence, a.MinSize, a.MaxSize, a.DesiredCapacity, a.TimeZone}
 }
 
 func (s *Service) deleteAction(c *core.Ctx, in *struct{ AutoScalingGroupName, ScheduledActionName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, err := s.group(c, in.AutoScalingGroupName)
+	g, err := s.group(c, in.AutoScalingGroupName, notFoundNull)
 	if err != nil {
 		return nil, err
 	}
@@ -1569,13 +1976,28 @@ func hookDefaults(h Hook) *Hook {
 func (s *Service) putHook(c *core.Ctx, in *Hook) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, err := s.group(c, in.AutoScalingGroupName)
+	g, err := s.group(c, in.AutoScalingGroupName, notFoundNoSuch)
 	if err != nil {
 		return nil, err
+	}
+	switch {
+	case in.LifecycleTransition != "" && !slices.Contains(hookTransitions, in.LifecycleTransition):
+		return nil, invalid("'LifecycleTransition' must be one of: %s", strings.Join(hookTransitions, ", "))
+	case in.HeartbeatTimeout != 0 && (in.HeartbeatTimeout < 30 || in.HeartbeatTimeout > 7200):
+		return nil, invalid("HeartbeatTimeout must be between 30 and 7200 seconds")
+	case in.DefaultResult != "" && in.DefaultResult != "CONTINUE" && in.DefaultResult != "ABANDON":
+		return nil, invalid("'DefaultResult' must be one of: CONTINUE, ABANDON")
+	}
+	if arn := in.NotificationTargetARN; arn != "" {
+		if v := strings.Split(arn, ":"); len(v) > 2 && !slices.Contains([]string{"sqs", "sns", "lambda"}, v[2]) {
+			return nil, invalid("The value in 'NotificationTargetARN' is invalid. The specified vendor '%s' is not valid. Supported vendors: sqs, sns, lambda", v[2])
+		}
 	}
 	g.Hooks[in.LifecycleHookName] = hookDefaults(*in)
 	return nil, nil
 }
+
+var hookTransitions = []string{"autoscaling:EC2_INSTANCE_LAUNCHING", "autoscaling:EC2_INSTANCE_TERMINATING"}
 
 func (s *Service) describeHooks(c *core.Ctx, in *struct {
 	AutoScalingGroupName string
@@ -1583,14 +2005,12 @@ func (s *Service) describeHooks(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, err := s.group(c, in.AutoScalingGroupName)
-	if err != nil {
-		return nil, err
-	}
-	out := []Hook{}
-	for _, n := range core.SortedKeys(g.Hooks) {
-		if len(in.LifecycleHookNames) == 0 || slices.Contains(in.LifecycleHookNames, n) {
-			out = append(out, *g.Hooks[n])
+	out := core.Listed[Hook]{}
+	if g := s.st.Groups[key(c.Account, c.Region, in.AutoScalingGroupName)]; g != nil { // a missing group has no hooks
+		for _, n := range core.SortedKeys(g.Hooks) {
+			if len(in.LifecycleHookNames) == 0 || slices.Contains(in.LifecycleHookNames, n) {
+				out = append(out, *g.Hooks[n])
+			}
 		}
 	}
 	return map[string]any{"LifecycleHooks": out}, nil
@@ -1599,30 +2019,36 @@ func (s *Service) describeHooks(c *core.Ctx, in *struct {
 func (s *Service) deleteHook(c *core.Ctx, in *struct{ AutoScalingGroupName, LifecycleHookName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, err := s.group(c, in.AutoScalingGroupName)
-	if err != nil {
-		return nil, err
-	}
-	if g.Hooks[in.LifecycleHookName] == nil {
-		return nil, invalid("No Lifecycle Hook found with name %s for group %s", in.LifecycleHookName, in.AutoScalingGroupName)
+	g := s.st.Groups[key(c.Account, c.Region, in.AutoScalingGroupName)]
+	if g == nil || g.Hooks[in.LifecycleHookName] == nil {
+		return nil, invalid("No Lifecycle Hook found with name '%s' for group '%s'", in.LifecycleHookName, in.AutoScalingGroupName)
 	}
 	delete(g.Hooks, in.LifecycleHookName)
 	return nil, nil
 }
 
-// lifecycleAction answers CompleteLifecycleAction and heartbeats: nothing waits.
-func (s *Service) lifecycleAction(c *core.Ctx, in *struct{ AutoScalingGroupName, LifecycleHookName string }) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if g, err := s.group(c, in.AutoScalingGroupName); err != nil || g.Hooks[in.LifecycleHookName] == nil {
-		return nil, invalid("No active Lifecycle Action found with hook %s for group %s", in.LifecycleHookName, in.AutoScalingGroupName)
+// lifecycleAction answers CompleteLifecycleAction and heartbeats. Nothing waits in pogi, so no action is ever active:
+// the answer is AWS's error for what the request names.
+func (s *Service) lifecycleAction(c *core.Ctx, in *struct {
+	AutoScalingGroupName, LifecycleHookName, LifecycleActionToken, InstanceId string
+	LifecycleActionResult                                                     *string
+}) (any, error) {
+	if r := in.LifecycleActionResult; r != nil && *r != "CONTINUE" && *r != "ABANDON" {
+		return nil, invalid("'LifecycleActionResult' must be one of: CONTINUE, ABANDON")
 	}
-	return nil, nil
+	switch {
+	case in.LifecycleActionToken != "":
+		return nil, invalid("No active Lifecycle Action found with token %s", in.LifecycleActionToken)
+	case in.InstanceId != "":
+		return nil, invalid("No active Lifecycle Action found with instance ID %s", in.InstanceId)
+	}
+	return nil, invalid("No Lifecycle Action found because no token or instance ID is provided")
 }
 
 // ---- processes, metrics, tags, warm pools, limits ----
 
-var processNames = strings.Fields("Launch Terminate AddToLoadBalancer AlarmNotification AZRebalance HealthCheck InstanceRefresh ReplaceUnhealthy ScheduledActions")
+// processNames are the processes SuspendProcesses accepts: AWS's nine, and the low-priority removal it also knows.
+var processNames = append(slices.Clone(sortedProcesses), "RemoveFromLoadBalancerLowPriority")
 
 func (s *Service) processes(suspend bool) func(*core.Ctx, *struct {
 	AutoScalingGroupName string
@@ -1634,7 +2060,7 @@ func (s *Service) processes(suspend bool) func(*core.Ctx, *struct {
 	}) (any, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		g, err := s.group(c, in.AutoScalingGroupName)
+		g, err := s.group(c, in.AutoScalingGroupName, notFoundNoGroup)
 		if err != nil {
 			return nil, err
 		}
@@ -1642,23 +2068,26 @@ func (s *Service) processes(suspend bool) func(*core.Ctx, *struct {
 		if len(names) == 0 {
 			names = processNames
 		}
+		if bad := slices.DeleteFunc(slices.Clone(names), func(n string) bool { return slices.Contains(processNames, n) }); len(bad) > 0 {
+			return nil, invalid("Request contained illegal suspendable process names: [%s].Valid names are :[%s].", strings.Join(bad, ", "), strings.Join(sortedProcesses, ", "))
+		}
 		for _, n := range names {
-			if !slices.Contains(processNames, n) {
-				return nil, invalid("Invalid scaling process %s", n)
-			}
 			g.SuspendedProcesses = slices.DeleteFunc(slices.Clone(g.SuspendedProcesses), func(p Process) bool { return p.ProcessName == n })
 			if suspend {
 				g.SuspendedProcesses = append(g.SuspendedProcesses, Process{n, "User suspended at " + time.Now().UTC().Format(time.RFC3339)})
 			}
 		}
+		slices.SortFunc(g.SuspendedProcesses, func(a, b Process) int { return strings.Compare(a.ProcessName, b.ProcessName) })
 		return nil, nil
 	}
 }
 
-var metricNames = strings.Fields("GroupMinSize GroupMaxSize GroupDesiredCapacity GroupInServiceInstances GroupPendingInstances " +
-	"GroupStandbyInstances GroupTerminatingInstances GroupTotalInstances GroupInServiceCapacity GroupPendingCapacity GroupStandbyCapacity " +
-	"GroupTerminatingCapacity GroupTotalCapacity WarmPoolDesiredCapacity WarmPoolWarmedCapacity WarmPoolPendingCapacity " +
-	"WarmPoolTerminatingCapacity WarmPoolTotalCapacity GroupAndWarmPoolDesiredCapacity GroupAndWarmPoolTotalCapacity")
+// metricNames are the group metrics, in AWS's order.
+var metricNames = strings.Fields("GroupMinSize GroupMaxSize GroupDesiredCapacity GroupInServiceInstances GroupInServiceCapacity " +
+	"GroupPendingInstances GroupPendingCapacity GroupTerminatingInstances GroupTerminatingCapacity GroupTerminatingRetainedInstances " +
+	"GroupTerminatingRetainedCapacity GroupStandbyInstances GroupStandbyCapacity GroupTotalInstances GroupTotalCapacity WarmPoolMinSize " +
+	"WarmPoolDesiredCapacity WarmPoolPendingCapacity WarmPoolPendingRetainedCapacity WarmPoolTerminatingCapacity " +
+	"WarmPoolTerminatingRetainedCapacity WarmPoolWarmedCapacity WarmPoolTotalCapacity GroupAndWarmPoolDesiredCapacity GroupAndWarmPoolTotalCapacity")
 
 // metrics enables or disables group metrics (metadata: pogi publishes none).
 func (s *Service) metrics(enable bool) func(*core.Ctx, *struct {
@@ -1671,9 +2100,12 @@ func (s *Service) metrics(enable bool) func(*core.Ctx, *struct {
 	}) (any, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		g, err := s.group(c, in.AutoScalingGroupName)
+		g, err := s.group(c, in.AutoScalingGroupName, notFoundBare)
 		if err != nil {
 			return nil, err
+		}
+		if enable && in.Granularity != "1Minute" {
+			return nil, invalid("Valid metrics granularity type is: [1Minute].")
 		}
 		names := in.Metrics
 		if len(names) == 0 {
@@ -1694,9 +2126,14 @@ func (s *Service) tags(set bool) func(*core.Ctx, *struct{ Tags []Tag }) (any, er
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for _, t := range in.Tags {
-			g, err := s.group(c, t.ResourceId)
+			g, err := s.group(c, t.ResourceId, "AutoScalingGroup not found - AutoScaling Group %s not found")
 			if err != nil {
 				return nil, err
+			}
+			if set {
+				if err := checkTags(len(g.Tags)+1, []Tag{t}); err != nil {
+					return nil, err
+				}
 			}
 			g.Tags = slices.DeleteFunc(slices.Clone(g.Tags), func(x Tag) bool { return x.Key == t.Key })
 			if set {
@@ -1708,7 +2145,23 @@ func (s *Service) tags(set bool) func(*core.Ctx, *struct{ Tags []Tag }) (any, er
 	}
 }
 
-func (s *Service) describeTags(c *core.Ctx, in *struct{ Filters []filter }) (any, error) {
+func (s *Service) describeTags(c *core.Ctx, in *struct {
+	Filters    []filter
+	MaxRecords *int
+	NextToken  string
+}) (any, error) {
+	for _, f := range in.Filters {
+		switch {
+		case f.Name == "":
+			return nil, invalid("The filter criteria isn't valid. The Name attribute is required to specify the type of filter being applied.")
+		case !slices.Contains([]string{"auto-scaling-group", "key", "value", "propagate-at-launch"}, f.Name):
+			return nil, invalid("Filter type %s is not correct. Allowed Filter types are: auto-scaling-group key value propagate-at-launch", f.Name)
+		case len(f.Values) == 0:
+			return nil, invalid("The filter criteria isn't valid. The Values attribute and one or more filter values are required.")
+		case f.Name == "propagate-at-launch" && slices.ContainsFunc(f.Values, func(v string) bool { return v != "true" && v != "false" }):
+			return nil, invalid("Boolean parameter can only be true or false")
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := []Tag{}
@@ -1726,7 +2179,7 @@ func (s *Service) describeTags(c *core.Ctx, in *struct{ Filters []filter }) (any
 			}
 		}
 	}
-	return map[string]any{"Tags": out}, nil
+	return page(out, "Tags", in.MaxRecords, in.NextToken, 100, 100, "")
 }
 
 func (s *Service) putWarmPool(c *core.Ctx, in *struct {
@@ -1735,9 +2188,12 @@ func (s *Service) putWarmPool(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, err := s.group(c, in.AutoScalingGroupName)
+	g, err := s.group(c, in.AutoScalingGroupName, notFoundNoSuch)
 	if err != nil {
 		return nil, err
+	}
+	if g.MixedInstancesPolicy.weighted() {
+		return nil, invalid("You can't add a warm pool to an Auto Scaling group that requests Spot Instances or uses a mixed instances policy with Spot allocation or instance weights. Warm pools support mixed instances policies only when they are configured for On-Demand Instances without instance weights.")
 	}
 	w := in.WarmPool
 	w.PoolState, w.Status = cmp.Or(w.PoolState, "Stopped"), ""
@@ -1748,11 +2204,11 @@ func (s *Service) putWarmPool(c *core.Ctx, in *struct {
 func (s *Service) describeWarmPool(c *core.Ctx, in *struct{ AutoScalingGroupName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, err := s.group(c, in.AutoScalingGroupName)
+	g, err := s.group(c, in.AutoScalingGroupName, notFoundNoSuch)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"WarmPoolConfiguration": g.WarmPoolConfiguration, "Instances": []Instance{}}, nil
+	return map[string]any{"WarmPoolConfiguration": g.WarmPoolConfiguration, "Instances": core.Listed[Instance]{}}, nil
 }
 
 func (s *Service) deleteWarmPool(c *core.Ctx, in *struct {
@@ -1761,7 +2217,7 @@ func (s *Service) deleteWarmPool(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, err := s.group(c, in.AutoScalingGroupName)
+	g, err := s.group(c, in.AutoScalingGroupName, notFoundNoSuch)
 	if err == nil && g.WarmPoolConfiguration == nil {
 		err = invalid("No warm pool found for Auto Scaling group %s", in.AutoScalingGroupName)
 	}
@@ -1786,8 +2242,19 @@ func (s *Service) describeAccountLimits(c *core.Ctx, _ *struct{}) (any, error) {
 			configs++
 		}
 	}
-	return map[string]int{"MaxNumberOfAutoScalingGroups": 500, "MaxNumberOfLaunchConfigurations": 200,
-		"NumberOfAutoScalingGroups": groups, "NumberOfLaunchConfigurations": configs}, nil
+	l := accountLimits{MaxNumberOfAutoScalingGroups: 500, MaxNumberOfLaunchConfigurations: 200, NumberOfAutoScalingGroups: groups, NumberOfLaunchConfigurations: configs}
+	l.ThrottlingLimits.AccountMaxCallRate.RefillRate, l.ThrottlingLimits.AccountMaxCallRate.BucketSize = 5, 30
+	return l, nil
+}
+
+type accountLimits struct {
+	MaxNumberOfAutoScalingGroups, MaxNumberOfLaunchConfigurations, NumberOfAutoScalingGroups, NumberOfLaunchConfigurations int
+	ThrottlingLimits                                                                                                       struct {
+		AccountMaxCallRate struct {
+			RefillRate float64 `query:",double"`
+			BucketSize int
+		}
+	}
 }
 
 // ---- console ----

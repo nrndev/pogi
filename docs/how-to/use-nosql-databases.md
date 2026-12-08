@@ -155,7 +155,7 @@ pogi serves Cosmos DB over HTTPS on the main port, and it works through the Cosm
 
 ## Limits
 
-- DynamoDB: import and export are not supported yet. PartiQL has no aggregate functions, joins or aliases.
+- DynamoDB: bulk operations and vector indexes are not supported yet. PartiQL has no aggregate functions, joins or aliases.
 - Firestore: vector search and security rules are not supported yet. pogi answers Firestore over gRPC only.
 - Table Storage: `$filter` functions and Atom payloads are not supported yet.
 - Cosmos DB: stored procedures run nothing. .NET binary batches and spatial and vector functions are not supported yet.

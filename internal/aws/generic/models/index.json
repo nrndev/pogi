@@ -477,6 +477,15 @@
   "targetPrefix": "GlobalAccelerator_V20180706",
   "title": "AWS Global Accelerator"
  },
+ "glue": {
+  "apiVersion": "2017-03-31",
+  "endpointPrefix": "glue",
+  "jsonVersion": "1.1",
+  "protocol": "json",
+  "serviceId": "Glue",
+  "targetPrefix": "AWSGlue",
+  "title": "AWS Glue"
+ },
  "grafana": {
   "apiVersion": "2020-08-18",
   "endpointPrefix": "grafana",

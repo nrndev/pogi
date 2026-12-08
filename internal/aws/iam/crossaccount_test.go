@@ -115,6 +115,7 @@ func TestTrustPolicy(t *testing.T) {
 		t.Errorf("by name still works: %v", err)
 	}
 	// a role the user's account has no Allow for in trust is refused even with the identity Allow
+	must(a.CreateUser(ctx, &iam.CreateUserInput{UserName: aws.String("bob")})) // a trust policy can only name a user that exists
 	must(a.CreateRole(ctx, &iam.CreateRoleInput{RoleName: aws.String("others"), AssumeRolePolicyDocument: aws.String(fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::%s:user/bob"},"Action":"sts:AssumeRole"}]}`, acctA))}))
 	if err := try("others"); !denied(err) {
 		t.Errorf("trust names another user: %v", err)

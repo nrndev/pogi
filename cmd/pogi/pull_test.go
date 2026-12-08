@@ -116,3 +116,18 @@ resource "aws_db_instance" "pg" { engine = "postgres" }`))
 		t.Errorf("images = %v", got)
 	}
 }
+
+// Every container-backed service has its default image in `pogi pull --all`. A service that runs a
+// container of its own choice adds its image with docker.RegisterImage; add its name here too.
+func TestPullAllCoversContainerServices(t *testing.T) {
+	have := map[string]bool{}
+	for _, w := range allImages() {
+		have[w.service] = true
+	}
+	for _, s := range []string{"rds", "elasticache", "eks", "kafka", "spanner", "cloudsql", "mwaa", "ec2", "compute", "mq",
+		"kinesisanalyticsv2", "redshift", "timestream-influxdb", "ecs", "ecr", "route53", "lambda", "azcompute", "azdatabases", "athena"} {
+		if !have[s] {
+			t.Errorf("pogi pull --all has no image for %s: register it with docker.RegisterImage", s)
+		}
+	}
+}

@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/bedrock"
+	bctypes "github.com/aws/aws-sdk-go-v2/service/bedrock/types"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
@@ -250,7 +252,7 @@ func TestInvokeModelFormats(t *testing.T) {
 		t.Fatalf("profile: %v", m)
 	}
 
-	m = aiInvoke(t, c, "amazon.titan-text-express-v1", map[string]any{"inputText": "ping", "textGenerationConfig": map[string]any{"maxTokenCount": 20}})
+	m = aiInvoke(t, c, "amazon.titan-text-premier-v1:0", map[string]any{"inputText": "ping", "textGenerationConfig": map[string]any{"maxTokenCount": 20}})
 	r := m["results"].([]any)[0].(map[string]any)
 	if r["outputText"] != want || r["completionReason"] != "FINISH" || m["inputTextTokenCount"] != 11.0 {
 		t.Fatalf("titan: %v", m)
@@ -286,7 +288,7 @@ func TestInvokeModelFormats(t *testing.T) {
 	// Errors are the typed ones the SDK branches on.
 	for name, in := range map[string]struct{ model, body string }{
 		"unknown model": {"acme.unknown-v1", `{"prompt":"x"}`},
-		"bad body":      {"amazon.titan-text-express-v1", `not json`},
+		"bad body":      {"amazon.titan-text-premier-v1:0", `not json`},
 		"no prompt":     {"meta.llama3-8b-instruct-v1:0", `{}`},
 	} {
 		_, err := c.InvokeModel(context.Background(), &bedrockruntime.InvokeModelInput{ModelId: aws.String(in.model), Body: []byte(in.body)})
@@ -341,7 +343,7 @@ func TestInvokeModelWithResponseStream(t *testing.T) {
 	}
 
 	got.Reset()
-	chunks := run("amazon.titan-text-express-v1", map[string]any{"inputText": "go"})
+	chunks := run("amazon.titan-text-premier-v1:0", map[string]any{"inputText": "go"})
 	for _, m := range chunks {
 		got.WriteString(m["outputText"].(string))
 	}
@@ -385,12 +387,56 @@ func TestEmbeddings(t *testing.T) {
 	}
 }
 
-func TestBedrockRuntimeMisc(t *testing.T) {
+func TestBedrockRuntimeGuardrails(t *testing.T) {
 	ctx := context.Background()
-	c := bedrockruntime.NewFromConfig(aiStart(t, pogi.Config{}))
-	g, err := c.ApplyGuardrail(ctx, &bedrockruntime.ApplyGuardrailInput{GuardrailIdentifier: aws.String("gr-1"), GuardrailVersion: aws.String("DRAFT"), Source: types.GuardrailContentSourceInput,
-		Content: []types.GuardrailContentBlock{&types.GuardrailContentBlockMemberText{Value: types.GuardrailTextBlock{Text: aws.String("hi")}}}})
-	if err != nil || g.Action != types.GuardrailActionNone {
-		t.Fatalf("apply guardrail: %v %+v", err, g)
+	cfg := aiStart(t, pogi.Config{})
+	c := bedrockruntime.NewFromConfig(cfg)
+	bc := bedrock.NewFromConfig(cfg)
+	text := func(s string) []types.GuardrailContentBlock {
+		return []types.GuardrailContentBlock{&types.GuardrailContentBlockMemberText{Value: types.GuardrailTextBlock{Text: aws.String(s)}}}
+	}
+	apply := func(id, version, in string) (*bedrockruntime.ApplyGuardrailOutput, error) {
+		return c.ApplyGuardrail(ctx, &bedrockruntime.ApplyGuardrailInput{GuardrailIdentifier: aws.String(id), GuardrailVersion: aws.String(version), Source: types.GuardrailContentSourceInput, Content: text(in)})
+	}
+	g, err := bc.CreateGuardrail(ctx, &bedrock.CreateGuardrailInput{Name: aws.String("g"), BlockedInputMessaging: aws.String("no"), BlockedOutputsMessaging: aws.String("no"),
+		WordPolicyConfig:                 &bctypes.GuardrailWordPolicyConfig{WordsConfig: []bctypes.GuardrailWordConfig{{Text: aws.String("bluefinch")}}},
+		SensitiveInformationPolicyConfig: &bctypes.GuardrailSensitiveInformationPolicyConfig{PiiEntitiesConfig: []bctypes.GuardrailPiiEntityConfig{{Type: bctypes.GuardrailPiiEntityTypeEmail, Action: bctypes.GuardrailSensitiveInformationActionAnonymize}}}})
+	if err != nil || len(aws.ToString(g.GuardrailId)) != 12 {
+		t.Fatalf("create: %v %+v", err, g)
+	}
+	id := aws.ToString(g.GuardrailId)
+
+	if r, err := apply(id, "DRAFT", "all fine"); err != nil || r.Action != types.GuardrailActionNone || len(r.Outputs) != 0 {
+		t.Fatalf("clean: %v %+v", err, r)
+	}
+	r, err := apply(id, "DRAFT", "say Bluefinch twice")
+	if err != nil || r.Action != types.GuardrailActionGuardrailIntervened || aws.ToString(r.Outputs[0].Text) != "no" {
+		t.Fatalf("word: %v %+v", err, r)
+	}
+	r, _ = c.ApplyGuardrail(ctx, &bedrockruntime.ApplyGuardrailInput{GuardrailIdentifier: aws.String(id), GuardrailVersion: aws.String("DRAFT"), Source: types.GuardrailContentSourceOutput, Content: text("mail me at a@b.com")})
+	if r.Action != types.GuardrailActionGuardrailIntervened || aws.ToString(r.Outputs[0].Text) != "mail me at {EMAIL}" {
+		t.Fatalf("anonymize: %+v", r)
+	}
+
+	// versions: only a published one answers
+	if _, err := apply(id, "1", "x"); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("unpublished: %v", err)
+	}
+	if _, err := bc.CreateGuardrailVersion(ctx, &bedrock.CreateGuardrailVersionInput{GuardrailIdentifier: g.GuardrailId}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := apply(id, "1", "bluefinch"); err != nil || r.Action != types.GuardrailActionGuardrailIntervened {
+		t.Fatalf("published: %v %+v", err, r)
+	}
+
+	// refusals
+	for in, want := range map[[2]string]string{
+		{"INVALID_GUARDRAIL_ID", "DRAFT"}: "Guardrail was enabled but input is in incorrect format.",
+		{id, "v1"}:                        "The provided request is not valid",
+		{"aaaaaaaaaaaa", "DRAFT"}:         "The guardrail identifier or version provided in the request does not exist.",
+	} {
+		if _, err := apply(in[0], in[1], "x"); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%v: %v", in, err)
+		}
 	}
 }

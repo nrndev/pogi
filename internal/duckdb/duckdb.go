@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	version   = "1.5.6"
-	image     = "pogi/athena-duckdb" // named after the first service to use it; images already built are kept
-	baseImage = "python:3.12-slim"
+	version = "1.5.6"
+	image   = "pogi/athena-duckdb" // named after the first service to use it; images already built are kept
 )
+
+var baseImage = docker.RegisterImage("athena", "python:3.12-slim") // what the query image is built on
 
 // ErrNoDocker is why a query cannot run without a container engine: Start's
 // error for that matches it with errors.Is.

@@ -68,7 +68,7 @@ func (s *Service) getTokensFromRefreshToken(c *core.Ctx, in *struct {
 	oldJTI, was := jti, *x
 	rotate, grace := cl.rotation()
 	if rotate { // the new refresh token gets its own session, the old one retires
-		next = core.RandHex(48)
+		next = newRefreshToken()
 		fresh := *x
 		fresh.Rotated, fresh.Grace = time.Time{}, 0
 		p.Sessions[originJTI(next)] = &fresh

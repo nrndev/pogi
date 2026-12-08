@@ -316,10 +316,8 @@ func (s *Service) boot(key string, cl *cluster, restart bool, opKey string) {
 	if u, err := url.Parse(s.hub.URL); err == nil && u.Port() != "" {
 		port = u.Port()
 	}
-	// ponytail: an engine without a VM (Linux) cannot reach pogi on 127.0.0.1; kubectl
-	// then gets Unauthorized until pogi listens where the container can reach it.
 	k := &eks.K3s{Name: cl.container, Image: eks.DefaultImage(), Service: "container", Resource: cl.p.Name, Token: cl.token,
-		Webhook: "http://" + d.HostAddr() + ":" + port + "/_gcp/gke/authn/" + key}
+		Webhook: "/_gcp/gke/authn/" + key, Port: port}
 	k.Watch, k.OnExit = s.ctx, func(note string) {
 		s.mu.Lock()
 		defer s.mu.Unlock()

@@ -29,16 +29,21 @@ type Svc struct {
 	PlatformVersion               string          `json:"platformVersion,omitempty"`
 	PlatformFamily                string          `json:"platformFamily,omitempty"`
 	LoadBalancers                 []LB            `json:"loadBalancers"`
-	ServiceRegistries             json.RawMessage `json:"serviceRegistries,omitempty"`
+	ServiceRegistries             json.RawMessage `json:"serviceRegistries"`
 	NetworkConfiguration          *NetConf        `json:"networkConfiguration,omitempty"`
 	DeploymentConfiguration       map[string]any  `json:"deploymentConfiguration"`
 	DeploymentController          json.RawMessage `json:"deploymentController,omitempty"`
 	Deployments                   []*Deployment   `json:"deployments"`
 	TaskSets                      []*TaskSet      `json:"taskSets,omitempty"` // CODE_DEPLOY services
 	Events                        []Event         `json:"events"`
-	PlacementConstraints          json.RawMessage `json:"placementConstraints,omitempty"`
-	PlacementStrategy             json.RawMessage `json:"placementStrategy,omitempty"`
-	HealthCheckGracePeriodSeconds *int            `json:"healthCheckGracePeriodSeconds,omitempty"`
+	PlacementConstraints          json.RawMessage `json:"placementConstraints"`
+	PlacementStrategy             json.RawMessage `json:"placementStrategy"`
+	HealthCheckGracePeriodSeconds *int            `json:"healthCheckGracePeriodSeconds"`
+	ExtendDeploymentTimePeriod    int             `json:"extendDeploymentTimePeriod"`
+	ResourceManagementType        string          `json:"resourceManagementType"`
+	Version                       int             `json:"version"`
+	RunStatus                     string          `json:"runStatus,omitempty"` // shown by DescribeServices only
+	CurrentServiceRevisions       []Revision      `json:"currentServiceRevisions,omitempty"`
 	SchedulingStrategy            string          `json:"schedulingStrategy"`
 	RoleArn                       string          `json:"roleArn,omitempty"`
 	PropagateTags                 string          `json:"propagateTags,omitempty"`
@@ -48,6 +53,14 @@ type Svc struct {
 	Tags                          []Tag           `json:"tags,omitempty"`
 	CreatedAt                     core.Time       `json:"createdAt"`
 	CreatedBy                     string          `json:"createdBy,omitempty"`
+}
+
+// Revision is the service revision a service runs, with its task counts.
+type Revision struct {
+	Arn                string `json:"arn"`
+	PendingTaskCount   int    `json:"pendingTaskCount"`
+	RequestedTaskCount int    `json:"requestedTaskCount"`
+	RunningTaskCount   int    `json:"runningTaskCount"`
 }
 
 // LB is a load balancer (target group) of a service.
@@ -78,6 +91,13 @@ type Deployment struct {
 	ServiceConnectConfiguration json.RawMessage `json:"serviceConnectConfiguration,omitempty"`
 	RolloutState                string          `json:"rolloutState"`
 	RolloutStateReason          string          `json:"rolloutStateReason"`
+	// filled when the deployment is shown, see view
+	FailedLaunchTaskCount int    `json:"failedLaunchTaskCount"`
+	HealthyTaskCount      int    `json:"healthyTaskCount"`
+	ReplacedTaskCount     int    `json:"replacedTaskCount"`
+	TotalFailedTasks      int    `json:"totalFailedTasks"`
+	Scale                 *Scale `json:"scale,omitempty"`
+	StabilityStatus       string `json:"stabilityStatus,omitempty"`
 
 	failedAt time.Time // last failed task, for backing off
 }
@@ -131,12 +151,200 @@ func checkLBs(d *TaskDef, lbs []LB) error {
 	return nil
 }
 
-// network defaults assignPublicIp the way AWS shows it.
+// external is whether the service's deployment controller is EXTERNAL.
+func (in *serviceInput) external() bool {
+	var ctl struct{ Type string }
+	json.Unmarshal(in.DeploymentController, &ctl)
+	return ctl.Type == "EXTERNAL"
+}
+
+// checkUpdate refuses the UpdateService settings AWS refuses: percents out of range,
+// a negative grace period, a circuit breaker on another controller, a bad revision.
+func (in *serviceInput) checkUpdate(sv *Svc) error {
+	num := func(k string) (n int, set bool) {
+		v, ok := in.DeploymentConfiguration[k].(float64)
+		if !ok {
+			v, ok = sv.DeploymentConfiguration[k].(float64)
+			if !ok {
+				n, ok = sv.DeploymentConfiguration[k].(int)
+				return n, ok
+			}
+		}
+		return int(v), ok
+	}
+	lo, loSet := num("minimumHealthyPercent")
+	hi, hiSet := num("maximumPercent")
+	_, newLo := in.DeploymentConfiguration["minimumHealthyPercent"]
+	_, newHi := in.DeploymentConfiguration["maximumPercent"]
+	switch {
+	case newLo && lo < 0:
+		return invalid("minimumHealthyPercent must be at least 0")
+	case newLo && lo > 100:
+		return invalid("minimumHealthyPercent must be at most 100")
+	case newHi && hi < 100:
+		return invalid("maximumPercent must be at least 100")
+	case (newLo || newHi) && loSet && hiSet && lo == 100 && hi == 100:
+		return invalid("Both maximumPercent and minimumHealthyPercent cannot be 100 as this will block deployments.")
+	case in.HealthCheckGracePeriodSeconds != nil && *in.HealthCheckGracePeriodSeconds < 0:
+		return invalid("healthCheckGracePeriod must be at least 0")
+	}
+	var ctl struct{ Type string }
+	json.Unmarshal(in.DeploymentController, &ctl)
+	if ctl.Type != "" && ctl.Type != "ECS" {
+		return invalid("Deployment circuit breaker feature is only supported with ECS (rolling update) deployment controller. Update to ECS deployment controller and try again.")
+	}
+	if _, rev, ok := strings.Cut(last(in.TaskDefinition), ":"); ok {
+		if _, err := strconv.Atoi(rev); err != nil {
+			return invalid("Invalid revision number.")
+		}
+	}
+	return nil
+}
+
+// validate checks the parts of a CreateService request that AWS refuses
+// whatever else exists: launch type rules, deployment settings, load balancer
+// blocks and network limits.
+func (in *serviceInput) validate() error {
+	var dc struct {
+		MaximumPercent  *int   `json:"maximumPercent"`
+		BakeTimeMinutes *int   `json:"bakeTimeInMinutes"`
+		Strategy        string `json:"strategy"`
+	}
+	remarshal(in.DeploymentConfiguration, &dc)
+	external := in.external()
+	switch {
+	case in.SchedulingStrategy == "DAEMON" && in.LaunchType == "FARGATE":
+		return invalid("The daemon scheduling strategy does not support the FARGATE launch type. Change the launch type and try again")
+	case in.LaunchType == "FARGATE" && len(in.PlacementStrategy) > 2:
+		return invalid("Placement strategies are not supported with FARGATE launch type.")
+	case in.LaunchType == "FARGATE" && len(in.PlacementConstraints) > 2:
+		return invalid("Placement constraints are not supported with FARGATE launch type.")
+	case in.LaunchType == "EC2" && in.PlatformVersion != "":
+		return invalid("The platform version must be null when specifying an EC2 launch type.")
+	case dc.MaximumPercent != nil && *dc.MaximumPercent < 100:
+		return invalid("maximumPercent must be at least 100")
+	case dc.BakeTimeMinutes != nil && (*dc.BakeTimeMinutes < 0 || *dc.BakeTimeMinutes > 1440) && cmp.Or(dc.Strategy, "ROLLING") == "ROLLING":
+		return invalid("The bake time must be between 0 and 1440 for ROLLING deployment strategy.")
+	case external && in.TaskDefinition != "":
+		return invalid("TaskDefinition must be blank.")
+	case in.DesiredCount == nil && !external && cmp.Or(in.SchedulingStrategy, "REPLICA") == "REPLICA":
+		return invalid("DesiredCount is missing")
+	}
+	var placement []struct{ Type, Field string }
+	json.Unmarshal(in.PlacementStrategy, &placement)
+	for _, p := range placement {
+		if p.Type == "binpack" && p.Field != "cpu" && p.Field != "memory" {
+			return invalid("binpack field '%s' is invalid.", p.Field)
+		}
+	}
+	if n := in.NetworkConfiguration; n != nil {
+		switch av := n.AwsvpcConfiguration; {
+		case len(av.Subnets) > 16:
+			return invalid("subnets can have at most 16 items.")
+		case len(av.SecurityGroups) > 5:
+			return invalid("securityGroups can have at most 5 items.")
+		case av.AssignPublicIp == "ENABLED" && in.LaunchType == "EC2":
+			return invalid("Assign public IP is not supported for this launch type.")
+		}
+	}
+	for _, lb := range in.LoadBalancers {
+		switch {
+		case lb.TargetGroupArn != "" && lb.LoadBalancerName != "":
+			return clientErr("loadBalancerName and targetGroupArn cannot both be specified. You must specify either a loadBalancerName or a targetGroupArn in all loadBalancer entries")
+		case lb.LoadBalancerName != "" && in.LaunchType == "FARGATE":
+			return invalid("Classic Load Balancers are not supported with Fargate.")
+		case lb.ContainerName == "" && lb.TargetGroupArn != "":
+			return invalid("Container Name can not be blank.")
+		case lb.ContainerPort == 0 && lb.TargetGroupArn != "":
+			return invalid("Container Port is missing")
+		}
+	}
+	return nil
+}
+
+// serviceDefaults adds the deployment settings AWS shows when the request left them out.
+func serviceDefaults(dc map[string]any) {
+	if _, ok := dc["bakeTimeInMinutes"]; !ok {
+		dc["bakeTimeInMinutes"] = 0
+	}
+	if _, ok := dc["strategy"]; !ok {
+		dc["strategy"] = "ROLLING"
+	}
+	cb, _ := dc["deploymentCircuitBreaker"].(map[string]any)
+	if cb == nil {
+		cb = map[string]any{"enable": false, "rollback": false}
+		dc["deploymentCircuitBreaker"] = cb
+	}
+	if _, ok := cb["resetOnHealthyTask"]; !ok {
+		cb["resetOnHealthyTask"] = true
+	}
+	if _, ok := cb["thresholdConfiguration"]; !ok {
+		cb["thresholdConfiguration"] = map[string]any{"type": "BOUNDED_PERCENT", "value": 50}
+	}
+}
+
+// orList is raw, or [] when the request left it out.
+func orList(raw json.RawMessage) json.RawMessage {
+	if raw == nil {
+		return json.RawMessage("[]")
+	}
+	return raw
+}
+
+// placementStrategy is the strategy as AWS shows it: binpack fields cpu and memory in capitals.
+func placementStrategy(raw json.RawMessage) json.RawMessage {
+	var list []map[string]any
+	if json.Unmarshal(raw, &list) != nil || len(list) == 0 {
+		return json.RawMessage("[]")
+	}
+	for _, p := range list {
+		if f, ok := p["field"].(string); ok && p["type"] == "binpack" {
+			p["field"] = strings.ToUpper(f)
+		}
+	}
+	return snap(list)
+}
+
+// network defaults assignPublicIp and securityGroups the way AWS shows them.
 func network(n *NetConf) *NetConf {
 	if n != nil && n.AwsvpcConfiguration.AssignPublicIp == "" {
 		n.AwsvpcConfiguration.AssignPublicIp = "DISABLED"
 	}
+	if n != nil {
+		n.AwsvpcConfiguration.SecurityGroups = orEmpty(n.AwsvpcConfiguration.SecurityGroups)
+	}
 	return n
+}
+
+// view is the service as the API shows it: the computed parts are filled, and
+// DescribeServices (describe) adds the current service deployment and run
+// status that the other calls leave out.
+func (sv *Svc) view(describe bool) *Svc {
+	v := *sv
+	v.Deployments = nil
+	for _, d := range sv.Deployments {
+		dv := *d
+		dv.HealthyTaskCount, dv.TotalFailedTasks = d.RunningCount, d.FailedTasks
+		dv.Scale, dv.StabilityStatus = &Scale{Unit: "PERCENT"}, "STABILIZING"
+		if d.RolloutState == "COMPLETED" {
+			dv.Scale.Value, dv.StabilityStatus = 100, "STEADY_STATE"
+		} else if d.DesiredCount > 0 {
+			dv.Scale.Value = float64(d.RunningCount * 100 / d.DesiredCount)
+		}
+		v.Deployments = append(v.Deployments, &dv)
+	}
+	if len(sv.Deployments) > 0 {
+		p := sv.Deployments[0]
+		v.CurrentServiceRevisions = []Revision{{sv.arnOf("service-revision", p), p.PendingCount, p.DesiredCount, p.RunningCount}}
+	}
+	if describe {
+		if len(sv.Deployments) > 0 && sv.Deployments[0].RolloutState == "COMPLETED" {
+			v.RunStatus = "SteadyState"
+		}
+	} else {
+		v.CurrentServiceDeployment = ""
+	}
+	return &v
 }
 
 func (s *Service) createService(c *core.Ctx, in *serviceInput) (any, error) {
@@ -144,20 +352,34 @@ func (s *Service) createService(c *core.Ctx, in *serviceInput) (any, error) {
 		return nil, invalid("Service name must be 1 to 255 letters, numbers, hyphens and underscores.")
 	}
 	if in.DesiredCount != nil && *in.DesiredCount < 0 {
-		return nil, invalid("desiredCount must be 0 or more.")
+		return nil, invalid("Task count can not be lesser than 0")
+	}
+	if err := in.validate(); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cl, err := s.cluster(c, in.Cluster)
+	cl, err := s.liveCluster(c, in.Cluster)
 	if err != nil {
 		return nil, err
 	}
-	d := s.taskDef(c, in.TaskDefinition)
-	if err := runnable(d, in.LaunchType, in.NetworkConfiguration, invalid); err != nil {
-		return nil, err
+	for _, st := range in.CapacityProviderStrategy {
+		if !fargate(st.CapacityProvider) && s.st.Providers[key(c.Account, c.Region, last(st.CapacityProvider))] == nil {
+			return nil, invalid("The specified capacity provider %s was not found. Specify a valid capacity provider and try again.", st.CapacityProvider)
+		}
 	}
-	if err := checkLBs(d, in.LoadBalancers); err != nil {
-		return nil, err
+	var d *TaskDef
+	if in.TaskDefinition != "" || !in.external() { // an EXTERNAL service gets its task definitions from its task sets
+		d = s.taskDef(c, in.TaskDefinition)
+		if err := runnable(d, in.LaunchType, in.NetworkConfiguration, clientErr); err != nil {
+			return nil, err
+		}
+		if d != nil && !platformKnown(in.LaunchType, in.PlatformVersion, d) {
+			return nil, errPlatform
+		}
+		if err := checkLBs(d, in.LoadBalancers); err != nil {
+			return nil, err
+		}
 	}
 	k := key(c.Account, c.Region, cl.ClusterName, in.ServiceName)
 	switch old := s.st.Services[k]; {
@@ -183,17 +405,23 @@ func (s *Service) createService(c *core.Ctx, in *serviceInput) (any, error) {
 		dc["minimumHealthyPercent"] = minPct
 	}
 	breakerSwitches(dc)
+	serviceDefaults(dc)
 	launch := in.LaunchType
 	if launch == "" && len(in.CapacityProviderStrategy) == 0 && len(cl.DefaultCapacityProviderStrategy) == 0 {
 		launch = "EC2"
 	}
 	now := time.Now()
+	taskDefArn := ""
+	if d != nil {
+		taskDefArn = d.Arn
+	}
 	sv := &Svc{ServiceArn: c.ARN("ecs", "service/"+cl.ClusterName+"/"+in.ServiceName), ServiceName: in.ServiceName, ClusterArn: cl.ClusterArn,
-		Status: "ACTIVE", TaskDefinition: d.Arn, DesiredCount: deref(in.DesiredCount), LaunchType: launch, CapacityProviderStrategy: in.CapacityProviderStrategy,
-		PlatformVersion: in.PlatformVersion, LoadBalancers: orEmpty(in.LoadBalancers), ServiceRegistries: in.ServiceRegistries,
+		Status: "ACTIVE", TaskDefinition: taskDefArn, DesiredCount: deref(in.DesiredCount), LaunchType: launch, CapacityProviderStrategy: in.CapacityProviderStrategy,
+		PlatformVersion: in.PlatformVersion, LoadBalancers: orEmpty(in.LoadBalancers), ServiceRegistries: orList(in.ServiceRegistries),
 		NetworkConfiguration: network(in.NetworkConfiguration), DeploymentConfiguration: dc, DeploymentController: in.DeploymentController,
-		PlacementConstraints: in.PlacementConstraints, PlacementStrategy: in.PlacementStrategy, HealthCheckGracePeriodSeconds: in.HealthCheckGracePeriodSeconds,
-		SchedulingStrategy: sched, RoleArn: in.Role, PropagateTags: cmp.Or(in.PropagateTags, "NONE"), EnableECSManagedTags: deref(in.EnableECSManagedTags),
+		PlacementConstraints: orList(in.PlacementConstraints), PlacementStrategy: placementStrategy(in.PlacementStrategy),
+		HealthCheckGracePeriodSeconds: cmp.Or(in.HealthCheckGracePeriodSeconds, new(int)), ResourceManagementType: "CUSTOMER",
+		SchedulingStrategy: sched, RoleArn: cmp.Or(in.Role, core.ARN("iam", "", c.Account, "role/aws-service-role/ecs.amazonaws.com/AWSServiceRoleForECS")), PropagateTags: cmp.Or(in.PropagateTags, "NONE"), EnableECSManagedTags: deref(in.EnableECSManagedTags),
 		EnableExecuteCommand: deref(in.EnableExecuteCommand), AvailabilityZoneRebalancing: cmp.Or(in.AvailabilityZoneRebalancing, rebalanceDefault(sched)), Tags: in.Tags,
 		CreatedAt: core.Time(now), CreatedBy: c.Principal, Events: []Event{}}
 	if sv.DeploymentController == nil {
@@ -203,16 +431,17 @@ func (s *Service) createService(c *core.Ctx, in *serviceInput) (any, error) {
 		sv.PlatformVersion, sv.PlatformFamily = cmp.Or(sv.PlatformVersion, "LATEST"), "Linux"
 	}
 	if codeDeploy(sv) { // CodeDeploy runs the deployments: the service starts with one PRIMARY task set
-		addSet(sv, &TaskSet{Status: "PRIMARY", TaskDefinition: d.Arn, LaunchType: launch, CapacityProviderStrategy: sv.CapacityProviderStrategy,
-			PlatformVersion: sv.PlatformVersion, PlatformFamily: sv.PlatformFamily, NetworkConfiguration: sv.NetworkConfiguration,
+		addSet(sv, &TaskSet{Status: "PRIMARY", TaskDefinition: taskDefArn, LaunchType: launch, CapacityProviderStrategy: sv.CapacityProviderStrategy,
+			PlatformVersion: concretePV(sv.PlatformVersion), PlatformFamily: sv.PlatformFamily, NetworkConfiguration: sv.NetworkConfiguration,
 			LoadBalancers: sv.LoadBalancers, ServiceRegistries: sv.ServiceRegistries, Scale: Scale{100, "PERCENT"}}, now)
-	} else {
+	} else if !in.external() {
 		sv.deploy(now, in.ServiceConnectConfiguration)
 		s.emitDeploying(sv, now)
 	}
 	s.st.Services[k] = sv
+	out := snap(map[string]any{"service": sv.view(false)}) // as created: no task has started yet
 	s.reconcile(sv, now)
-	return snap(map[string]any{"service": sv}), nil
+	return out, nil
 }
 
 // service finds a service of a cluster by name or ARN; lock held.
@@ -229,7 +458,7 @@ func (s *Service) service(c *core.Ctx, cluster, ref string) (*Svc, error) {
 
 func (s *Service) updateService(c *core.Ctx, in *serviceInput) (any, error) {
 	if in.DesiredCount != nil && *in.DesiredCount < 0 {
-		return nil, invalid("desiredCount must be 0 or more.")
+		return nil, invalid("Task count can not be lesser than 0")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -239,6 +468,9 @@ func (s *Service) updateService(c *core.Ctx, in *serviceInput) (any, error) {
 	}
 	if sv.Status != "ACTIVE" {
 		return nil, errActive
+	}
+	if err := in.checkUpdate(sv); err != nil {
+		return nil, err
 	}
 	if codeDeploy(sv) {
 		for what, set := range map[string]bool{"task definition": in.TaskDefinition != "", "load balancers": in.LoadBalancers != nil,
@@ -253,7 +485,7 @@ func (s *Service) updateService(c *core.Ctx, in *serviceInput) (any, error) {
 	deploy := in.ForceNewDeployment
 	if in.TaskDefinition != "" {
 		d := s.taskDef(c, in.TaskDefinition)
-		if err := runnable(d, sv.LaunchType, cmp.Or(in.NetworkConfiguration, sv.NetworkConfiguration), invalid); err != nil {
+		if err := runnable(d, sv.LaunchType, cmp.Or(in.NetworkConfiguration, sv.NetworkConfiguration), clientErr); err != nil {
 			return nil, err
 		}
 		deploy = deploy || d.Arn != sv.TaskDefinition
@@ -306,7 +538,7 @@ func (s *Service) updateService(c *core.Ctx, in *serviceInput) (any, error) {
 		s.emitDeploying(sv, now)
 	}
 	s.reconcile(sv, now)
-	return snap(map[string]any{"service": sv}), nil
+	return snap(map[string]any{"service": sv.view(false)}), nil
 }
 
 func (s *Service) deleteService(c *core.Ctx, in *serviceInput) (any, error) {
@@ -325,7 +557,7 @@ func (s *Service) deleteService(c *core.Ctx, in *serviceInput) (any, error) {
 		}
 		sv.Status, sv.DesiredCount = "DRAINING", 0
 	}
-	out := snap(map[string]any{"service": sv}) // DRAINING, even when no task is left to stop
+	out := snap(map[string]any{"service": sv.view(false)}) // DRAINING, even when no task is left to stop
 	s.reconcile(sv, time.Now())
 	return out, nil
 }
@@ -335,14 +567,32 @@ func (s *Service) describeServices(c *core.Ctx, in *struct {
 	Services []string
 	Include  []string
 }) (any, error) {
-	if len(in.Services) == 0 {
-		return nil, invalid("Services cannot be empty.")
+	switch {
+	case len(in.Services) == 0:
+		return nil, invalid("Services cannot be empty")
+	case len(in.Services) > 10:
+		return nil, invalid("service names can have at most 10 items.")
+	}
+	seen := map[string]bool{}
+	for _, ref := range in.Services {
+		if seen[ref] {
+			return nil, invalid("Malformed request with duplicate service names.")
+		}
+		seen[ref] = true
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cl, err := s.cluster(c, cmp.Or(in.Cluster, clusterOf(in.Services[0])))
 	if err != nil {
 		return nil, err
+	}
+	for _, ref := range in.Services {
+		if _, region, _, _, ok := core.ParseARN(ref); ok && region != c.Region {
+			return nil, invalid("Invalid Region in ARN")
+		}
+		if cl2 := clusterOf(ref); cl2 != "" && cl2 != cl.ClusterName {
+			return nil, invalid("Service is not within the provided Cluster.")
+		}
 	}
 	out := struct {
 		Services []Svc     `json:"services"`
@@ -354,11 +604,11 @@ func (s *Service) describeServices(c *core.Ctx, in *struct {
 			out.Failures = append(out.Failures, failure{Arn: c.ARN("ecs", "service/"+cl.ClusterName+"/"+last(ref)), Reason: "MISSING"})
 			continue
 		}
-		v := *sv
+		v := sv.view(true)
 		if !slices.Contains(in.Include, "TAGS") {
 			v.Tags = nil
 		}
-		out.Services = append(out.Services, v)
+		out.Services = append(out.Services, *v)
 	}
 	return snap(out), nil
 }
@@ -367,6 +617,12 @@ func (s *Service) listServices(c *core.Ctx, in *struct {
 	Cluster, LaunchType, SchedulingStrategy, NextToken string
 	MaxResults                                         int
 }) (any, error) {
+	if err := checkMax(&in.MaxResults); in.MaxResults != 0 && err != nil {
+		return nil, err
+	}
+	if in.NextToken != "" && len(in.NextToken) < 48 {
+		return nil, invalid("token shorter than 48.")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cl, err := s.cluster(c, in.Cluster)
@@ -404,7 +660,7 @@ func (sv *Svc) deploy(now time.Time, serviceConnect json.RawMessage) {
 	id := "ecs-svc/" + core.RandString(19, "0123456789")
 	d := &Deployment{Id: id, Status: "PRIMARY", TaskDefinition: sv.TaskDefinition, DesiredCount: sv.DesiredCount,
 		CreatedAt: core.Time(now), UpdatedAt: core.Time(now), LaunchType: sv.LaunchType, CapacityProviderStrategy: sv.CapacityProviderStrategy,
-		PlatformVersion: sv.PlatformVersion, PlatformFamily: sv.PlatformFamily, NetworkConfiguration: sv.NetworkConfiguration,
+		PlatformVersion: concretePV(sv.PlatformVersion), PlatformFamily: sv.PlatformFamily, NetworkConfiguration: sv.NetworkConfiguration,
 		ServiceConnectConfiguration: serviceConnect, RolloutState: "IN_PROGRESS", RolloutStateReason: "ECS deployment " + id + " in progress."}
 	sv.Deployments = append([]*Deployment{d}, sv.Deployments...)
 	sv.CurrentServiceDeployment = sv.arnOf("service-deployment", d)
@@ -450,7 +706,23 @@ func (s *Service) listServiceDeployments(c *core.Ctx, in *struct {
 	Cluster, Service string
 	Status           []string
 	CreatedAt        *struct{ After, Before *core.Time }
+	MaxResults       *int
+	NextToken        string
 }) (any, error) {
+	switch {
+	case in.Service == "":
+		return nil, invalid("The Service ARN provided is invalid.")
+	case in.MaxResults != nil && (*in.MaxResults < 1 || *in.MaxResults > 100):
+		return nil, invalid("Max results must be between 1 and 100")
+	case in.NextToken != "":
+		return nil, invalid("Invalid parameter: NextToken")
+	}
+	if w := in.CreatedAt; w != nil {
+		old := time.Now().AddDate(0, -3, 0)
+		if w.After != nil && time.Time(*w.After).Before(old) || w.Before != nil && time.Time(*w.Before).Before(old) {
+			return nil, invalid("Before and After time filter must be within the last 3 months.")
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sv, err := s.service(c, in.Cluster, in.Service)
@@ -480,7 +752,13 @@ func (s *Service) describeServiceDeployments(c *core.Ctx, in *struct{ ServiceDep
 		ServiceDeployments []map[string]any `json:"serviceDeployments"`
 		Failures           []failure        `json:"failures"`
 	}{[]map[string]any{}, []failure{}}
+	if len(in.ServiceDeploymentArns) > 20 {
+		return nil, invalid("Service Deployment ARN count cannot exceed 20")
+	}
 	for _, arn := range in.ServiceDeploymentArns {
+		if _, _, _, err := deploymentArn(arn, "service-deployment"); err != nil {
+			return nil, err
+		}
 		_, region, account, res, _ := core.ParseARN(arn)
 		if p := strings.Split(res, "/"); len(p) == 4 && p[0] == "service-deployment" {
 			if sv := s.st.Services[key(account, region, p[1], p[2])]; sv != nil && sv.Status == "ACTIVE" {
@@ -560,7 +838,7 @@ func (s *Service) reconcile(sv *Svc, now time.Time) {
 	if s.closed || sv.Status == "INACTIVE" {
 		return
 	}
-	if codeDeploy(sv) {
+	if usesTaskSets(sv) {
 		s.reconcileSets(sv, now)
 		return
 	}
@@ -572,6 +850,9 @@ func (s *Service) reconcile(sv *Svc, now time.Time) {
 	var started, stopped []string
 	why := "Scaling activity initiated by (deployment " + primary.Id + ")"
 	stop := func(t *Task) {
+		if s.protected(t.TaskArn, now) && sv.Status != "DRAINING" { // task protection holds off scale-in and deployments
+			return
+		}
 		if t.DesiredStatus != "STOPPED" {
 			s.stopTask(t, "ServiceSchedulerInitiated", why)
 			stopped = append(stopped, "(task "+last(t.TaskArn)+")")
@@ -813,4 +1094,12 @@ func rebalanceDefault(sched string) string {
 		return "DISABLED"
 	}
 	return "ENABLED"
+}
+
+// concretePV is the platform version a deployment shows: AWS resolves LATEST to the current one.
+func concretePV(v string) string {
+	if v == "LATEST" {
+		return "1.4.0"
+	}
+	return v
 }

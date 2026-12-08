@@ -83,6 +83,8 @@ func (c *Command) status() string {
 		n[inv.Status]++
 	}
 	switch total := len(c.Invocations); {
+	case total == 0: // a command that reached no node
+		return "Success"
 	case n["Pending"] == total:
 		return "Pending"
 	case n["Pending"]+n["InProgress"] > 0:
@@ -115,14 +117,29 @@ func (c *Command) out() map[string]any {
 			completed++
 		}
 	}
-	m := map[string]any{"CommandId": c.ID, "DocumentName": c.DocumentName, "Parameters": orParams(c.Parameters), "InstanceIds": c.InstanceIDs,
+	m := map[string]any{"CommandId": c.ID, "DocumentName": c.DocumentName, "Parameters": orParams(c.Parameters), "InstanceIds": append([]string{}, c.InstanceIDs...),
 		"Targets": orEmptyTargets(c.Targets), "RequestedDateTime": core.Time(c.Requested), "ExpiresAfter": core.Time(c.Requested.Add(time.Duration(c.Timeout) * time.Second)),
 		"Status": st, "StatusDetails": details(st), "TargetCount": len(c.Invocations), "CompletedCount": completed, "ErrorCount": errs,
 		"DeliveryTimedOutCount": timeouts, "TimeoutSeconds": c.Timeout, "MaxConcurrency": defaultStr(c.MaxConcurrency, "50"), "MaxErrors": defaultStr(c.MaxErrors, "0")}
+	if len(c.Invocations) == 0 {
+		m["StatusDetails"] = "NoInstancesInTag"
+	}
 	for k, v := range map[string]string{"DocumentVersion": c.DocumentVersion, "Comment": c.Comment, "ServiceRole": c.ServiceRole,
 		"OutputS3BucketName": c.S3Bucket, "OutputS3KeyPrefix": c.S3Prefix} {
 		if v != "" {
 			m[k] = v
+		}
+	}
+	for k, v := range map[string]any{"AlarmConfiguration": map[string]any{"Alarms": []any{}, "IgnorePollAlarmFailure": false},
+		"ClientName": "", "ClientSourceId": "", "HasCancelCommandSignature": false, "HasSendCommandSignature": false, "Interactive": false,
+		"CloudWatchOutputConfig": map[string]any{"CloudWatchLogGroupName": "", "CloudWatchOutputEnabled": false},
+		"NotificationConfig":     map[string]any{"NotificationArn": "", "NotificationEvents": []any{}, "NotificationType": ""},
+		"OutputS3Region":         c.Region, "TriggeredAlarms": []any{}} {
+		m[k] = v
+	}
+	for _, k := range []string{"Comment", "DocumentVersion", "ServiceRole", "OutputS3BucketName", "OutputS3KeyPrefix"} {
+		if _, ok := m[k]; !ok {
+			m[k] = map[bool]string{true: "$DEFAULT"}[k == "DocumentVersion"]
 		}
 	}
 	if len(c.Notification) > 0 {
@@ -330,8 +347,22 @@ func targetIDs(ids []string, targets []target) ([]string, error) {
 // from the result. Lock held.
 // ponytail: runs once, when the association is made; a schedule expression is stored but not repeated.
 func (s *Service) applyAssociation(c *core.Ctx, a *Association, d *Document) {
-	ids, err := targetIDs(nil, append([]target{{"InstanceIds", []string{a.InstanceID}}}, a.Targets...))
+	// ponytail: tag and resource-group targets are not resolved, so they match no instance.
+	named := slices.DeleteFunc(slices.Clone(a.Targets), func(t target) bool { return t.Key != "InstanceIds" })
+	ids, err := targetIDs(nil, append([]target{{"InstanceIds", []string{a.InstanceID}}}, named...))
 	ids = slices.DeleteFunc(ids, func(id string) bool { return id == "" })
+	if err == nil && len(ids) == 0 && d.Type == "Command" { // nothing matches, so the run ends at once with nothing to do
+		core.Go("ssm.applyAssociation", func() {
+			select {
+			case <-s.ctx.Done():
+			case <-time.After(300 * time.Millisecond):
+				s.mu.Lock()
+				a.finish("Success", nil)
+				s.mu.Unlock()
+			}
+		})
+		return
+	}
 	if err != nil || len(ids) == 0 || d.Type != "Command" {
 		return
 	}
@@ -357,8 +388,7 @@ func (s *Service) applyAssociation(c *core.Ctx, a *Association, d *Document) {
 			}
 			s.mu.Lock()
 			if st := cmd.status(); cmd.done(st) {
-				now := time.Now().UTC()
-				a.Status, a.LastRun = map[bool]string{true: "Success", false: "Failed"}[st == "Success"], &now
+				a.finish(map[bool]string{true: "Success", false: "Failed"}[st == "Success"], ids)
 				s.mu.Unlock()
 				return
 			}
@@ -387,10 +417,17 @@ func (s *Service) sendCommand(c *core.Ctx, in *struct {
 	case len(in.InstanceIds) > 0 && len(in.Targets) > 0:
 		return nil, core.Errorf(400, "ValidationException", "Use either InstanceIds or Targets, not both.")
 	}
-	ids, err := targetIDs(in.InstanceIds, in.Targets)
+	if seen := map[string]bool{}; slices.ContainsFunc(in.InstanceIds, func(id string) bool { dup := seen[id]; seen[id] = true; return dup }) {
+		return nil, core.Errorf(400, "DuplicateInstanceId", "Duplicate instanceIds not allowed.")
+	}
+	// ponytail: tag and resource-group targets are not resolved, so they match no instance.
+	named := slices.DeleteFunc(slices.Clone(in.Targets), func(t target) bool { return t.Key != "InstanceIds" })
+	ids, err := targetIDs(in.InstanceIds, named)
 	switch {
 	case err != nil:
 		return nil, err
+	case len(ids) == 0 && len(named) < len(in.Targets):
+		// the command reaches no node and ends at once
 	case len(ids) == 0:
 		return nil, core.Errorf(400, "InvalidTarget", "The command must name InstanceIds or Targets.")
 	case len(ids) > 50:
@@ -400,7 +437,7 @@ func (s *Service) sendCommand(c *core.Ctx, in *struct {
 	defer s.mu.Unlock()
 	d := s.document(c, in.DocumentName)
 	if d == nil || d.Type != "Command" {
-		return nil, core.Errorf(400, "InvalidDocument", "The specified document does not exist or is not a Command document: %s.", in.DocumentName)
+		return nil, core.Errorf(400, "InvalidDocument", "") // AWS sends no message
 	}
 	v := d.version(in.DocumentVersion, "")
 	if v == nil {
@@ -413,7 +450,7 @@ func (s *Service) sendCommand(c *core.Ctx, in *struct {
 		}
 	}
 	if len(bad) > 0 {
-		return nil, core.Errorf(400, "InvalidInstanceId", "Instances [%s] not in a valid state for account %s", strings.Join(bad, ", "), c.Account)
+		return nil, core.Errorf(400, "InvalidInstanceId", "Instances not in a valid state for account")
 	}
 	cmd := &Command{ID: core.UUID(), Account: c.Account, Region: c.Region, DocumentName: d.Name, DocumentVersion: in.DocumentVersion, Comment: in.Comment,
 		Parameters: in.Parameters, InstanceIDs: ids, Targets: in.Targets, Requested: time.Now().UTC(), Timeout: defaultInt(in.TimeoutSeconds, 3600),
@@ -426,7 +463,11 @@ func (s *Service) sendCommand(c *core.Ctx, in *struct {
 	if len(s.st.Commands) > 1000 { // the oldest finished commands go
 		s.trim()
 	}
-	return map[string]any{"Command": cmd.out()}, nil
+	out := cmd.out()
+	if len(cmd.Invocations) == 0 { // the first answer is Pending; a later read finds no node and says so
+		out["Status"], out["StatusDetails"] = "Pending", "Pending"
+	}
+	return map[string]any{"Command": out}, nil
 }
 
 func defaultInt(v, def int) int {
@@ -463,6 +504,20 @@ func (s *Service) commands(c *core.Ctx) []*Command {
 
 type cmdFilter struct{ Key, Value string }
 
+var cmdStatuses = []string{"Pending", "InProgress", "Cancelling", "Cancelled", "Failed", "TimedOut", "Success"}
+
+// checkCmdFilters refuses a Status value the listing does not take: ListCommands adds Incomplete,
+// ListCommandInvocations adds Delayed.
+func checkCmdFilters(filters []cmdFilter, invocations bool) error {
+	extra := map[bool]string{true: "Delayed", false: "Incomplete"}[invocations]
+	for _, f := range filters {
+		if f.Key == "Status" && f.Value != extra && !slices.Contains(cmdStatuses, f.Value) {
+			return validation("Invalid filter value %s for filter key Status", f.Value)
+		}
+	}
+	return nil
+}
+
 // keep says whether a command or invocation passes the filters; at is when it was requested.
 func keep(filters []cmdFilter, status, doc string, at time.Time) bool {
 	for _, f := range filters {
@@ -490,6 +545,9 @@ func (s *Service) listCommands(c *core.Ctx, in *struct {
 	MaxResults                       int
 	Filters                          []cmdFilter
 }) (any, error) {
+	if err := checkCmdFilters(in.Filters, false); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var list []*Command
@@ -528,6 +586,9 @@ func (s *Service) listCommandInvocations(c *core.Ctx, in *struct {
 	Filters                          []cmdFilter
 	Details                          bool
 }) (any, error) {
+	if err := checkCmdFilters(in.Filters, true); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	type row struct {
@@ -629,9 +690,16 @@ func (s *Service) cancelCommand(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	seen := map[string]bool{}
+	for _, id := range in.InstanceIds {
+		if seen[id] {
+			return nil, core.Errorf(400, "DuplicateInstanceId", "Duplicate instanceIds %s not allowed.", id)
+		}
+		seen[id] = true
+	}
 	cmd := s.st.Commands[key(c.Account, c.Region, in.CommandId)]
 	if cmd == nil {
-		return nil, core.Errorf(400, "InvalidCommandId", "The command id %s does not exist.", in.CommandId)
+		return nil, core.Errorf(400, "InvalidCommandId", "Command id %s does not exist.", in.CommandId)
 	}
 	for _, inv := range cmd.Invocations {
 		if (len(in.InstanceIds) == 0 || slices.Contains(in.InstanceIds, inv.Instance)) && !cmd.done(inv.Status) {

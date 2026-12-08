@@ -102,22 +102,22 @@ func TestVTLSyntaxErrors(t *testing.T) {
 }
 
 func TestStageOps(t *testing.T) {
-	st := &Stage{MethodSettings: map[string]any{"have/GET": map[string]any{}}}
+	st := &Stage{MethodSettings: map[string]any{"~1have/GET": map[string]any{}}}
 	ops := stageOps(st, []patchOp{
 		{Op: "replace", Path: "/~1pets/GET/metrics/enabled", Value: "true"},
 		{Op: "replace", Path: "/~1pets~0promo/GET/metrics/enabled", Value: "true"},
 		{Op: "replace", Path: "/*/*/throttling/rateLimit", Value: "5"},
-		{Op: "replace", Path: "/have~1GET/caching/ttlInSeconds", Value: "9"},
+		{Op: "replace", Path: "/~1have/GET/caching/ttlInSeconds", Value: "9"},
 		{Op: "replace", Path: "/variables/x", Value: "y"},
-		{Op: "remove", Path: "/pets~1GET"},
+		{Op: "remove", Path: "/~1pets/GET"},
 	})
 	var paths []string
 	for _, op := range ops {
 		paths = append(paths, op.Path)
 	}
-	want := "/methodSettings/pets~1GET /methodSettings/pets~1GET/metricsEnabled /methodSettings/pets~0promo~1GET " +
-		"/methodSettings/pets~0promo~1GET/metricsEnabled /methodSettings/*~1* /methodSettings/*~1*/throttlingRateLimit " +
-		"/methodSettings/have~1GET/cacheTtlInSeconds /variables/x /methodSettings/pets~1GET"
+	want := "/methodSettings/~01pets~1GET /methodSettings/~01pets~1GET/metricsEnabled /methodSettings/~01pets~00promo~1GET " +
+		"/methodSettings/~01pets~00promo~1GET/metricsEnabled /methodSettings/*~1* /methodSettings/*~1*/throttlingRateLimit " +
+		"/methodSettings/~01have~1GET/cacheTtlInSeconds /variables/x /methodSettings/~01pets~1GET"
 	if got := strings.Join(paths, " "); got != want {
 		t.Errorf("paths\n got  %s\n want %s", got, want)
 	}

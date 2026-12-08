@@ -6,10 +6,12 @@ package dynamodb
 // reader do the work.
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -74,7 +76,7 @@ func plex(src string) ([]ptok, error) {
 			var b strings.Builder
 			for {
 				if j >= len(src) {
-					return nil, errVal(stmtPrefix+"unterminated %c at position %d", c, i)
+					return nil, errVal("%s", stmtPrefix)
 				}
 				if src[j] == c {
 					if j+1 < len(src) && src[j+1] == c { // doubled quote
@@ -107,6 +109,7 @@ func plex(src string) ([]ptok, error) {
 type pp struct {
 	t      []ptok
 	i      int
+	at     string // where the literal being read sits in its value: root, root.x, root[1]
 	params []*Value
 	pi     int
 }
@@ -118,8 +121,30 @@ func (p *pp) cur() ptok {
 	return ptok{'e', "<EOF>"}
 }
 
-func (p *pp) bad() {
-	fail(errVal(stmtPrefix+"unexpected token %q at position %d", p.cur().s, p.i+1))
+// bad stops the parse with DynamoDB's wording. With no reason given it guesses one from where the
+// parse stopped: at the end of the text, a missing term (or the right-hand side of an operator); at an
+// operator or keyword, that one.
+func (p *pp) bad(reason ...string) {
+	if len(reason) > 0 {
+		fail(errVal("%s%s", stmtPrefix, reason[0]))
+	}
+	prev := ptok{}
+	if p.i > 0 && p.i <= len(p.t) {
+		prev = p.t[p.i-1]
+	}
+	cur := p.cur()
+	infix := prev.k == 'p' && strings.Contains("= <> != < <= > >= + - * ", " "+prev.s+" ") || prev.k == 'i' && slices.Contains([]string{"AND", "OR", "LIKE", "IN", "BETWEEN"}, strings.ToUpper(prev.s))
+	switch {
+	case cur.k == 'e' && infix && prev.s != "*":
+		fail(errVal("%sMissing right-hand side expression of infix operator", stmtPrefix))
+	case cur.k == 'e' && prev.s == "*":
+		fail(errVal("%sExpected FROM after SELECT list", stmtPrefix))
+	case cur.k == 'i' && slices.Contains([]string{"IS", "LIKE", "BETWEEN", "IN"}, strings.ToUpper(cur.s)):
+		fail(errVal("%sUnexpected operator", stmtPrefix))
+	case cur.k == 'i' && slices.Contains([]string{"ORDER", "FROM", "WHERE", "SELECT", "SET", "VALUE", "RETURNING", "REMOVE"}, strings.ToUpper(cur.s)):
+		fail(errVal("%sUnexpected keyword", stmtPrefix))
+	}
+	fail(errVal("%sUnexpected term", stmtPrefix))
 }
 
 // kw takes the keyword when it is next.
@@ -159,7 +184,7 @@ func (p *pp) callNext() bool {
 func (p *pp) ident() string {
 	t := p.cur()
 	if t.k != 'i' && t.k != 'q' {
-		p.bad()
+		p.bad("Expected identifier for simple path")
 	}
 	p.i++
 	return t.s
@@ -239,16 +264,18 @@ func (p *pp) value0() *Value {
 		p.pi++
 		return p.params[p.pi-1]
 	case p.pun("["):
-		l := []*Value{}
+		l, outer := []*Value{}, p.at
 		for !p.pun("]") {
 			if len(l) > 0 {
 				p.needPun(",")
 			}
+			p.at = fmt.Sprintf("%s[%d]", cmp.Or(outer, "root"), len(l))
 			l = append(l, p.value())
 		}
+		p.at = outer
 		return &Value{L: l}
 	case p.pun("{"):
-		m := map[string]*Value{}
+		m, outer := map[string]*Value{}, p.at
 		for !p.pun("}") {
 			if len(m) > 0 {
 				p.needPun(",")
@@ -259,8 +286,10 @@ func (p *pp) value0() *Value {
 			}
 			p.i++
 			p.needPun(":")
+			p.at = cmp.Or(outer, "root") + "." + k.s
 			m[k.s] = p.value()
 		}
+		p.at = outer
 		return &Value{M: m}
 	case p.pun("<<"):
 		var ss, ns []string
@@ -292,6 +321,9 @@ func (p *pp) value0() *Value {
 func (p *pp) num(s string) *Value {
 	n, err := canon(s)
 	if err != nil {
+		if isNumErr(err) && !strings.HasPrefix(core.AsError(err).Msg, "The parameter") { // a literal says where it sits
+			err = errVal("%s under %s", core.AsError(err).Msg, cmp.Or(p.at, "root"))
+		}
 		fail(err)
 	}
 	return &Value{N: &n}
@@ -413,7 +445,7 @@ func (p *pp) pred() *node {
 			n = &node{op: "or", args: []*node{{op: "attribute_not_exists", args: []*node{a}},
 				{op: "=", args: []*node{a, {op: "value", val: &Value{NULL: true}}}}}}
 		default:
-			p.bad()
+			p.bad("Expected type name")
 		}
 		if not {
 			n = &node{op: "not", args: []*node{n}}
@@ -512,7 +544,7 @@ func (p *pp) update() *stmt {
 		}
 	}
 	if len(st.acts) == 0 {
-		p.bad()
+		p.bad("Expected data manipulation")
 	}
 	var ps []path
 	for _, a := range st.acts {
@@ -567,7 +599,7 @@ func parseStmt(src string, params []*Value) (st *stmt, err error) {
 			p.bad()
 		}
 	default:
-		p.bad()
+		p.bad("Expected data manipulation")
 	}
 	if st.kind == "UPDATE" || st.kind == "DELETE" {
 		if p.kw("WHERE") {
@@ -583,7 +615,7 @@ func parseStmt(src string, params []*Value) (st *stmt, err error) {
 		}
 	}
 	if p.i < len(p.t) {
-		p.bad()
+		p.bad("Unexpected token after expression")
 	}
 	if p.pi != len(params) {
 		return nil, errParams
@@ -706,7 +738,7 @@ func (s *Service) executeStatement(c *core.Ctx, in *stmtReq) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]any{}
+	out := map[string]any{"Items": []Item{}}
 	var it Item
 	switch st.returning {
 	case "ALL OLD":
@@ -947,8 +979,11 @@ func (s *Service) executeTransaction(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range errs {
+	for i, e := range errs {
 		if e != nil {
+			if m := core.AsError(e).Msg; strings.HasPrefix(m, stmtPrefix) {
+				e = errVal("Validation failed in TransactStatements[%d]: %s", i, m)
+			}
 			return nil, e
 		}
 	}
@@ -989,7 +1024,7 @@ func (s *Service) executeTransaction(c *core.Ctx, in *struct {
 	}
 	s.mu.Unlock()
 	b, _ := json.Marshal(in.TransactStatements)
-	out, err := s.transact(c, ops, in.ClientRequestToken, b, in.ReturnConsumedCapacity)
+	out, err := s.transact(c, ops, in.ClientRequestToken, b, in.ReturnConsumedCapacity, false)
 	if err != nil || out != nil {
 		return out, err
 	}

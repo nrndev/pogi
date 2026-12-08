@@ -458,8 +458,25 @@ func (s *Service) store(key, dist, path string, res *response, ttl time.Duration
 // purge drops a distribution's cached responses whose path matches an
 // invalidation path; lock held.
 func (s *Service) purge(dist string, paths []string) {
+	var header string // the response header that carries cache tags, if the distribution names one
+	if d := s.st.Distributions[dist]; d != nil {
+		var c struct {
+			Name string `xml:"CacheTagConfig>HeaderName"`
+		}
+		if parse(d.Config, &c) == nil {
+			header = c.Name
+		}
+	}
 	for k, en := range s.cache {
-		if en.dist == dist && slices.ContainsFunc(paths, func(p string) bool { return glob(p, en.path) }) {
+		if en.dist != dist {
+			continue
+		}
+		if slices.ContainsFunc(paths, func(p string) bool {
+			if tag, ok := strings.CutPrefix(p, "#"); ok { // a cache tag: evicts what the origin tagged with it
+				return header != "" && slices.Contains(strings.Split(strings.ReplaceAll(strings.Join(en.res.header.Values(header), ","), " ", ""), ","), tag)
+			}
+			return glob(p, en.path)
+		}) {
 			delete(s.cache, k)
 		}
 	}
@@ -583,7 +600,10 @@ func (e *edge) call(o *origin, fwd params, req *http.Request) *response {
 	// ConnectionAttempts (default 3) tries for a request that can be repeated; a timeout is not repeated (floci #5242)
 	attempts := 1
 	if slices.Contains([]string{"GET", "HEAD", "OPTIONS"}, req.Method) {
-		attempts = cmp.Or(o.ConnectionAttempts, 3)
+		attempts = 3
+		if o.ConnectionAttempts != nil {
+			attempts = *o.ConnectionAttempts
+		}
 	}
 	for range attempts {
 		var r *http.Response

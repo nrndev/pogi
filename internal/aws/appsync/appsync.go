@@ -34,7 +34,10 @@ type Service struct {
 }
 
 type state struct {
-	APIs map[string]*API `json:"apis"` // by apiId
+	APIs   map[string]*API           `json:"apis"`             // by apiId
+	Events map[string]*EventAPI      `json:"events,omitempty"` // Event APIs, by apiId
+	Assocs map[string]*Assoc         `json:"assocs,omitempty"` // source API associations, by id
+	Intros map[string]*Introspection `json:"intros,omitempty"` // data source introspections, by id
 }
 
 // API is a GraphQL API and everything attached to it. Its nested values are
@@ -52,6 +55,8 @@ type API struct {
 	Sources   map[string]*DataSource `json:"sources"`
 	Functions map[string]*Function   `json:"functions"`
 	Resolvers map[string]*Resolver   `json:"resolvers"` // by Type.field
+	Cache     *apiCache              `json:"cache,omitempty"`
+	EnvVars   map[string]string      `json:"envVars,omitempty"`
 	parsed    *ast.Schema
 }
 
@@ -72,8 +77,8 @@ type apiConfig struct {
 	MergedApiExecutionRoleArn         string          `json:"mergedApiExecutionRoleArn,omitempty"`
 	OwnerContact                      string          `json:"ownerContact,omitempty"`
 	IntrospectionConfig               string          `json:"introspectionConfig,omitempty"`
-	QueryDepthLimit                   int             `json:"queryDepthLimit,omitempty"`
-	ResolverCountLimit                int             `json:"resolverCountLimit,omitempty"`
+	QueryDepthLimit                   int             `json:"queryDepthLimit"`
+	ResolverCountLimit                int             `json:"resolverCountLimit"`
 	EnhancedMetricsConfig             json.RawMessage `json:"enhancedMetricsConfig,omitempty"`
 }
 
@@ -182,7 +187,9 @@ func New(hub *core.Hub) *Service {
 	return s
 }
 
-func newState() state { return state{APIs: map[string]*API{}} }
+func newState() state {
+	return state{APIs: map[string]*API{}, Events: map[string]*EventAPI{}, Assocs: map[string]*Assoc{}, Intros: map[string]*Introspection{}}
+}
 
 func (s *Service) Info() core.Info {
 	return core.Info{Name: "appsync", Cloud: core.AWS, Title: "AppSync", Signing: []string{"appsync"}, Protocol: "rest-json", Match: dataPlane}
@@ -240,6 +247,9 @@ type handler func(r *http.Request, c *core.Ctx) (any, error)
 // raw is an output written as the HTTP payload (GetIntrospectionSchema).
 type raw []byte
 
+// noContent is an output answered 204 with no payload (tagging).
+type noContent struct{}
+
 // route serves one operation; handlers run under the service lock unless
 // free, and outputs are encoded under it too, since they alias the state.
 func (s *Service) route(pattern, op string, h handler, free ...bool) {
@@ -256,7 +266,8 @@ func (s *Service) route(pattern, op string, h handler, free ...bool) {
 		}
 		out, err := h(r, c)
 		body, isRaw := out.(raw)
-		if !isRaw && err == nil {
+		_, none := out.(noContent)
+		if !isRaw && !none && err == nil {
 			if out == nil {
 				out = struct{}{}
 			}
@@ -271,6 +282,10 @@ func (s *Service) route(pattern, op string, h handler, free ...bool) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("x-amzn-RequestId", c.RequestID)
+		if none {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		w.Write(body)
 	})
 }
@@ -282,6 +297,13 @@ func (s *Service) routes() {
 	s.route("GET "+api, "GetGraphqlApi", s.getAPI)
 	s.route("POST "+api, "UpdateGraphqlApi", s.updateAPI)
 	s.route("DELETE "+api, "DeleteGraphqlApi", s.deleteAPI)
+	s.route("PUT "+api+"/environmentVariables", "PutGraphqlApiEnvironmentVariables", s.putEnv)
+	s.route("GET "+api+"/environmentVariables", "GetGraphqlApiEnvironmentVariables", s.getEnv)
+	s.route("POST "+api+"/ApiCaches", "CreateApiCache", s.createCache)
+	s.route("GET "+api+"/ApiCaches", "GetApiCache", s.getCache)
+	s.route("DELETE "+api+"/ApiCaches", "DeleteApiCache", s.deleteCache)
+	s.route("POST "+api+"/ApiCaches/update", "UpdateApiCache", s.updateCache)
+	s.route("DELETE "+api+"/FlushCache", "FlushApiCache", s.flushCache)
 	s.route("POST "+api+"/apikeys", "CreateApiKey", s.createKey)
 	s.route("GET "+api+"/apikeys", "ListApiKeys", s.listKeys)
 	s.route("POST "+api+"/apikeys/{id}", "UpdateApiKey", s.updateKey)
@@ -291,6 +313,9 @@ func (s *Service) routes() {
 	s.route("GET "+api+"/schema", "GetIntrospectionSchema", s.introspectionSchema)
 	s.route("GET "+api+"/types", "ListTypes", s.listTypes)
 	s.route("GET "+api+"/types/{typeName}", "GetType", s.getType)
+	s.route("POST "+api+"/types", "CreateType", s.createType)
+	s.route("POST "+api+"/types/{typeName}", "UpdateType", s.updateType)
+	s.route("DELETE "+api+"/types/{typeName}", "DeleteType", s.deleteType)
 	s.route("POST "+api+"/datasources", "CreateDataSource", s.putSource(true))
 	s.route("POST "+api+"/datasources/{name}", "UpdateDataSource", s.putSource(false))
 	s.route("GET "+api+"/datasources", "ListDataSources", s.listSources)
@@ -307,6 +332,29 @@ func (s *Service) routes() {
 	s.route("GET "+api+"/types/{typeName}/resolvers", "ListResolvers", s.listResolvers)
 	s.route("GET "+api+"/types/{typeName}/resolvers/{fieldName}", "GetResolver", s.getResolver)
 	s.route("DELETE "+api+"/types/{typeName}/resolvers/{fieldName}", "DeleteResolver", s.deleteResolver)
+	const m, sa = "/v1/mergedApis/{apiId}/sourceApiAssociations", "/v1/sourceApis/{apiId}/mergedApiAssociations"
+	s.route("POST "+m, "AssociateSourceGraphqlApi", s.associate(true))
+	s.route("POST "+sa, "AssociateMergedGraphqlApi", s.associate(false))
+	s.route("GET "+m+"/{assocId}", "GetSourceApiAssociation", s.getAssoc(true))
+	s.route("POST "+m+"/{assocId}", "UpdateSourceApiAssociation", s.updateAssoc(true))
+	s.route("DELETE "+m+"/{assocId}", "DisassociateSourceGraphqlApi", s.disassociate(true))
+	s.route("DELETE "+sa+"/{assocId}", "DisassociateMergedGraphqlApi", s.disassociate(false))
+	s.route("POST "+m+"/{assocId}/merge", "StartSchemaMerge", s.startMerge)
+	s.route("GET "+m+"/{assocId}/types", "ListTypesByAssociation", s.listAssocTypes)
+	s.route("GET "+api+"/sourceApiAssociations", "ListSourceApiAssociations", s.listAssocs)
+	s.route("POST /v1/datasources/introspections", "StartDataSourceIntrospection", s.startIntrospection)
+	s.route("GET /v1/datasources/introspections/{id}", "GetDataSourceIntrospection", s.getIntrospection)
+	const ev = "/v2/apis/{apiId}"
+	s.route("POST /v2/apis", "CreateApi", s.createEventAPI)
+	s.route("GET /v2/apis", "ListApis", s.listEventAPIs)
+	s.route("GET "+ev, "GetApi", s.getEventAPI)
+	s.route("POST "+ev, "UpdateApi", s.updateEventAPI)
+	s.route("DELETE "+ev, "DeleteApi", s.deleteEventAPI)
+	s.route("POST "+ev+"/channelNamespaces", "CreateChannelNamespace", s.createNamespace)
+	s.route("GET "+ev+"/channelNamespaces", "ListChannelNamespaces", s.listNamespaces)
+	s.route("GET "+ev+"/channelNamespaces/{name}", "GetChannelNamespace", s.getNamespace)
+	s.route("POST "+ev+"/channelNamespaces/{name}", "UpdateChannelNamespace", s.updateNamespace)
+	s.route("DELETE "+ev+"/channelNamespaces/{name}", "DeleteChannelNamespace", s.deleteNamespace)
 	s.route("GET /v1/tags/{arn...}", "ListTagsForResource", s.listTags)
 	s.route("POST /v1/tags/{arn...}", "TagResource", s.tagResource)
 	s.route("DELETE /v1/tags/{arn...}", "UntagResource", s.untagResource)
@@ -334,8 +382,8 @@ func notFound(format string, a ...any) error {
 	return core.Errorf(404, "NotFoundException", format, a...)
 }
 
-// newID is an AppSync-style id: 26 lowercase letters and digits.
-func newID() string { return strings.ToLower(core.RandString(26, core.UpperNum)) }
+// newID is an AppSync-style id: 26 lowercase base32 characters.
+func newID() string { return core.RandString(26, "abcdefghijklmnopqrstuvwxyz234567") }
 
 // api finds the API of the request's apiId in the caller's account and region; lock held.
 func (s *Service) api(r *http.Request, c *core.Ctx) (*API, error) {
@@ -343,7 +391,7 @@ func (s *Service) api(r *http.Request, c *core.Ctx) (*API, error) {
 	if a := s.st.APIs[id]; a != nil && a.Account == c.Account && a.Region == c.Region {
 		return a, nil
 	}
-	return nil, notFound("GraphQL API %s not found.", id)
+	return nil, notFound("API not found.")
 }
 
 func (a *API) arn(resource string) string {
@@ -356,6 +404,16 @@ func (a *API) schema() *ast.Schema {
 		a.parsed, _ = loadSchema(a.SDL)
 	}
 	return a.parsed
+}
+
+// maxResults refuses a maxResults outside 1 to 25, as the list calls of the control plane do.
+func maxResults(r *http.Request) error {
+	if v := r.URL.Query().Get("maxResults"); v != "" {
+		if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 25 {
+			return badRequest("maxResults must be greater than 0 and less than or equal to 25.")
+		}
+	}
+	return nil
 }
 
 // page cuts sorted keys at nextToken (the last key returned) to maxResults.
@@ -404,6 +462,12 @@ func (cfg *apiConfig) check() error {
 	if cfg.Name == "" {
 		return badRequest("name is required.")
 	}
+	if err := cfg.checkOIDC(); err != nil {
+		return err
+	}
+	if err := cfg.checkLimits(); err != nil {
+		return err
+	}
 	for _, p := range cfg.providers() {
 		switch {
 		case !slices.Contains(authTypes, p.AuthenticationType):
@@ -427,12 +491,37 @@ type apiView struct {
 	ApiId string            `json:"apiId"`
 	Arn   string            `json:"arn"`
 	Uris  map[string]string `json:"uris"`
-	Tags  map[string]string `json:"tags,omitempty"`
+	Dns   map[string]string `json:"dns"`
+	Tags  map[string]string `json:"tags"`
 	Owner string            `json:"owner"`
 }
 
-func (a *API) view(host string) apiView {
-	return apiView{apiConfig: a.Config, ApiId: a.ID, Arn: a.arn(""), Uris: uris(host, a.ID), Tags: a.Tags, Owner: a.Account}
+// view is the GraphqlApi shape AWS returns: unset fields show as null and
+// the limits as 0, never missing.
+func (a *API) view(host string) map[string]any {
+	tags := a.Tags
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	v := apiView{apiConfig: a.Config, ApiId: a.ID, Arn: a.arn(""), Uris: uris(host, a.ID), Dns: dnsNames(host, a.ID, "GRAPHQL"), Tags: tags, Owner: a.Account}
+	b, _ := json.Marshal(v)
+	out := map[string]any{}
+	for _, k := range []string{"logConfig", "userPoolConfig", "openIDConnectConfig", "additionalAuthenticationProviders", "wafWebAclArn",
+		"lambdaAuthorizerConfig", "mergedApiExecutionRoleArn", "ownerContact", "enhancedMetricsConfig"} {
+		out[k] = nil
+	}
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+// dnsNames are the host names of an API for a client that reached pogi at host (no scheme, no
+// path); key is GRAPHQL or HTTP.
+func dnsNames(host, id, key string) map[string]string {
+	port := ""
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.Contains(host[i:], "]") {
+		port = host[i:]
+	}
+	return map[string]string{key: id + ".appsync-api.localhost" + port, "REALTIME": id + ".appsync-realtime-api.localhost" + port}
 }
 
 // uris are the endpoints of an API for a client that reached pogi at host.
@@ -441,8 +530,8 @@ func uris(host, id string) map[string]string {
 	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.Contains(host[i:], "]") {
 		port = host[i:]
 	}
-	return map[string]string{"GRAPHQL": "http://" + id + ".appsync-api.localhost" + port + "/graphql",
-		"REALTIME": "ws://" + id + ".appsync-realtime-api.localhost" + port + "/graphql"}
+	return map[string]string{"GRAPHQL": "https://" + id + ".appsync-api.localhost" + port + "/graphql",
+		"REALTIME": "wss://" + id + ".appsync-realtime-api.localhost" + port + "/graphql"}
 }
 
 func (s *Service) createAPI(r *http.Request, c *core.Ctx) (any, error) {
@@ -455,6 +544,15 @@ func (s *Service) createAPI(r *http.Request, c *core.Ctx) (any, error) {
 	}
 	if err := in.check(); err != nil {
 		return nil, err
+	}
+	n := 0
+	for _, o := range s.st.APIs {
+		if o.Account == c.Account && o.Region == c.Region {
+			n++
+		}
+	}
+	if n >= maxAPIs {
+		return nil, core.Errorf(400, "ApiLimitExceededException", "The service limit for number of GraphQL APIs has been reached.")
 	}
 	a := &API{ID: newID(), Account: c.Account, Region: c.Region, Config: in.apiConfig, Tags: in.Tags, Keys: map[string]*APIKey{},
 		Sources: map[string]*DataSource{}, Functions: map[string]*Function{}, Resolvers: map[string]*Resolver{}}
@@ -471,13 +569,26 @@ func (s *Service) getAPI(r *http.Request, c *core.Ctx) (any, error) {
 }
 
 func (s *Service) listAPIs(r *http.Request, c *core.Ctx) (any, error) {
+	q := r.URL.Query()
+	if t := q.Get("apiType"); t != "" && t != "GRAPHQL" && t != "MERGED" {
+		return nil, badRequest("Invalid api type filter input.")
+	}
+	if o := q.Get("owner"); o != "" && o != "CURRENT_ACCOUNT" && o != "OTHER_ACCOUNTS" {
+		return nil, badRequest("Invalid owner input.")
+	}
 	var ids []string
 	for id, a := range s.st.APIs {
-		if a.Account == c.Account && a.Region == c.Region {
+		if a.Account == c.Account && a.Region == c.Region && (q.Get("apiType") == "" || a.Config.ApiType == q.Get("apiType")) && q.Get("owner") != "OTHER_ACCOUNTS" {
 			ids = append(ids, id)
 		}
 	}
 	slices.Sort(ids)
+	if err := maxResults(r); err != nil {
+		return nil, err
+	}
+	if t := q.Get("nextToken"); t != "" && !slices.Contains(ids, t) {
+		return nil, badRequest("Invalid pagination token given.")
+	}
 	ids, next := page(r, ids)
 	out := []any{}
 	for _, id := range ids {
@@ -501,7 +612,9 @@ func (s *Service) updateAPI(r *http.Request, c *core.Ctx) (any, error) {
 		return nil, err
 	}
 	a.Config = in
-	return map[string]any{"graphqlApi": a.view(c.Host)}, nil
+	v := a.view(c.Host)
+	v["dns"] = nil // AWS leaves dns out of the answer to an update
+	return map[string]any{"graphqlApi": v}, nil
 }
 
 func (s *Service) deleteAPI(r *http.Request, c *core.Ctx) (any, error) {
@@ -509,11 +622,45 @@ func (s *Service) deleteAPI(r *http.Request, c *core.Ctx) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	for id, as := range s.st.Assocs {
+		if as.SourceID == a.ID {
+			return nil, badRequest("API can not be deleted as it is associated to a Merged API")
+		}
+		if as.MergedID == a.ID {
+			delete(s.st.Assocs, id)
+		}
+	}
 	delete(s.st.APIs, a.ID)
 	return nil, nil
 }
 
 // ---- API keys ----
+
+// invalidID is how ListApiKeys and GetIntrospectionSchema word an unknown API id: AWS answers
+// them 400 "Invalid API ID", not 404.
+func invalidID(r *http.Request, err error) error {
+	if core.AsError(err).Status == 404 {
+		return badRequest("Invalid API ID %s", r.PathValue("apiId"))
+	}
+	return err
+}
+
+// keys finds the API keys of the request's apiId: a GraphQL API's or an Event API's.
+func (s *Service) keys(r *http.Request, c *core.Ctx) (map[string]*APIKey, error) {
+	id := r.PathValue("apiId")
+	if a := s.graphqlAPI(c, id); a != nil {
+		return a.Keys, nil
+	}
+	if e := s.st.Events[id]; e != nil && e.Account == c.Account && e.Region == c.Region {
+		if e.Keys == nil {
+			e.Keys = map[string]*APIKey{}
+		}
+		return e.Keys, nil
+	}
+	return nil, notFound("API not found.")
+}
+
+const maxKeys, maxAPIs = 50, 50
 
 // expiry checks an expiry (default: 7 days) against AppSync's 1 to 365 day
 // window and rounds it down to the hour, as AppSync does.
@@ -523,15 +670,15 @@ func expiry(e int64) (int64, error) {
 	case e == 0:
 		e = now + 7*86400
 	case e < now+86400-3600: // an hour of grace: clients round down to the hour too
-		return 0, core.Errorf(400, "ApiKeyValidityOutOfBoundsException", "API key must be valid for a minimum of 1 day.")
+		return 0, core.Errorf(400, "ApiKeyValidityOutOfBoundsException", "API key must be valid for a minimum of 1 days.")
 	case e > now+365*86400:
-		return 0, core.Errorf(400, "ApiKeyValidityOutOfBoundsException", "API key must be valid for a maximum of 365 days.")
+		return 0, core.Errorf(400, "ApiKeyValidityOutOfBoundsException", "API key can be valid for a maximum of 365 days.")
 	}
 	return e / 3600 * 3600, nil
 }
 
 func (s *Service) createKey(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.api(r, c)
+	keys, err := s.keys(r, c)
 	if err != nil {
 		return nil, err
 	}
@@ -546,19 +693,22 @@ func (s *Service) createKey(r *http.Request, c *core.Ctx) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(keys) >= maxKeys {
+		return nil, core.Errorf(400, "ApiKeyLimitExceededException", "API key limit (%d) exceeded.", len(keys))
+	}
 	k := &APIKey{ID: "da2-" + newID(), Description: in.Description, Expires: exp, Deletes: exp + 60*86400}
-	a.Keys[k.ID] = k
+	keys[k.ID] = k
 	return map[string]any{"apiKey": k}, nil
 }
 
 func (s *Service) listKeys(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.api(r, c)
+	keys, err := s.keys(r, c)
 	if err != nil {
-		return nil, err
+		return nil, invalidID(r, err)
 	}
 	now := time.Now().Unix()
 	var ids []string
-	for id, k := range a.Keys {
+	for id, k := range keys {
 		if k.Deletes > now {
 			ids = append(ids, id)
 		}
@@ -567,19 +717,22 @@ func (s *Service) listKeys(r *http.Request, c *core.Ctx) (any, error) {
 	ids, next := page(r, ids)
 	out := []any{}
 	for _, id := range ids {
-		out = append(out, a.Keys[id])
+		out = append(out, keys[id])
 	}
 	return listOut("apiKeys", out, next), nil
 }
 
 func (s *Service) updateKey(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.api(r, c)
+	keys, err := s.keys(r, c)
 	if err != nil {
 		return nil, err
 	}
-	old := a.Keys[r.PathValue("id")]
+	if !strings.HasPrefix(r.PathValue("id"), "da2-") {
+		return nil, badRequest("Unsupported API key version.")
+	}
+	old := keys[r.PathValue("id")]
 	if old == nil {
-		return nil, notFound("API key %s not found.", r.PathValue("id"))
+		return nil, notFound("API key not found: %s", r.PathValue("id"))
 	}
 	var in struct {
 		Description *string `json:"description"`
@@ -598,19 +751,19 @@ func (s *Service) updateKey(r *http.Request, c *core.Ctx) (any, error) {
 		}
 		k.Deletes = k.Expires + 60*86400
 	}
-	a.Keys[k.ID] = &k
+	keys[k.ID] = &k
 	return map[string]any{"apiKey": &k}, nil
 }
 
 func (s *Service) deleteKey(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.api(r, c)
+	keys, err := s.keys(r, c)
 	if err != nil {
 		return nil, err
 	}
-	if a.Keys[r.PathValue("id")] == nil {
-		return nil, notFound("API key %s not found.", r.PathValue("id"))
+	if keys[r.PathValue("id")] == nil {
+		return nil, notFound("API key not found: %s", r.PathValue("id"))
 	}
-	delete(a.Keys, r.PathValue("id"))
+	delete(keys, r.PathValue("id"))
 	return nil, nil
 }
 
@@ -661,7 +814,7 @@ func userTypes(sch *ast.Schema) []*ast.Definition {
 func (s *Service) introspectionSchema(r *http.Request, c *core.Ctx) (any, error) {
 	a, err := s.api(r, c)
 	if err != nil {
-		return nil, err
+		return nil, invalidID(r, err)
 	}
 	sch := a.schema()
 	if sch == nil {
@@ -673,70 +826,6 @@ func (s *Service) introspectionSchema(r *http.Request, c *core.Ctx) (any, error)
 	var b strings.Builder
 	formatter.NewFormatter(&b, formatter.WithIndent("  ")).FormatSchema(sch)
 	return raw(b.String()), nil
-}
-
-// typeView renders one type as SDL or as its introspection JSON.
-func (a *API) typeView(d *ast.Definition, format string) map[string]any {
-	def := ""
-	if format == "JSON" {
-		def = toJSON(introspectType(a.parsed, d))
-	} else {
-		var b strings.Builder
-		formatter.NewFormatter(&b, formatter.WithIndent("  ")).(interface{ FormatDefinition(*ast.Definition, bool) }).FormatDefinition(d, false)
-		def = strings.TrimSpace(b.String())
-	}
-	return map[string]any{"name": d.Name, "description": d.Description, "arn": a.arn("/types/" + d.Name), "definition": def, "format": format}
-}
-
-func typeFormat(r *http.Request) (string, error) {
-	f := r.URL.Query().Get("format")
-	if f != "SDL" && f != "JSON" {
-		return "", badRequest("format must be SDL or JSON.")
-	}
-	return f, nil
-}
-
-func (s *Service) listTypes(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.api(r, c)
-	if err != nil {
-		return nil, err
-	}
-	format, err := typeFormat(r)
-	if err != nil {
-		return nil, err
-	}
-	out := []any{}
-	if sch := a.schema(); sch != nil {
-		var names []string
-		for _, d := range userTypes(sch) {
-			names = append(names, d.Name)
-		}
-		names, next := page(r, names)
-		for _, n := range names {
-			out = append(out, a.typeView(sch.Types[n], format))
-		}
-		return listOut("types", out, next), nil
-	}
-	return listOut("types", out, ""), nil
-}
-
-func (s *Service) getType(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.api(r, c)
-	if err != nil {
-		return nil, err
-	}
-	format, err := typeFormat(r)
-	if err != nil {
-		return nil, err
-	}
-	var d *ast.Definition
-	if sch := a.schema(); sch != nil {
-		d = sch.Types[r.PathValue("typeName")]
-	}
-	if d == nil || d.BuiltIn {
-		return nil, notFound("Type %s not found.", r.PathValue("typeName"))
-	}
-	return map[string]any{"type": a.typeView(d, format)}, nil
 }
 
 // ---- data sources ----
@@ -756,9 +845,24 @@ var (
 	}
 )
 
+// sources finds the data sources of the request's apiId: a GraphQL API's or an Event API's.
+func (s *Service) sources(r *http.Request, c *core.Ctx) (map[string]*DataSource, error) {
+	id := r.PathValue("apiId")
+	if a := s.graphqlAPI(c, id); a != nil {
+		return a.Sources, nil
+	}
+	if e := s.st.Events[id]; e != nil && e.Account == c.Account && e.Region == c.Region {
+		if e.Sources == nil {
+			e.Sources = map[string]*DataSource{}
+		}
+		return e.Sources, nil
+	}
+	return nil, notFound("API not found.")
+}
+
 func (s *Service) putSource(create bool) handler {
 	return func(r *http.Request, c *core.Ctx) (any, error) {
-		a, err := s.api(r, c)
+		src, err := s.sources(r, c)
 		if err != nil {
 			return nil, err
 		}
@@ -769,59 +873,63 @@ func (s *Service) putSource(create bool) handler {
 		if !create {
 			d.Name = r.PathValue("name")
 		}
-		cfg := sourceTypes[d.Type]
+		if create && d.Name == "" {
+			return nil, badRequest("Data source name not specified.")
+		}
+		if err := checkSource(&d, create); err != nil {
+			return nil, err
+		}
 		switch {
 		case !resourceName.MatchString(d.Name):
 			return nil, badRequest("Invalid data source name %q.", d.Name)
-		case cfg == nil:
-			return nil, badRequest("Invalid data source type %q.", d.Type)
-		case len(cfg(&d)) == 0:
-			return nil, badRequest("A data source of type %s needs its configuration.", d.Type)
-		case create && a.Sources[d.Name] != nil:
+		case create && src[d.Name] != nil:
 			return nil, badRequest("Data source with name %s already exists.", d.Name)
-		case !create && a.Sources[d.Name] == nil:
-			return nil, notFound("Data source %s not found.", d.Name)
+		case !create && src[d.Name] == nil:
+			return nil, notFound("Data source %s not found", d.Name)
 		}
-		d.DataSourceArn = a.arn("/datasources/" + d.Name)
-		a.Sources[d.Name] = &d
-		return map[string]any{"dataSource": &d}, nil
+		d.DataSourceArn = core.ARN("appsync", c.Region, c.Account, "apis/"+r.PathValue("apiId")+"/datasources/"+d.Name)
+		src[d.Name] = &d
+		return map[string]any{"dataSource": sourceView(&d)}, nil
 	}
 }
 
 func (s *Service) getSource(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.api(r, c)
+	src, err := s.sources(r, c)
 	if err != nil {
 		return nil, err
 	}
-	d := a.Sources[r.PathValue("name")]
+	d := src[r.PathValue("name")]
 	if d == nil {
-		return nil, notFound("Data source %s not found.", r.PathValue("name"))
+		return nil, notFound("Data source %s not found", r.PathValue("name"))
 	}
-	return map[string]any{"dataSource": d}, nil
+	return map[string]any{"dataSource": sourceView(d)}, nil
 }
 
 func (s *Service) listSources(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.api(r, c)
+	src, err := s.sources(r, c)
 	if err != nil {
 		return nil, err
 	}
-	names, next := page(r, core.SortedKeys(a.Sources))
+	if err := maxResults(r); err != nil {
+		return nil, err
+	}
+	names, next := page(r, core.SortedKeys(src))
 	out := []any{}
 	for _, n := range names {
-		out = append(out, a.Sources[n])
+		out = append(out, sourceView(src[n]))
 	}
 	return listOut("dataSources", out, next), nil
 }
 
 func (s *Service) deleteSource(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.api(r, c)
+	src, err := s.sources(r, c)
 	if err != nil {
 		return nil, err
 	}
-	if a.Sources[r.PathValue("name")] == nil {
-		return nil, notFound("Data source %s not found.", r.PathValue("name"))
+	if src[r.PathValue("name")] == nil {
+		return nil, notFound("Data source %s not found", r.PathValue("name"))
 	}
-	delete(a.Sources, r.PathValue("name"))
+	delete(src, r.PathValue("name"))
 	return nil, nil
 }
 
@@ -831,7 +939,7 @@ func (s *Service) deleteSource(r *http.Request, c *core.Ctx) (any, error) {
 func checkCode(rt *runtime, code string) error {
 	if !rt.js() {
 		if rt != nil {
-			return badRequest("Unsupported runtime %q.", rt.Name)
+			return badRequest("The provided runtime is not supported.")
 		}
 		return nil
 	}
@@ -852,19 +960,27 @@ func (s *Service) putFunction(create bool) handler {
 			return nil, err
 		}
 		f.FunctionId = r.PathValue("functionId")
+		if !create {
+			if err := checkFunctionID(f.FunctionId); err != nil {
+				return nil, err
+			}
+		}
 		switch {
 		case create:
 			f.FunctionId = newID()
 		case a.Functions[f.FunctionId] == nil:
-			return nil, notFound("Function %s not found.", f.FunctionId)
+			return nil, notFound("function id %s not found", f.FunctionId)
 		}
 		if !resourceName.MatchString(f.Name) {
 			return nil, badRequest("Invalid function name %q.", f.Name)
 		}
 		if a.Sources[f.DataSourceName] == nil {
-			return nil, notFound("Data source %s not found.", f.DataSourceName)
+			return nil, notFound("Data source %s not found", f.DataSourceName)
 		}
 		if err := checkCode(f.Runtime, f.Code); err != nil {
+			return nil, err
+		}
+		if err := checkBatching(c, a.Sources[f.DataSourceName], f.MaxBatchSize, f.SyncConfig, nil, "", "", false); err != nil {
 			return nil, err
 		}
 		if !f.Runtime.js() {
@@ -872,7 +988,7 @@ func (s *Service) putFunction(create bool) handler {
 		}
 		f.FunctionArn = a.arn("/functions/" + f.FunctionId)
 		a.Functions[f.FunctionId] = &f
-		return map[string]any{"functionConfiguration": &f}, nil
+		return map[string]any{"functionConfiguration": functionView(&f)}, nil
 	}
 }
 
@@ -881,11 +997,14 @@ func (s *Service) getFunction(r *http.Request, c *core.Ctx) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkFunctionID(r.PathValue("functionId")); err != nil {
+		return nil, err
+	}
 	f := a.Functions[r.PathValue("functionId")]
 	if f == nil {
-		return nil, notFound("Function %s not found.", r.PathValue("functionId"))
+		return nil, notFound("function id %s not found", r.PathValue("functionId"))
 	}
-	return map[string]any{"functionConfiguration": f}, nil
+	return map[string]any{"functionConfiguration": functionView(f)}, nil
 }
 
 func (s *Service) listFunctions(r *http.Request, c *core.Ctx) (any, error) {
@@ -896,7 +1015,7 @@ func (s *Service) listFunctions(r *http.Request, c *core.Ctx) (any, error) {
 	ids, next := page(r, core.SortedKeys(a.Functions))
 	out := []any{}
 	for _, id := range ids {
-		out = append(out, a.Functions[id])
+		out = append(out, functionView(a.Functions[id]))
 	}
 	return listOut("functions", out, next), nil
 }
@@ -909,7 +1028,7 @@ func (s *Service) deleteFunction(r *http.Request, c *core.Ctx) (any, error) {
 	}
 	id := r.PathValue("functionId")
 	if a.Functions[id] == nil {
-		return nil, notFound("Function %s not found.", id)
+		return nil, notFound("function id %s not found", id)
 	}
 	for _, k := range core.SortedKeys(a.Resolvers) {
 		if p := a.Resolvers[k].PipelineConfig; p != nil && slices.Contains(p.Functions, id) {
@@ -941,9 +1060,9 @@ func (s *Service) putResolver(create bool) handler {
 		case !create && a.Resolvers[k] == nil:
 			return nil, notFound("No resolver found.")
 		}
-		if sch := a.schema(); sch != nil {
-			if t := sch.Types[res.TypeName]; t == nil {
-				return nil, notFound("Type %s not found.", res.TypeName)
+		if a.SDL != "" {
+			if t := a.typeDef(res.TypeName); t == nil {
+				return nil, notFound("Type not found.")
 			} else if t.Fields.ForName(res.FieldName) == nil {
 				return nil, badRequest("No field named %s found on type %s.", res.FieldName, res.TypeName)
 			}
@@ -955,18 +1074,21 @@ func (s *Service) putResolver(create bool) handler {
 			}
 			for _, id := range res.PipelineConfig.Functions {
 				if a.Functions[id] == nil {
-					return nil, notFound("Function %s not found.", id)
+					return nil, notFound("function id %s not found", id)
 				}
 			}
 		} else if a.Sources[res.DataSourceName] == nil {
-			return nil, notFound("Data source %s not found.", res.DataSourceName)
+			return nil, notFound("Data source %s not found", res.DataSourceName)
 		}
 		if err := checkCode(res.Runtime, res.Code); err != nil {
 			return nil, err
 		}
+		if err := checkBatching(c, a.Sources[res.DataSourceName], res.MaxBatchSize, res.SyncConfig, res.CachingConfig, res.MetricsConfig, res.Kind, true); err != nil {
+			return nil, err
+		}
 		res.ResolverArn = a.arn("/types/" + res.TypeName + "/resolvers/" + res.FieldName)
 		a.Resolvers[k] = &res
-		return map[string]any{"resolver": &res}, nil
+		return map[string]any{"resolver": resolverView(&res)}, nil
 	}
 }
 
@@ -979,7 +1101,7 @@ func (s *Service) getResolver(r *http.Request, c *core.Ctx) (any, error) {
 	if res == nil {
 		return nil, notFound("No resolver found.")
 	}
-	return map[string]any{"resolver": res}, nil
+	return map[string]any{"resolver": resolverView(res)}, nil
 }
 
 // listResolvers lists the resolvers of a type, or of a function.
@@ -999,7 +1121,7 @@ func (s *Service) listResolvers(r *http.Request, c *core.Ctx) (any, error) {
 	keys, next := page(r, keys)
 	out := []any{}
 	for _, k := range keys {
-		out = append(out, a.Resolvers[k])
+		out = append(out, resolverView(a.Resolvers[k]))
 	}
 	return listOut("resolvers", out, next), nil
 }
@@ -1011,6 +1133,9 @@ func (s *Service) deleteResolver(r *http.Request, c *core.Ctx) (any, error) {
 	}
 	k := r.PathValue("typeName") + "." + r.PathValue("fieldName")
 	if a.Resolvers[k] == nil {
+		if a.SDL != "" && a.typeDef(r.PathValue("typeName")) == nil {
+			return nil, notFound("Type not found.")
+		}
 		return nil, notFound("No resolver found.")
 	}
 	delete(a.Resolvers, k)
@@ -1019,32 +1144,24 @@ func (s *Service) deleteResolver(r *http.Request, c *core.Ctx) (any, error) {
 
 // ---- tags ----
 
-func (s *Service) tagged(r *http.Request) (*API, error) {
-	arn := r.PathValue("arn")
-	for _, a := range s.st.APIs {
-		if a.arn("") == arn {
-			return a, nil
-		}
-	}
-	return nil, notFound("Resource %s not found.", arn)
-}
-
 func (s *Service) listTags(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.tagged(r)
-	if err != nil {
-		return nil, err
+	get, _, ok := s.tagTarget(r.PathValue("arn"))
+	if !ok {
+		if !arnOK(r.PathValue("arn")) {
+			return nil, badRequest("Invalid input resource arn")
+		}
+		return nil, notFound("Resource was not found")
 	}
-	tags := a.Tags
-	if tags == nil {
-		tags = map[string]string{}
-	}
-	return map[string]any{"tags": tags}, nil
+	return map[string]any{"tags": tagsOrEmpty(get())}, nil
 }
 
 func (s *Service) tagResource(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.tagged(r)
-	if err != nil {
-		return nil, err
+	get, set, ok := s.tagTarget(r.PathValue("arn"))
+	if !ok {
+		if !arnOK(r.PathValue("arn")) {
+			return nil, badRequest("Invalid input resource arn")
+		}
+		return nil, notFound("Resource was not found")
 	}
 	var in struct {
 		Tags map[string]string `json:"tags"`
@@ -1052,26 +1169,38 @@ func (s *Service) tagResource(r *http.Request, c *core.Ctx) (any, error) {
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	tags := maps.Clone(a.Tags)
+	if len(in.Tags) == 0 {
+		return nil, validation("Value null at 'tags' failed to satisfy constraint: Member must not be null")
+	}
+	tags := maps.Clone(get())
 	if tags == nil {
 		tags = map[string]string{}
 	}
 	maps.Copy(tags, in.Tags)
-	a.Tags = tags
-	return nil, nil
+	if err := checkTags(in.Tags); err != nil {
+		return nil, err
+	}
+	if len(tags) > 50 {
+		return nil, badRequest("The resultant tag set must not have more than 50 user tags.")
+	}
+	set(tags)
+	return noContent{}, nil
 }
 
 func (s *Service) untagResource(r *http.Request, c *core.Ctx) (any, error) {
-	a, err := s.tagged(r)
-	if err != nil {
-		return nil, err
+	get, set, ok := s.tagTarget(r.PathValue("arn"))
+	if !ok {
+		if !arnOK(r.PathValue("arn")) {
+			return nil, badRequest("Invalid input resource arn")
+		}
+		return nil, notFound("Resource was not found")
 	}
-	tags := maps.Clone(a.Tags)
+	tags := maps.Clone(get())
 	for _, k := range r.URL.Query()["tagKeys"] {
 		delete(tags, k)
 	}
-	a.Tags = tags
-	return nil, nil
+	set(tags)
+	return noContent{}, nil
 }
 
 // ---- console ----

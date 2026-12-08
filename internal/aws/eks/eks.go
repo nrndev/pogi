@@ -293,10 +293,8 @@ func (s *Service) boot(key string, cl *cluster, restart bool) {
 	if u, err := url.Parse(s.hub.URL); err == nil && u.Port() != "" {
 		port = u.Port()
 	}
-	// ponytail: an engine without a VM (Linux) cannot reach pogi on 127.0.0.1; kubectl
-	// then gets Unauthorized until pogi listens where the container can reach it.
 	k := &K3s{Name: cl.Container, Image: "rancher/k3s:" + k3sTags[str(cl.Doc["version"])], Service: "eks", Resource: str(cl.Doc["name"]),
-		Token: cl.Token, Webhook: "http://" + d.HostAddr() + ":" + port + "/_aws/eks/authn/" + key,
+		Token: cl.Token, Webhook: "/_aws/eks/authn/" + key, Port: port,
 		Args: []string{"--service-cidr=" + str(object(cl.Doc["kubernetesNetworkConfig"])["serviceIpv4Cidr"])}}
 	k.Watch, k.OnExit = s.ctx, func(note string) {
 		s.mu.Lock()

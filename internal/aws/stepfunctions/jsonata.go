@@ -1362,13 +1362,13 @@ func order(op string, l, r any) (any, error) {
 	case float64:
 		b, ok := r.(float64)
 		if !ok {
-			return nil, jfail("T2009", "The values either side of the operator %s must be of the same data type", op)
+			return nil, jfail("T2009", "The values %s and %s either side of operator %s must be of the same data type", jsonString(l, false), jsonString(r, false), op)
 		}
 		c = cmpFloat(a, b)
 	case string:
 		b, ok := r.(string)
 		if !ok {
-			return nil, jfail("T2009", "The values either side of the operator %s must be of the same data type", op)
+			return nil, jfail("T2009", "The values %s and %s either side of operator %s must be of the same data type", jsonString(l, false), jsonString(r, false), op)
 		}
 		c = strings.Compare(a, b)
 	default:
@@ -1495,7 +1495,7 @@ func (x *jx) apply(fn any, args []any, ctx any) (any, error) {
 			args = append([]any{ctx}, args...)
 		}
 		if len(args) < f.min || f.max >= 0 && len(args) > f.max {
-			return nil, jfail("T0410", "Argument %d of function %s does not match function signature", min(len(args), f.min)+1, f.name)
+			return nil, jfail("T0410", "Argument %d of function \"%s\" does not match function signature", min(len(args), f.min)+1, f.name)
 		}
 		return f.fn(x, args)
 	}

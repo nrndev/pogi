@@ -87,6 +87,7 @@ type shape struct {
 	Min             *float64        `json:"min"`
 	Max             *float64        `json:"max"`
 	Pattern         string          `json:"pattern"`
+	Sensitive       bool            `json:"sensitive"` // AWS leaves its value out of a validation message
 	Payload         string          `json:"payload"`
 	TimestampFormat string          `json:"timestampFormat"`
 	Exception       bool            `json:"exception"`

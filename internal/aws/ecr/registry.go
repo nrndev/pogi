@@ -580,7 +580,7 @@ func (s *Service) open() (func(), error) {
 	if err := d.RemoveLeftover(s.ctx, name); err != nil { // another pogi's forwarder holds the port
 		return nil, err
 	}
-	id, err := d.Run(s.ctx, &docker.Container{Name: name, Image: "alpine/socat", Service: "ecr", Resource: port, Ports: map[int]int{4510: s.hub.Cfg.ECRPort},
+	id, err := d.Run(s.ctx, &docker.Container{Name: name, Image: socat, Service: "ecr", Resource: port, Ports: map[int]int{4510: s.hub.Cfg.ECRPort},
 		Cmd: []string{"tcp-listen:4510,fork,reuseaddr", "tcp-connect:" + d.HostAddr() + ":" + u.Port()}})
 	if err != nil {
 		return nil, err
@@ -604,3 +604,5 @@ func (s *Service) Close() error {
 	}
 	return os.RemoveAll(filepath.Join(s.dir, "uploads"))
 }
+
+var socat = docker.RegisterImage("ecr", "alpine/socat")

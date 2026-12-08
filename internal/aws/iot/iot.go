@@ -22,12 +22,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"log/slog"
 	"maps"
 	"math/big"
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -66,6 +68,7 @@ type state struct {
 	Rules    map[string]*Rule             `json:"rules"`    // account/region/name
 	Shadows  map[string]*Shadow           `json:"shadows"`  // account/thing/shadow name ("" is the classic shadow)
 	Tags     map[string]map[string]string `json:"tags"`     // ARN → tags
+	Docs     map[string]*Doc              `json:"docs"`     // kind/account/region/name, see docs.go
 	CA       []byte                       `json:"ca,omitempty"`
 	CAKey    []byte                       `json:"caKey,omitempty"`
 }
@@ -75,7 +78,7 @@ type Thing struct {
 	ThingName     string            `json:"thingName"`
 	ThingId       string            `json:"thingId"`
 	ThingArn      string            `json:"thingArn"`
-	ThingTypeName string            `json:"thingTypeName,omitempty"`
+	ThingTypeName nstr              `json:"thingTypeName"`
 	Attributes    map[string]string `json:"attributes"`
 	Version       int64             `json:"version"`
 	Principals    []Principal       `json:"principals,omitempty"`
@@ -88,6 +91,16 @@ type Principal struct {
 	ThingPrincipalType string `json:"thingPrincipalType"`
 }
 
+// nstr is a string that JSON writes as null when empty, as AWS does for an unset thingTypeName.
+type nstr string
+
+func (n nstr) MarshalJSON() ([]byte, error) {
+	if n == "" {
+		return []byte("null"), nil
+	}
+	return json.Marshal(string(n))
+}
+
 func (t *Thing) has(principal string) bool {
 	return slices.ContainsFunc(t.Principals, func(p Principal) bool { return p.Principal == principal })
 }
@@ -95,12 +108,12 @@ func (t *Thing) has(principal string) bool {
 // ThingType is a thing type (API shape).
 type ThingType struct {
 	ThingTypeName       string          `json:"thingTypeName"`
-	ThingTypeId         string          `json:"thingTypeId"`
+	ThingTypeId         string          `json:"thingTypeId,omitempty"` // left out of the list
 	ThingTypeArn        string          `json:"thingTypeArn"`
 	ThingTypeProperties json.RawMessage `json:"thingTypeProperties,omitempty"`
 	ThingTypeMetadata   struct {
 		Deprecated      bool       `json:"deprecated"`
-		DeprecationDate *core.Time `json:"deprecationDate,omitempty"`
+		DeprecationDate *core.Time `json:"deprecationDate"`
 		CreationDate    core.Time  `json:"creationDate"`
 	} `json:"thingTypeMetadata"`
 }
@@ -135,7 +148,7 @@ type nameAndArn struct {
 type Cert struct {
 	CertificateArn   string    `json:"certificateArn"`
 	CertificateId    string    `json:"certificateId"`
-	CaCertificateId  string    `json:"caCertificateId,omitempty"`
+	CaCertificateId  nstr      `json:"caCertificateId"`
 	Status           string    `json:"status"`
 	CertificatePem   string    `json:"certificatePem"`
 	OwnedBy          string    `json:"ownedBy"`
@@ -144,7 +157,15 @@ type Cert struct {
 	CustomerVersion  int       `json:"customerVersion"`
 	GenerationId     string    `json:"generationId"`
 	CertificateMode  string    `json:"certificateMode"`
-	Validity         struct {
+	PreviousOwnedBy  nstr      `json:"previousOwnedBy"`
+	TransferData     struct {
+		TransferMessage nstr       `json:"transferMessage"`
+		RejectReason    nstr       `json:"rejectReason"`
+		TransferDate    *core.Time `json:"transferDate"`
+		AcceptDate      *core.Time `json:"acceptDate"`
+		RejectDate      *core.Time `json:"rejectDate"`
+	} `json:"transferData"`
+	Validity struct {
 		NotBefore core.Time `json:"notBefore"`
 		NotAfter  core.Time `json:"notAfter"`
 	} `json:"validity"`
@@ -173,7 +194,7 @@ type PolicyVersion struct {
 type Rule struct {
 	RuleName         string          `json:"ruleName"`
 	Sql              string          `json:"sql"`
-	Description      string          `json:"description"`
+	Description      nstr            `json:"description"`
 	CreatedAt        core.Time       `json:"createdAt"`
 	Actions          json.RawMessage `json:"actions"`
 	RuleDisabled     bool            `json:"ruleDisabled"`
@@ -185,10 +206,11 @@ type Rule struct {
 func New(hub *core.Hub) *Service {
 	s := &Service{hub: hub, mux: http.NewServeMux()}
 	s.Reset()
-	type op struct {
-		name string
-		fn   func(*core.Ctx, *http.Request) (any, error)
-	}
+	routes := s.docRoutes()
+	maps.Copy(routes, s.certRoutes())
+	maps.Copy(routes, s.docRoutes3())
+	maps.Copy(routes, s.docRoutes4())
+	maps.Copy(routes, s.docRoutes5())
 	for pattern, o := range map[string]op{
 		"POST /things/{name}":                         {"CreateThing", s.createThing},
 		"GET /things/{name}":                          {"DescribeThing", s.describeThing},
@@ -249,6 +271,9 @@ func New(hub *core.Hub) *Service {
 		"GET /tags":                                   {"ListTagsForResource", s.listTags},
 		"/":                                           {"Unknown", s.unknown},
 	} {
+		routes[pattern] = o
+	}
+	for pattern, o := range routes {
 		s.mux.HandleFunc(pattern, s.handle(o.name, o.fn))
 	}
 	s.mq = mqtt.New(&mqtt.Options{InlineClient: true, Logger: slog.New(slog.DiscardHandler), SysTopicResendInterval: 3600})
@@ -276,7 +301,7 @@ func (s *Service) handle(op string, fn func(*core.Ctx, *http.Request) (any, erro
 			out, err = fn(c, r)
 		}
 		if err != nil {
-			core.RESTJSONError(w, c, err)
+			writeError(w, c, err)
 			return
 		}
 		if out == nil {
@@ -284,6 +309,23 @@ func (s *Service) handle(op string, fn func(*core.Ctx, *http.Request) (any, erro
 		}
 		core.RESTJSON(w, c, http.StatusOK, out)
 	}
+}
+
+// writeError answers as AWS IoT does: the error type with the service's namespace, and a body of the
+// message and any members the error carries (resourceArn and resourceId of a conflict).
+func writeError(w http.ResponseWriter, c *core.Ctx, err error) {
+	e := core.AsError(err)
+	c.ErrCode = e.Code
+	body := map[string]any{"message": e.Msg}
+	var x *core.ErrorWith
+	if errors.As(err, &x) {
+		maps.Copy(body, x.Extra)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Amzn-ErrorType", e.Code+":http://iot.amazonaws.com/doc/2015-10-02/")
+	w.Header().Set("x-amzn-RequestId", c.RequestID)
+	w.WriteHeader(e.Status)
+	json.NewEncoder(w).Encode(body)
 }
 
 func (s *Service) unknown(c *core.Ctx, r *http.Request) (any, error) {
@@ -324,6 +366,7 @@ func (st *state) fill() {
 	made(&st.Rules)
 	made(&st.Shadows)
 	made(&st.Tags)
+	made(&st.Docs)
 }
 
 // made gives a nil map its empty value.
@@ -403,6 +446,14 @@ func decode(r *http.Request, v any) error {
 	return nil
 }
 
+// sameJSON reports whether two JSON values (either may be empty) mean the same.
+func sameJSON(a, b json.RawMessage) bool {
+	var x, y any
+	_ = json.Unmarshal(a, &x)
+	_ = json.Unmarshal(b, &y)
+	return reflect.DeepEqual(x, y)
+}
+
 var nameRe = regexp.MustCompile(`^[a-zA-Z0-9:_-]{1,128}$`)
 
 // ---- things ----
@@ -416,7 +467,7 @@ func (s *Service) thing(c *core.Ctx, name string) (*Thing, error) {
 	if t := s.st.Things[key(c, name)]; t != nil {
 		return t, nil
 	}
-	return nil, notFound("Thing %s cannot be found.", name)
+	return nil, notFound("Thing %s:%s not found.", c.Account, name)
 }
 
 // usableType checks a thing type a thing is given; lock held.
@@ -456,10 +507,10 @@ func (s *Service) createThing(c *core.Ctx, r *http.Request) (any, error) {
 	}
 	t := s.st.Things[key(c, name)]
 	switch {
-	case t != nil && (t.ThingTypeName != in.ThingTypeName || !maps.Equal(t.Attributes, attrs)):
-		return nil, exists("Thing %s already exists with different tags or attributes.", name)
+	case t != nil && (string(t.ThingTypeName) != in.ThingTypeName || !maps.Equal(t.Attributes, attrs)):
+		return nil, exists("Thing %s already exists in account with different attributes", name)
 	case t == nil: // an identical thing is returned as it is
-		t = &Thing{ThingName: name, ThingId: core.UUID(), ThingArn: c.ARN("iot", "thing/"+name), ThingTypeName: in.ThingTypeName, Attributes: attrs, Version: 1}
+		t = &Thing{ThingName: name, ThingId: core.UUID(), ThingArn: c.ARN("iot", "thing/"+name), ThingTypeName: nstr(in.ThingTypeName), Attributes: attrs, Version: 1}
 		s.st.Things[key(c, name)] = t
 	}
 	return map[string]string{"thingName": t.ThingName, "thingArn": t.ThingArn, "thingId": t.ThingId}, nil
@@ -476,8 +527,9 @@ func (s *Service) describeThing(c *core.Ctx, r *http.Request) (any, error) {
 	v.Principals = nil
 	return struct {
 		Thing
-		DefaultClientId string `json:"defaultClientId"`
-	}{v, t.ThingName}, nil
+		DefaultClientId string  `json:"defaultClientId"`
+		BillingGroup    *string `json:"billingGroupName"`
+	}{v, t.ThingName, nil}, nil
 }
 
 func (s *Service) updateThing(c *core.Ctx, r *http.Request) (any, error) {
@@ -507,7 +559,7 @@ func (s *Service) updateThing(c *core.Ctx, r *http.Request) (any, error) {
 	case in.RemoveThingType:
 		v.ThingTypeName = ""
 	case in.ThingTypeName != "":
-		v.ThingTypeName = in.ThingTypeName
+		v.ThingTypeName = nstr(in.ThingTypeName)
 	}
 	if p := in.AttributePayload; p != nil {
 		attrs := map[string]string{}
@@ -540,7 +592,7 @@ func (s *Service) deleteThing(c *core.Ctx, r *http.Request) (any, error) {
 		return nil, core.Errorf(409, "VersionConflictException", "The version for thing %s does not match the expected version.", t.ThingName)
 	}
 	if len(t.Principals) > 0 {
-		return nil, invalid("Cannot delete thing %s: it still has principals attached.", t.ThingName)
+		return nil, invalid("Cannot delete. Thing %s is still attached to one or more principals", t.ThingName)
 	}
 	delete(s.st.Things, key(c, t.ThingName))
 	for g, names := range s.st.Members {
@@ -559,7 +611,7 @@ func (s *Service) listThings(c *core.Ctx, r *http.Request) (any, error) {
 		attr, ok := t.Attributes[q.Get("attributeName")]
 		switch {
 		case !strings.HasPrefix(k, key(c, "")):
-		case q.Get("thingTypeName") != "" && t.ThingTypeName != q.Get("thingTypeName"):
+		case q.Get("thingTypeName") != "" && string(t.ThingTypeName) != q.Get("thingTypeName"):
 		case q.Get("attributeName") != "" && (!ok || q.Get("attributeValue") != "" && attr != q.Get("attributeValue")):
 		default:
 			v := *t
@@ -605,8 +657,11 @@ func (s *Service) createType(c *core.Ctx, r *http.Request) (any, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.st.Types[key(c, name)] != nil {
-		return nil, exists("Thing type %s already exists.", name)
+	if old := s.st.Types[key(c, name)]; old != nil {
+		if sameJSON(old.ThingTypeProperties, in.ThingTypeProperties) { // same request again: the same answer
+			return map[string]string{"thingTypeName": name, "thingTypeArn": old.ThingTypeArn, "thingTypeId": old.ThingTypeId}, nil
+		}
+		return nil, exists("Thing Type %s already exists in current account with different properties", name)
 	}
 	tt := &ThingType{ThingTypeName: name, ThingTypeId: core.UUID(), ThingTypeArn: c.ARN("iot", "thingtype/"+name), ThingTypeProperties: in.ThingTypeProperties}
 	tt.ThingTypeMetadata.CreationDate = core.Time(time.Now())
@@ -619,7 +674,7 @@ func (s *Service) thingType(c *core.Ctx, name string) (*ThingType, error) {
 	if tt := s.st.Types[key(c, name)]; tt != nil {
 		return tt, nil
 	}
-	return nil, notFound("Thing type %s cannot be found.", name)
+	return nil, notFound("Thing Type %s:%s not found.", c.Account, name)
 }
 
 func (s *Service) describeType(c *core.Ctx, r *http.Request) (any, error) {
@@ -651,19 +706,20 @@ func (s *Service) deprecateType(c *core.Ctx, r *http.Request) (any, error) {
 	return nil, nil
 }
 
-// ponytail: no 5-minute wait between deprecating and deleting a thing type.
+// ponytail: no 5-minute wait between deprecating and deleting a thing type (the wire checks poll their teardown
+// for it and would run out of time). A type that does not exist deletes without error.
 func (s *Service) deleteType(c *core.Ctx, r *http.Request) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tt, err := s.thingType(c, r.PathValue("name"))
-	if err != nil {
-		return nil, err
+	tt := s.st.Types[key(c, r.PathValue("name"))]
+	if tt == nil {
+		return nil, nil
 	}
 	if !tt.ThingTypeMetadata.Deprecated {
 		return nil, invalid("Thing type %s must be deprecated before it is deleted.", tt.ThingTypeName)
 	}
 	for k, t := range s.st.Things {
-		if strings.HasPrefix(k, key(c, "")) && t.ThingTypeName == tt.ThingTypeName {
+		if strings.HasPrefix(k, key(c, "")) && string(t.ThingTypeName) == tt.ThingTypeName {
 			return nil, invalid("Can not delete thing type %s: things are still associated with it.", tt.ThingTypeName)
 		}
 	}
@@ -678,7 +734,9 @@ func (s *Service) listTypes(c *core.Ctx, r *http.Request) (any, error) {
 	s.mu.Lock()
 	for k, tt := range s.st.Types {
 		if strings.HasPrefix(k, key(c, "")) && (q.Get("thingTypeName") == "" || tt.ThingTypeName == q.Get("thingTypeName")) {
-			all = append(all, *tt)
+			v := *tt
+			v.ThingTypeId = ""
+			all = append(all, v)
 		}
 	}
 	s.mu.Unlock()
@@ -692,7 +750,7 @@ func (s *Service) group(c *core.Ctx, name string) (*Group, error) {
 	if g := s.st.Groups[key(c, name)]; g != nil {
 		return g, nil
 	}
-	return nil, notFound("Thing group %s cannot be found.", name)
+	return nil, notFound("ThingGroup %s:%s not found.", c.Account, name)
 }
 
 func (s *Service) createGroup(c *core.Ctx, r *http.Request) (any, error) {
@@ -710,8 +768,11 @@ func (s *Service) createGroup(c *core.Ctx, r *http.Request) (any, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.st.Groups[key(c, name)] != nil {
-		return nil, exists("Thing group %s already exists.", name)
+	if old := s.st.Groups[key(c, name)]; old != nil {
+		if old.ThingGroupMetadata.ParentGroupName == in.ParentGroupName && reflect.DeepEqual(old.ThingGroupProperties, in.ThingGroupProperties) {
+			return map[string]string{"thingGroupName": name, "thingGroupArn": old.ThingGroupArn, "thingGroupId": old.ThingGroupId}, nil
+		}
+		return nil, exists("Thing Group %s already exists in current account with different properties", name)
 	}
 	g := &Group{ThingGroupName: name, ThingGroupId: core.UUID(), ThingGroupArn: c.ARN("iot", "thinggroup/"+name), Version: 1, ThingGroupProperties: in.ThingGroupProperties}
 	g.ThingGroupMetadata.CreationDate = core.Time(time.Now())
@@ -738,8 +799,8 @@ func (s *Service) describeGroup(c *core.Ctx, r *http.Request) (any, error) {
 	}
 	return struct {
 		Group
-		Status string `json:"status"`
-	}{*g, "ACTIVE"}, nil
+		Status *string `json:"status"` // set for a dynamic group only
+	}{*g, nil}, nil
 }
 
 func (s *Service) updateGroup(c *core.Ctx, r *http.Request) (any, error) {
@@ -972,12 +1033,13 @@ func (s *Service) issue(pub any, subject pkix.Name) ([]byte, error) {
 func (s *Service) addCert(c *core.Ctx, der []byte, status, mode string) (*Cert, error) {
 	x, err := x509.ParseCertificate(der)
 	if err != nil {
-		return nil, invalid("The certificate is not a valid X.509 certificate: %v", err)
+		return nil, unparsable()
 	}
 	sum := sha256.Sum256(der)
 	id := hex.EncodeToString(sum[:])
 	if s.st.Certs[id] != nil {
-		return nil, exists("The certificate is already provisioned or registered")
+		return nil, &core.ErrorWith{E: core.Errorf(409, "ResourceAlreadyExistsException", "The certificate is already provisioned or registered"),
+			Extra: map[string]any{"resourceArn": s.st.Certs[id].CertificateArn, "resourceId": id}}
 	}
 	now := core.Time(time.Now())
 	cert := &Cert{CertificateArn: c.ARN("iot", "cert/"+id), CertificateId: id, Status: status, OwnedBy: c.Account,
@@ -1025,14 +1087,14 @@ func (s *Service) certFromCSR(c *core.Ctx, r *http.Request) (any, error) {
 	}
 	block, _ := pem.Decode([]byte(in.CertificateSigningRequest))
 	if block == nil {
-		return nil, invalid("The certificate signing request is not PEM encoded.")
+		return nil, invalid("Invalid CSR format")
 	}
 	csr, err := x509.ParseCertificateRequest(block.Bytes)
 	if err == nil {
 		err = csr.CheckSignature()
 	}
 	if err != nil {
-		return nil, invalid("The certificate signing request is not valid: %v", err)
+		return nil, invalid("Invalid CSR format")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1059,7 +1121,7 @@ func (s *Service) registerCert(c *core.Ctx, r *http.Request) (any, error) {
 	}
 	block, _ := pem.Decode([]byte(in.CertificatePem))
 	if block == nil {
-		return nil, invalid("The certificate is not PEM encoded.")
+		return nil, unparsable()
 	}
 	status := cmp.Or(in.Status, active(r))
 	if !slices.Contains(statuses, status) {
@@ -1075,7 +1137,18 @@ func (s *Service) registerCert(c *core.Ctx, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.Op == "RegisterCertificate" { // a certificate signed by a registered CA joins it and takes its mode
+		if x, err := x509.ParseCertificate(block.Bytes); err == nil {
+			if ca := s.signedBy(c, x); ca != nil {
+				cert.CaCertificateId, cert.CertificateMode = nstr(ca.Name), ca.F["mode"].(string)
+			}
+		}
+	}
 	return map[string]string{"certificateArn": cert.CertificateArn, "certificateId": cert.CertificateId}, nil
+}
+
+func unparsable() error {
+	return core.Errorf(400, "CertificateValidationException", "The certificate could not be parsed.")
 }
 
 var statuses = []string{"ACTIVE", "INACTIVE", "REVOKED", "PENDING_TRANSFER", "REGISTER_INACTIVE", "PENDING_ACTIVATION"}
@@ -1084,7 +1157,7 @@ func (s *Service) cert(c *core.Ctx, id string) (*Cert, error) {
 	if cert := s.st.Certs[id]; cert != nil && cert.OwnedBy == c.Account && strings.Contains(cert.CertificateArn, ":"+c.Region+":") {
 		return cert, nil
 	}
-	return nil, notFound("The certificate %s does not exist.", id)
+	return nil, notFound("CertificateId %s does not exist", id)
 }
 
 func (s *Service) describeCert(c *core.Ctx, r *http.Request) (any, error) {
@@ -1113,6 +1186,7 @@ func (s *Service) updateCert(c *core.Ctx, r *http.Request) (any, error) {
 	}
 	v := *cert
 	v.Status, v.LastModifiedDate = status, core.Time(time.Now())
+	v.CustomerVersion, v.GenerationId = cert.CustomerVersion+1, core.UUID()
 	s.st.Certs[cert.CertificateId] = &v
 	return nil, nil
 }
@@ -1125,7 +1199,7 @@ func (s *Service) deleteCert(c *core.Ctx, r *http.Request) (any, error) {
 		return nil, err
 	}
 	if cert.Status == "ACTIVE" {
-		return nil, core.Errorf(406, "CertificateStateException", "Certificate must be deactivated (not ACTIVE) before deletion.")
+		return nil, core.Errorf(406, "CertificateStateException", "Certificate must be deactivated (not ACTIVE) before deletion. Id: %s", cert.CertificateId)
 	}
 	for _, t := range s.st.Things {
 		if t.has(cert.CertificateArn) {
@@ -1150,22 +1224,28 @@ func (s *Service) deleteCert(c *core.Ctx, r *http.Request) (any, error) {
 
 func (s *Service) listCerts(c *core.Ctx, r *http.Request) (any, error) {
 	type summary struct {
-		CertificateArn  string    `json:"certificateArn"`
-		CertificateId   string    `json:"certificateId"`
-		Status          string    `json:"status"`
-		CertificateMode string    `json:"certificateMode"`
-		CreationDate    core.Time `json:"creationDate"`
+		CertificateArn string    `json:"certificateArn"`
+		CertificateId  string    `json:"certificateId"`
+		Status         string    `json:"status"`
+		CreationDate   core.Time `json:"creationDate"`
 	}
 	q := r.URL.Query()
 	var all []summary
 	s.mu.Lock()
 	for id := range s.st.Certs {
 		if cert, err := s.cert(c, id); err == nil {
-			all = append(all, summary{cert.CertificateArn, cert.CertificateId, cert.Status, cert.CertificateMode, cert.CreationDate})
+			all = append(all, summary{cert.CertificateArn, cert.CertificateId, cert.Status, cert.CreationDate})
 		}
 	}
 	s.mu.Unlock()
-	items, next := page(all, func(x summary) string { return x.CertificateId }, q.Get("marker"), q.Get("pageSize"))
+	slices.SortFunc(all, func(a, b summary) int {
+		d := cmp.Or(time.Time(a.CreationDate).Compare(time.Time(b.CreationDate)), strings.Compare(a.CertificateId, b.CertificateId))
+		if q.Get("ascendingOrder") == "true" {
+			return d
+		}
+		return -d
+	})
+	items, next := pageAt(all, q.Get("marker"), q.Get("pageSize"))
 	return map[string]any{"certificates": items, "nextMarker": next}, nil
 }
 
@@ -1175,7 +1255,7 @@ func (s *Service) policy(c *core.Ctx, name string) (*Policy, error) {
 	if p := s.st.Policies[key(c, name)]; p != nil {
 		return p, nil
 	}
-	return nil, notFound("Policy %s does not exist.", name)
+	return nil, notFound("Policy not found")
 }
 
 func document(r *http.Request) (string, error) {
@@ -1186,10 +1266,16 @@ func document(r *http.Request) (string, error) {
 	if err := decode(r, &in); err != nil {
 		return "", err
 	}
-	if !json.Valid([]byte(in.PolicyDocument)) {
-		return "", core.Errorf(400, "MalformedPolicyException", "The policy document is not valid JSON.")
+	if in.PolicyDocument == "" {
+		return "", invalid("1 validation error detected: Value at 'policyDocument' failed to satisfy constraint: Member must not be null")
 	}
-	return in.PolicyDocument, nil
+	return in.PolicyDocument, checkPolicyDocument(in.PolicyDocument)
+}
+
+// generation is the 64-hex generationId of a policy version: a hash of what it holds.
+func generation(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(sum[:])
 }
 
 func (p *Policy) version(id string) *PolicyVersion {
@@ -1200,6 +1286,10 @@ func (p *Policy) version(id string) *PolicyVersion {
 }
 
 func (s *Service) createPolicy(c *core.Ctx, r *http.Request) (any, error) {
+	name := r.PathValue("name")
+	if err := policyNameInvalid(name); err != nil {
+		return nil, err
+	}
 	doc, err := document(r)
 	if err != nil {
 		return nil, err
@@ -1208,14 +1298,11 @@ func (s *Service) createPolicy(c *core.Ctx, r *http.Request) (any, error) {
 		Tags []tag `json:"tags"`
 	}
 	decode(r, &in)
-	name := r.PathValue("name")
-	if !nameRe.MatchString(name) {
-		return nil, invalid("Policy name %s is not valid.", name)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.st.Policies[key(c, name)] != nil {
-		return nil, exists("Policy %s already exists.", name)
+		return nil, &core.ErrorWith{E: core.Errorf(409, "ResourceAlreadyExistsException", "Policy cannot be created - name already exists (name=%s)", name),
+			Extra: map[string]any{"resourceArn": s.st.Policies[key(c, name)].Arn, "resourceId": name}}
 	}
 	now := core.Time(time.Now())
 	p := &Policy{Name: name, Arn: c.ARN("iot", "policy/"+name), Default: "1", Next: 2, Versions: []PolicyVersion{{"1", doc, now}}, Created: now, Modified: now}
@@ -1229,10 +1316,10 @@ func (s *Service) getPolicy(c *core.Ctx, r *http.Request) (any, error) {
 	defer s.mu.Unlock()
 	p, err := s.policy(c, r.PathValue("name"))
 	if err != nil {
-		return nil, err
+		return nil, notFound("Policy default version not found")
 	}
 	return map[string]any{"policyName": p.Name, "policyArn": p.Arn, "policyDocument": p.version(p.Default).Document, "defaultVersionId": p.Default,
-		"creationDate": p.Created, "lastModifiedDate": p.Modified, "generationId": p.Default}, nil
+		"creationDate": p.Created, "lastModifiedDate": p.Modified, "generationId": generation(p.Name, p.Default, p.version(p.Default).Document)}, nil
 }
 
 func (s *Service) deletePolicy(c *core.Ctx, r *http.Request) (any, error) {
@@ -1246,7 +1333,7 @@ func (s *Service) deletePolicy(c *core.Ctx, r *http.Request) (any, error) {
 	case len(p.Targets) > 0:
 		return nil, conflict("The policy cannot be deleted as the policy is attached to one or more principals (name=%s)", p.Name)
 	case len(p.Versions) > 1:
-		return nil, conflict("Cannot delete the policy because it has one or more policy versions attached to it (name=%s)", p.Name)
+		return nil, conflict("The policy cannot be deleted as multiple versions of the policy exist (name=%s). Use DeletePolicyVersion action to delete all non-default versions of the policy and retry.", p.Name)
 	}
 	delete(s.st.Policies, key(c, p.Name))
 	delete(s.st.Tags, p.Arn)
@@ -1314,6 +1401,9 @@ func (s *Service) listVersions(c *core.Ctx, r *http.Request) (any, error) {
 
 // policyVersion finds a version of a policy; lock held.
 func (s *Service) policyVersion(c *core.Ctx, r *http.Request) (*Policy, *PolicyVersion, error) {
+	if v := r.PathValue("v"); strings.Trim(v, "0123456789") != "" || v == "" {
+		return nil, nil, invalid("1 validation error detected: Value at 'policyVersionId' failed to satisfy constraint: Member must satisfy regular expression pattern: [0-9]+")
+	}
 	p, err := s.policy(c, r.PathValue("name"))
 	if err != nil {
 		return nil, nil, err
@@ -1321,7 +1411,7 @@ func (s *Service) policyVersion(c *core.Ctx, r *http.Request) (*Policy, *PolicyV
 	if v := p.version(r.PathValue("v")); v != nil {
 		return p, v, nil
 	}
-	return nil, nil, notFound("Policy version %s of %s does not exist.", r.PathValue("v"), p.Name)
+	return nil, nil, notFound("Policy version does not exist (name=%s, versionId=%s)", p.Name, r.PathValue("v"))
 }
 
 func (s *Service) getVersion(c *core.Ctx, r *http.Request) (any, error) {
@@ -1332,7 +1422,7 @@ func (s *Service) getVersion(c *core.Ctx, r *http.Request) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"policyArn": p.Arn, "policyName": p.Name, "policyDocument": v.Document, "policyVersionId": v.Id,
-		"isDefaultVersion": v.Id == p.Default, "creationDate": v.Created, "lastModifiedDate": v.Created, "generationId": v.Id}, nil
+		"isDefaultVersion": v.Id == p.Default, "creationDate": v.Created, "lastModifiedDate": v.Created, "generationId": generation(p.Name, v.Id, v.Document)}, nil
 }
 
 func (s *Service) setDefaultVersion(c *core.Ctx, r *http.Request) (any, error) {
@@ -1356,7 +1446,7 @@ func (s *Service) deleteVersion(c *core.Ctx, r *http.Request) (any, error) {
 		return nil, err
 	}
 	if v.Id == p.Default {
-		return nil, conflict("Cannot delete the default version %s of policy %s", v.Id, p.Name)
+		return nil, conflict("Cannot delete a default policy version (name=%s, versionId=%s)", p.Name, v.Id)
 	}
 	np := *p
 	np.Versions = slices.DeleteFunc(slices.Clone(p.Versions), func(x PolicyVersion) bool { return x.Id == v.Id })
@@ -1376,11 +1466,17 @@ func (s *Service) attachPolicy(c *core.Ctx, r *http.Request) (any, error) {
 	if in.Target == "" {
 		return nil, invalid("A target is required.")
 	}
+	if err := checkTarget(in.Target); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, err := s.policy(c, r.PathValue("name"))
 	if err != nil {
 		return nil, err
+	}
+	if _, _, _, res, ok := core.ParseARN(in.Target); ok && c.Op == "AttachPolicy" && strings.HasPrefix(res, "cert/") && s.st.Certs[last(res)] == nil {
+		return nil, notFound("The certificate given in the principal does not exist.")
 	}
 	v := *p
 	v.Targets = slices.DeleteFunc(slices.Clone(p.Targets), func(t string) bool { return t == in.Target })
@@ -1391,8 +1487,26 @@ func (s *Service) attachPolicy(c *core.Ctx, r *http.Request) (any, error) {
 	return nil, nil
 }
 
+// identityRe is a Cognito identity id (region:uuid), the one target that is not an ARN.
+var identityRe = regexp.MustCompile(`^[a-z0-9-]+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// checkTarget accepts a certificate or thing group ARN or a Cognito identity id as a policy target.
+func checkTarget(t string) error {
+	_, _, _, res, ok := core.ParseARN(t)
+	switch {
+	case ok && (strings.HasPrefix(res, "cert/") || strings.HasPrefix(res, "thinggroup/")), identityRe.MatchString(t):
+		return nil
+	case ok:
+		return invalid("Invalid Target: %s", t)
+	}
+	return invalid("Invalid Target")
+}
+
 func (s *Service) attachedPolicies(c *core.Ctx, r *http.Request) (any, error) {
 	target, q := r.PathValue("target"), r.URL.Query()
+	if err := checkTarget(target); err != nil {
+		return nil, err
+	}
 	var all []policyRef
 	s.mu.Lock()
 	for k, p := range s.st.Policies {
@@ -1432,12 +1546,22 @@ func (s *Service) attachPrincipal(c *core.Ctx, r *http.Request) (any, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t, err := s.thing(c, r.PathValue("name"))
-	if err != nil {
-		return nil, err
+	attach := c.Op == "AttachThingPrincipal"
+	t := s.st.Things[key(c, r.PathValue("name"))]
+	if t == nil {
+		if attach {
+			return nil, notFound("Failed to attach the principal %s to thing %s because the thing does not exist in your account", principal, r.PathValue("name"))
+		}
+		return nil, notFound("Thing %s:%s not found.", c.Account, r.PathValue("name"))
 	}
-	if _, _, _, res, ok := core.ParseARN(principal); ok && strings.HasPrefix(res, "cert/") && s.st.Certs[last(res)] == nil {
-		return nil, notFound("The certificate %s does not exist.", last(res))
+	if attach {
+		_, _, _, res, ok := core.ParseARN(principal)
+		switch {
+		case !ok && !identityRe.MatchString(principal):
+			return nil, invalid("Invalid principal type: %s", principal)
+		case ok && (!strings.HasPrefix(res, "cert/") || s.st.Certs[last(res)] == nil):
+			return nil, notFound("Can't attach the principal %s to thing %s because the principal does not exist in your account", principal, t.ThingName)
+		}
 	}
 	v := *t
 	v.Principals = slices.DeleteFunc(slices.Clone(t.Principals), func(p Principal) bool { return p.Principal == principal })
@@ -1468,7 +1592,13 @@ func (s *Service) thingPrincipals(c *core.Ctx, r *http.Request) (any, error) {
 	for _, p := range items {
 		arns = append(arns, p.Principal)
 	}
-	return map[string]any{"principals": arns, "nextToken": next}, nil
+	excl := []string{}
+	for _, p := range items {
+		if p.ThingPrincipalType == "EXCLUSIVE_THING" {
+			excl = append(excl, p.Principal)
+		}
+	}
+	return map[string]any{"principals": arns, "principalsWithExclusiveAttachment": excl, "nextToken": next}, nil
 }
 
 // principalThings lists the things of a principal (ListPrincipalThings),
@@ -1525,8 +1655,20 @@ func (s *Service) taggable(c *core.Ctx, arn string) error {
 		ok = s.st.Policies[key(c, name)] != nil
 	case "rule":
 		ok = s.st.Rules[key(c, name)] != nil
+	default:
+		for _, d := range s.st.Docs {
+			ok = ok || d.Arn == arn
+		}
 	}
 	if !ok || !owns(c, arn) {
+		switch kind {
+		case "thinggroup":
+			return notFound("Thing Group %s does not exist.", name)
+		case "thing":
+			return notFound("Thing %s does not exist.", name)
+		case "thingtype":
+			return notFound("Thing Type %s does not exist.", name)
+		}
 		return notFound("Resource %s does not exist.", arn)
 	}
 	return nil
@@ -1546,6 +1688,9 @@ func (s *Service) tagResource(c *core.Ctx, r *http.Request) (any, error) {
 	}
 	if err := decode(r, &in); err != nil {
 		return nil, err
+	}
+	if r.URL.Path == "/untag" && len(in.TagKeys) == 0 {
+		return nil, invalid("The validated collection is empty")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1577,17 +1722,19 @@ func (s *Service) listTags(c *core.Ctx, r *http.Request) (any, error) {
 	for _, k := range core.SortedKeys(s.st.Tags[arn]) {
 		out = append(out, tag{k, s.st.Tags[arn][k]})
 	}
-	return map[string]any{"tags": out}, nil
+	return map[string]any{"tags": out, "nextToken": nil}, nil
 }
 
 // ---- helpers ----
 
 // last is the part of a name or ARN after its last '/'.
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
 func last(ref string) string { return ref[strings.LastIndexByte(ref, '/')+1:] }
 
 // page sorts items by key and returns those after token, at most max (a query
 // value; default 100), and the token of the next page.
-func page[T any](items []T, key func(T) string, token, max string) ([]T, string) {
+func page[T any](items []T, key func(T) string, token, max string) ([]T, any) {
 	slices.SortFunc(items, func(a, b T) int { return strings.Compare(key(a), key(b)) })
 	if token != "" {
 		t, _ := url.QueryUnescape(token)
@@ -1603,7 +1750,21 @@ func page[T any](items []T, key func(T) string, token, max string) ([]T, string)
 	if items == nil {
 		items = []T{}
 	}
-	return items, ""
+	return items, nil
+}
+
+// pageAt is page for a list already in its final order: the token is the offset of the next item.
+func pageAt[T any](items []T, token, limit string) ([]T, any) {
+	from, _ := strconv.Atoi(token)
+	n, _ := strconv.Atoi(limit)
+	if n <= 0 {
+		n = 100
+	}
+	from = min(from, len(items))
+	if from+n < len(items) {
+		return items[from : from+n], strconv.Itoa(from + n)
+	}
+	return append([]T{}, items[from:]...), nil
 }
 
 // ---- console ----
@@ -1619,7 +1780,7 @@ func (s *Service) Resources() []core.Table {
 	for _, k := range core.SortedKeys(s.st.Things) {
 		t := s.st.Things[k]
 		b, _ := json.Marshal(t.Attributes)
-		things.Rows = append(things.Rows, []string{t.ThingName, t.ThingTypeName, strconv.FormatInt(t.Version, 10), string(b), strconv.Itoa(len(t.Principals)), acct(k)})
+		things.Rows = append(things.Rows, []string{t.ThingName, string(t.ThingTypeName), strconv.FormatInt(t.Version, 10), string(b), strconv.Itoa(len(t.Principals)), acct(k)})
 	}
 	for _, k := range core.SortedKeys(s.st.Certs) {
 		cert := s.st.Certs[k]

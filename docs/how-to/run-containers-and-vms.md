@@ -327,7 +327,7 @@ You'll run a web container with `az container` (Azure Resource Manager, the API 
 ## Limits
 
 - **ECR:** one registry host serves every account, and unused image data is never cleaned up.
-- **ECS:** CPU shares, task sets, ECS Exec, and EFS and FSx volumes are not supported.
+- **ECS:** CPU shares, ECS Exec, and EFS and FSx volumes are not supported. Express Gateway services and gateways answer with an error.
 - **Cloud Run:** worker pools, the tasks API, sidecars, scaling, secrets and volumes are not supported.
 - **Compute Engine:** live migration, snapshots, instance templates, groups, load balancing and custom images are not supported. Networks carry no traffic, and firewall rules are only stored. Shutdown scripts and `startup-script-url` do not run.
 - **Container Instances:** exec and attach, volumes, probes, GPUs, virtual networks, init containers and identities are not supported.

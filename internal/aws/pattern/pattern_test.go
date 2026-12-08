@@ -26,6 +26,12 @@ func TestMatch(t *testing.T) {
 		{`{"source":[{"wildcard":"ord*s"}]}`, true},
 		{`{"$or":[{"source":["nope"]},{"detail":{"customer":{"tier":["gold"]}}}]}`, true},
 		{`{"$or":[{"source":["nope"]},{"detail-type":["nope"]}]}`, false},
+		{`{"detail.customer.tier":["gold"]}`, true}, // a dotted key is a path
+		{`{"detail":{"customer.tier":["gold"]}}`, true},
+		{`{"detail":{"customer.tier":["bronze"]}}`, false},
+		{`{"detail":{"currency":[{"anything-but":{"prefix":["x","us"]}}]}}`, false}, // lists in anything-but
+		{`{"detail":{"currency":[{"anything-but":{"equals-ignore-case":["EUR","GBP"]}}]}}`, true},
+		{`{"source":[{"wildcard":"orders\\*"}]}`, false}, // \* is a literal star
 	}
 	for _, c := range cases {
 		p, err := Compile(c.pattern)

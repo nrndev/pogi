@@ -211,7 +211,7 @@ func (s *Service) forward(name, id, port string) {
 		fwd := imdsName(id)
 		err := d.RemoveLeftover(ctx, fwd) // one of the instance's earlier run
 		if err == nil {
-			_, err = d.Run(ctx, &docker.Container{Name: fwd, Image: "alpine/socat", Service: "ec2", Resource: id + "-imds", Network: "container:" + name,
+			_, err = d.Run(ctx, &docker.Container{Name: fwd, Image: socatEc2, Service: "ec2", Resource: id + "-imds", Network: "container:" + name,
 				CapAdd: []string{"NET_ADMIN"}, Entrypoint: []string{"/bin/sh", "-c", "ip addr add " + imdsAddr + "/32 dev lo && exec socat tcp-listen:80,bind=" + imdsAddr +
 					",fork,reuseaddr tcp-connect:" + net.JoinHostPort(d.HostAddr(), port)}})
 		}
@@ -221,3 +221,5 @@ func (s *Service) forward(name, id, port string) {
 	}
 	d.Exec(ctx, name, "sh", "-c", "mkdir -p /var/lib/cloud/instance && touch /var/lib/cloud/instance/pogi-net")
 }
+
+var socatEc2 = docker.RegisterImage("ec2", "alpine/socat")

@@ -570,7 +570,10 @@ func (s *Service) wellKnown(w http.ResponseWriter, r *http.Request) {
 func (s *Service) link(pool, id string, ls []Login) *Identity {
 	x := s.st.Identities[id]
 	for _, y := range s.st.Identities {
-		if x == nil && y.Pool == pool && slices.ContainsFunc(ls, func(l Login) bool { return slices.Contains(y.Logins, l) }) {
+		// Logins of two identities merge into the oldest one (id order breaks a tie), so a login
+		// that both identities hold always resolves to the same one, not to whichever the map yields.
+		if y.Pool == pool && slices.ContainsFunc(ls, func(l Login) bool { return slices.Contains(y.Logins, l) }) &&
+			(x == nil || x.Id != id && (y.Created.Before(x.Created) || y.Created.Equal(x.Created) && y.Id < x.Id)) {
 			x = y
 		}
 	}

@@ -106,7 +106,7 @@ type Attachment struct {
 type NetConf struct {
 	AwsvpcConfiguration struct {
 		Subnets        []string `json:"subnets"`
-		SecurityGroups []string `json:"securityGroups,omitempty"`
+		SecurityGroups []string `json:"securityGroups"`
 		AssignPublicIp string   `json:"assignPublicIp,omitempty"`
 	} `json:"awsvpcConfiguration"`
 }
@@ -176,6 +176,8 @@ type taskOverride struct {
 		Command     []string `json:"command"`
 		Environment []KV     `json:"environment"`
 		Memory      int      `json:"memory"`
+
+		MemoryReservation int `json:"memoryReservation"`
 	} `json:"containerOverrides"`
 	TaskRoleArn string `json:"taskRoleArn"`
 	Cpu         string `json:"cpu"`
@@ -205,7 +207,7 @@ func launchType(cl *Cluster, o *taskOpts) (launch, provider string) {
 // makes the not-found errors (RunTask and CreateService differ).
 func runnable(d *TaskDef, launch string, net *NetConf, errf func(string, ...any) error) error {
 	if d == nil {
-		return errf("TaskDefinition not found.")
+		return clientErr("TaskDefinition not found.")
 	}
 	if d.Status != "ACTIVE" {
 		return errf("TaskDefinition is inactive")
@@ -215,6 +217,8 @@ func runnable(d *TaskDef, launch string, net *NetConf, errf func(string, ...any)
 	switch mode, _ := d.Def["networkMode"].(string); {
 	case launch == "FARGATE" && !slices.Contains(compat, "FARGATE"):
 		return invalid("Task definition does not support launch_type FARGATE.")
+	case mode != "awsvpc" && net != nil:
+		return invalid("Network Configuration is not valid for the given networkMode of this task definition.")
 	case mode == "awsvpc" && net == nil:
 		return invalid("Network Configuration must be provided when networkMode 'awsvpc' is specified.")
 	case mode == "awsvpc" && len(net.AwsvpcConfiguration.Subnets) == 0:
@@ -301,6 +305,52 @@ type runTaskInput struct {
 	Tags                                                                                  []Tag
 	EnableECSManagedTags, EnableExecuteCommand                                            bool
 	ContainerInstances                                                                    []string
+	PlacementConstraints                                                                  []struct{ Type, Expression string }
+}
+
+var operandMissing = regexp.MustCompile(`(==|!=|=~|>=|<=|>|<)\s*$`)
+
+// validate checks a RunTask or StartTask request on its own, before any state is read.
+func (in *runTaskInput) validate() error {
+	switch {
+	case in.LaunchType != "" && len(in.CapacityProviderStrategy) > 0:
+		return invalid("You may choose a capacity provider or a launch type but not both.")
+	case in.PropagateTags != "" && in.PropagateTags != "TASK_DEFINITION" && in.PropagateTags != "NONE":
+		return invalid("Invalid value for propagateTags")
+	}
+	for _, tg := range in.Tags {
+		if strings.HasPrefix(strings.ToLower(tg.Key), "aws:") {
+			return invalid("Tag key must not start with aws:")
+		}
+	}
+	for _, pc := range in.PlacementConstraints {
+		if pc.Type == "memberOf" && operandMissing.MatchString(strings.TrimSpace(pc.Expression)) {
+			return invalid("memberOf expression '%s' is invalid.", pc.Expression)
+		}
+	}
+	var ov taskOverride
+	json.Unmarshal(in.Overrides, &ov)
+	for _, co := range ov.ContainerOverrides {
+		if co.Memory > 0 && co.MemoryReservation > co.Memory {
+			return invalid("Invalid setting for container '%s'. 'memory' must be greater than or equal to 'memoryReservation'.", co.Name)
+		}
+	}
+	return nil
+}
+
+var errPlatform = core.Errorf(400, "PlatformUnknownException", "The specified platform does not exist.")
+
+// platformKnown says whether a Fargate platform version exists for the task definition's operating system.
+func platformKnown(launch, version string, d *TaskDef) bool {
+	if launch != "FARGATE" || version == "" || version == "LATEST" {
+		return true
+	}
+	if rp, _ := d.Def["runtimePlatform"].(map[string]any); rp != nil {
+		if os, _ := rp["operatingSystemFamily"].(string); strings.HasPrefix(os, "WINDOWS") {
+			return version == "1.0.0"
+		}
+	}
+	return slices.Contains([]string{"1.4.0", "1.3.0", "1.2.0", "1.1.0", "1.0.0"}, version)
 }
 
 // runTask serves RunTask, and StartTask: one task per container instance.
@@ -309,21 +359,38 @@ func (s *Service) runTask(c *core.Ctx, in *runTaskInput) (any, error) {
 	if c.Op == "StartTask" {
 		n = len(in.ContainerInstances)
 	}
-	if n < 1 || n > 10 {
+	if n > 10 {
+		return nil, invalid("Task count can not be greater than 10")
+	}
+	if n < 1 {
 		return nil, invalid("The number of tasks must be between 1 and 10.")
+	}
+	if err := in.validate(); err != nil {
+		return nil, err
 	}
 	if len(in.Overrides) > 0 && json.Unmarshal(in.Overrides, &taskOverride{}) != nil {
 		return nil, invalid("Invalid task overrides.")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cl, err := s.cluster(c, in.Cluster)
+	cl, err := s.liveCluster(c, in.Cluster)
 	if err != nil {
 		return nil, err
 	}
+	if _, region, _, _, ok := core.ParseARN(in.TaskDefinition); ok && region != c.Region {
+		return nil, invalid("Invalid Region in ARN")
+	}
 	d := s.taskDef(c, in.TaskDefinition)
-	if err := runnable(d, in.LaunchType, in.NetworkConfiguration, clientErr); err != nil {
+	if err := runnable(d, in.LaunchType, in.NetworkConfiguration, invalid); err != nil {
 		return nil, err
+	}
+	if !platformKnown(in.LaunchType, in.PlatformVersion, d) {
+		return nil, errPlatform
+	}
+	for _, st := range in.CapacityProviderStrategy {
+		if !slices.Contains(cl.CapacityProviders, st.CapacityProvider) {
+			return nil, invalid("The specified capacity provider strategy cannot contain a capacity provider that is not associated with the cluster. Associate the capacity provider with the cluster or specify a valid capacity provider and try again.")
+		}
 	}
 	tags := slices.Clone(in.Tags)
 	if in.PropagateTags == "TASK_DEFINITION" {
@@ -364,14 +431,23 @@ func clusterOf(ref string) string {
 
 // task finds a task of a cluster by id or ARN; lock held.
 func (s *Service) task(c *core.Ctx, cluster, ref string) (*Task, error) {
+	if err := sameAccount(c, ref); err != nil {
+		return nil, err
+	}
+	if home := clusterOf(ref); home != "" && cluster != "" && home != last(cluster) {
+		return nil, invalid("Invalid identifier: cluster identifiers mismatch")
+	}
 	cl, err := s.cluster(c, cmp.Or(cluster, clusterOf(ref)))
 	if err != nil {
+		if s.st.Gone[key(c.Account, c.Region, cmp.Or(last(cluster), "default"))] != nil { // a deleted cluster has no tasks left
+			return nil, invalid("The referenced task was not found")
+		}
 		return nil, err
 	}
 	if t := s.st.Tasks[key(c.Account, c.Region, last(ref))]; t != nil && t.ClusterArn == cl.ClusterArn {
 		return t, nil
 	}
-	return nil, invalid("The referenced task was not found.")
+	return nil, invalid("The referenced task was not found")
 }
 
 func (s *Service) stopTaskOp(c *core.Ctx, in *struct{ Cluster, Task, Reason string }) (any, error) {
@@ -392,6 +468,9 @@ func (s *Service) describeTasks(c *core.Ctx, in *struct {
 }) (any, error) {
 	if len(in.Tasks) == 0 {
 		return nil, invalid("Tasks cannot be empty.")
+	}
+	if len(in.Tasks) > 100 {
+		return nil, invalid("taskIds can have at most 100 items.")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -607,7 +686,7 @@ func (s *Service) launch(t *Task) string {
 	// ports and forwards the agent port to pogi.
 	// ponytail: every network mode gets one namespace per task, so bridge
 	// links are moot and two containers of a task cannot share a port.
-	pause := &docker.Container{Name: docker.Name("ecs", sp.id), Image: "alpine:3", Service: "ecs", Resource: sp.id, Ports: map[int]int{},
+	pause := &docker.Container{Name: docker.Name("ecs", sp.id), Image: pauseImage, Service: "ecs", Resource: sp.id, Ports: map[int]int{},
 		Cmd: []string{"sh", "-c", "nc -lk -s 127.0.0.1 -p " + agentPort + " -e nc " + s.hostAddr() + " " + s.port() + " & exec sleep infinity"}}
 	pause.Dns = route53.SubnetDNS(s.hub, sp.account, sp.region, sp.subnets)
 	honoured := false
@@ -929,6 +1008,8 @@ func (sp *spec) binds(cd containerDef) (out []string) {
 	}
 	return out
 }
+
+var pauseImage = docker.RegisterImage("ecs", "alpine:3")
 
 // labels are the Docker labels the ECS agent puts on task containers.
 func labels(sp *spec, name string) map[string]string {

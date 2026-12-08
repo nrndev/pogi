@@ -29,11 +29,12 @@ var RetrySpeedup = 1.0
 
 // Def is a state machine, a Parallel branch or a Map item processor.
 type Def struct {
-	StartAt        string
-	States         map[string]*State
-	TimeoutSeconds int
-	QueryLanguage  string
-	lang           string // the top-level language, for every nested list too (see setLang)
+	ProcessorConfig struct{ Mode, ExecutionType string }
+	StartAt         string
+	States          map[string]*State
+	TimeoutSeconds  int
+	QueryLanguage   string
+	lang            string // the top-level language, for every nested list too (see setLang)
 }
 
 // setLang gives every state its query language: its own, or the top-level one.
@@ -66,11 +67,12 @@ type State struct {
 	lang                                         string // QueryLanguage or the top-level one (see setLang)
 	InputPath, OutputPath, ResultPath, ItemsPath jpath
 	Parameters, ResultSelector, ItemSelector     any
-	Arguments, Output, Items                     any // JSONata states
+	Label                                        string // names a distributed Map's runs in their ARNs
+	Arguments, Output, Items                     any    // JSONata states
 	Assign, ItemReader                           any
 	Result                                       json.RawMessage
 	TimeoutSeconds, HeartbeatSeconds, Seconds    num
-	TimeoutSecondsPath                           string
+	TimeoutSecondsPath, HeartbeatSecondsPath     string
 	Retry                                        []Retrier
 	Catch                                        []Catcher
 	Choices                                      []map[string]any
@@ -172,167 +174,40 @@ type diag struct {
 
 // parseDef parses and validates a definition.
 func parseDef(src string) (*Def, []diag) {
+	_, diags := checkDefinition(src)
 	if !json.Valid([]byte(src)) {
-		return nil, []diag{{"ERROR", "INVALID_JSON_DESCRIPTION", "The definition is not valid JSON", ""}}
+		return nil, diags
 	}
 	var d Def
 	if err := json.Unmarshal([]byte(src), &d); err != nil {
-		return nil, []diag{{"ERROR", "SCHEMA_VALIDATION_FAILED", err.Error(), ""}}
+		if len(diags) == 0 {
+			diags = []diag{{"ERROR", "SCHEMA_VALIDATION_FAILED", err.Error(), ""}}
+		}
+		return nil, diags
 	}
 	d.setLang(cmp.Or(d.QueryLanguage, "JSONPath"))
-	return &d, d.validate("")
+	return &d, append(diags, d.langChecks("")...)
 }
 
 var stateTypes = map[string]bool{"Pass": true, "Task": true, "Choice": true, "Wait": true, "Succeed": true, "Fail": true, "Parallel": true, "Map": true}
 
-func (d *Def) validate(at string) (out []diag) {
-	bad := func(code, loc, format string, a ...any) {
-		out = append(out, diag{"ERROR", code, fmt.Sprintf(format, a...), loc})
-	}
-	target := func(loc, next string) {
-		if d.States[next] == nil {
-			bad("MISSING_TRANSITION_TARGET", loc, "Missing 'Next' target: %s", next)
-		}
-	}
-	if d.QueryLanguage != "" && at != "" {
-		bad("SCHEMA_VALIDATION_FAILED", at+"/QueryLanguage", "The field 'QueryLanguage' is only allowed at the top level of the definition")
-	} else if d.QueryLanguage != "" && d.QueryLanguage != "JSONPath" && d.QueryLanguage != "JSONata" {
-		bad("SCHEMA_VALIDATION_FAILED", at+"/QueryLanguage", "The field 'QueryLanguage' should be JSONPath or JSONata")
-	}
-	if len(d.States) == 0 {
-		bad("SCHEMA_VALIDATION_FAILED", at+"/States", "The field 'States' should be non-empty")
-	}
-	if d.StartAt == "" {
-		bad("SCHEMA_VALIDATION_FAILED", at+"/StartAt", "The field 'StartAt' should be non-null")
-	} else {
-		target(at+"/StartAt", d.StartAt)
-	}
+// langChecks runs the checks that depend on a state's query language, for every state of the definition.
+func (d *Def) langChecks(at string) (out []diag) {
 	for _, name := range core.SortedKeys(d.States) {
 		st, loc := d.States[name], at+"/States/"+name
-		switch {
-		case st == nil || !stateTypes[st.Type]:
-			bad("SCHEMA_VALIDATION_FAILED", loc+"/Type", "The field 'Type' should be one of Pass, Task, Choice, Wait, Succeed, Fail, Parallel, Map")
+		if st == nil || !stateTypes[st.Type] {
 			continue
 		}
 		out = append(out, st.validateLang(loc, d.lang)...)
-		switch st.Type {
-		case "Succeed", "Fail":
-		case "Choice":
-			if len(st.Choices) == 0 {
-				bad("SCHEMA_VALIDATION_FAILED", loc+"/Choices", "The field 'Choices' should be non-empty")
-			}
-			for i, c := range st.Choices {
-				next, _ := c["Next"].(string)
-				target(fmt.Sprintf("%s/Choices/%d/Next", loc, i), next)
-			}
-			if st.Default != "" {
-				target(loc+"/Default", st.Default)
-			}
-		default:
-			if st.End == (st.Next != "") {
-				bad("SCHEMA_VALIDATION_FAILED", loc, "Exactly one of 'Next' or 'End' is required")
-			} else if !st.End {
-				target(loc+"/Next", st.Next)
+		for i, b := range st.Branches {
+			if b != nil {
+				out = append(out, b.langChecks(fmt.Sprintf("%s/Branches[%d]", loc, i))...)
 			}
 		}
-		switch st.Type {
-		case "Task":
-			if _, _, _, ok := parseResource(st.Resource); !ok {
-				bad("SCHEMA_VALIDATION_FAILED", loc+"/Resource", "Value is not a valid resource ARN: %q", st.Resource)
+		for k, p := range map[string]*Def{"ItemProcessor": st.ItemProcessor, "Iterator": st.Iterator} {
+			if p != nil {
+				out = append(out, p.langChecks(loc+"/"+k)...)
 			}
-		case "Wait":
-			n := 0
-			for _, set := range []bool{st.Seconds.set, st.SecondsPath != "", st.Timestamp != "", st.TimestampPath != ""} {
-				if set {
-					n++
-				}
-			}
-			if n != 1 {
-				bad("SCHEMA_VALIDATION_FAILED", loc, "A Wait state needs exactly one of Seconds, SecondsPath, Timestamp or TimestampPath")
-			}
-		case "Parallel":
-			if len(st.Branches) == 0 {
-				bad("SCHEMA_VALIDATION_FAILED", loc+"/Branches", "The field 'Branches' should be non-empty")
-			}
-			for i, b := range st.Branches {
-				if b == nil {
-					b = &Def{}
-				}
-				out = append(out, b.validate(fmt.Sprintf("%s/Branches/%d", loc, i))...)
-			}
-		case "Map":
-			if p := cmp.Or(st.ItemProcessor, st.Iterator); p == nil {
-				bad("SCHEMA_VALIDATION_FAILED", loc, "The field 'ItemProcessor' should be non-null")
-			} else {
-				out = append(out, p.validate(loc+"/ItemProcessor")...)
-			}
-			for _, f := range []struct {
-				name string
-				lit  num
-				path string
-				max  float64
-			}{{"ToleratedFailureCount", st.ToleratedFailureCount, st.ToleratedFailureCountPath, math.MaxFloat64},
-				{"ToleratedFailurePercentage", st.ToleratedFailurePercentage, st.ToleratedFailurePercentagePath, 100}} {
-				switch {
-				case f.lit.set && f.path != "":
-					bad("SCHEMA_VALIDATION_FAILED", loc, "Only one of '%s' and '%s' is allowed", f.name, f.name+"Path")
-				case f.lit.set && f.lit.expr == "" && (f.lit.f < 0 || f.lit.f > f.max):
-					bad("SCHEMA_VALIDATION_FAILED", loc+"/"+f.name, "The field '%s' is out of range", f.name)
-				}
-			}
-		}
-		for i, c := range st.Catch {
-			target(fmt.Sprintf("%s/Catch/%d/Next", loc, i), c.Next)
-		}
-		// AWS accepts TimeoutSeconds on Task only, and Retry and Catch on Task, Parallel and Map only.
-		if st.TimeoutSeconds.set && st.Type != "Task" {
-			bad("SCHEMA_VALIDATION_FAILED", loc, "Field 'TimeoutSeconds' is not supported")
-		}
-		if len(st.Retry)+len(st.Catch) > 0 && st.Type != "Task" && st.Type != "Parallel" && st.Type != "Map" {
-			bad("SCHEMA_VALIDATION_FAILED", loc, "Field 'Retry' and 'Catch' are not supported")
-		}
-	}
-	if len(out) == 0 { // like AWS, report the flow problems only once the fields are fine
-		out = d.checkFlow(at)
-	}
-	return out
-}
-
-// checkFlow finds a workflow with no terminal state, and states that nothing
-// leads to (the checks AWS makes after the field checks).
-func (d *Def) checkFlow(at string) (out []diag) {
-	terminal, seen := false, map[string]bool{}
-	var visit func(name string)
-	visit = func(name string) {
-		st := d.States[name]
-		if seen[name] || st == nil {
-			return
-		}
-		seen[name] = true
-		next := []string{st.Next, st.Default}
-		for _, c := range st.Choices {
-			n, _ := c["Next"].(string)
-			next = append(next, n)
-		}
-		for _, c := range st.Catch {
-			next = append(next, c.Next)
-		}
-		for _, n := range next {
-			if n != "" {
-				visit(n)
-			}
-		}
-	}
-	for _, st := range d.States {
-		terminal = terminal || st != nil && (st.End || st.Type == "Succeed" || st.Type == "Fail")
-	}
-	if !terminal && len(d.States) > 0 {
-		out = append(out, diag{"ERROR", "MISSING_END_STATE", "Workflow has no terminal state", at})
-	}
-	visit(d.StartAt)
-	for _, name := range core.SortedKeys(d.States) {
-		if !seen[name] && d.States[name] != nil && d.StartAt != "" && d.States[d.StartAt] != nil {
-			out = append(out, diag{"ERROR", "MISSING_TRANSITION_TARGET", fmt.Sprintf("State %q is not reachable.", name), at + "/States/" + name})
 		}
 	}
 	return out
@@ -391,13 +266,23 @@ var (
 	errTimedOut = errors.New("execution timed out")
 )
 
+// named puts the state and its entry event in front of a States.Runtime cause, as AWS does.
+func (t *thread) named(err error) error {
+	var f *failure
+	const lead = "An error occurred while executing the state"
+	if t.test || !errors.As(err, &f) || f.name != "States.Runtime" || strings.HasPrefix(f.cause, lead) || strings.HasPrefix(f.cause, "Reference path") {
+		return err
+	}
+	return &failure{f.name, fmt.Sprintf("%s '%s' (entered at the event id #%d). %s", lead, t.state, t.enterID, f.cause)}
+}
+
 // matches applies ErrorEquals; States.Runtime is terminal and never matches.
 func matches(names []string, err string) bool {
 	if err == "States.Runtime" || err == "States.DataLimitExceeded" {
 		return false
 	}
 	for _, n := range names {
-		if n == err || n == "States.ALL" || n == "States.TaskFailed" && !strings.HasSuffix(err, "Timeout") {
+		if n == err || n == "States.ALL" || n == "States.TaskFailed" && !strings.HasSuffix(err, "Timeout") && err != "States.ExceedToleratedFailureThreshold" {
 			return true
 		}
 	}
@@ -412,13 +297,16 @@ type shared struct {
 	ex    *Execution
 	input any  // parsed execution input, $$.Execution.Input
 	test  bool // TestState: no sleeping, no retries
+	mock  *testMock
 }
 
 // thread walks one list of states: the execution, a Parallel branch or a Map iteration.
 type thread struct {
 	*shared
 	ctx      context.Context
-	prev     int // id of this thread's last event
+	top      bool // the execution's own thread: it notes where a redrive would resume
+	quiet    bool // a distributed Map item: its events stay out of the parent's history
+	prev     int  // id of this thread's last event
 	state    string
 	entered  time.Time
 	enterID  int // id of the StateEntered event
@@ -445,7 +333,7 @@ var (
 // event appends to the execution history unless the execution already ended.
 func (t *thread) event(typ string, details map[string]any) {
 	t.s.mu.Lock()
-	if t.ex.Status == "RUNNING" {
+	if t.ex.Status == "RUNNING" && !t.quiet {
 		t.prev = addEvent(t.ex, t.prev, typ, details)
 	}
 	t.s.mu.Unlock()
@@ -510,6 +398,11 @@ func (t *thread) exec(d *Def, input any) (any, error) {
 		if st == nil {
 			return nil, runtimeErr("State '%s' does not exist", name)
 		}
+		if t.top {
+			t.s.mu.Lock()
+			t.ex.ResumeState, t.ex.ResumeInput, t.ex.ResumeVars = name, js(input), maps.Clone(t.vars)
+			t.s.mu.Unlock()
+		}
 		out, next, err := t.step(name, st, input)
 		if err != nil || next == "" {
 			return out, err
@@ -539,7 +432,7 @@ func (t *thread) step(name string, st *State, raw any) (out any, next string, er
 		}
 		next = ""
 	case "Fail":
-		return nil, "", t.fail(st, raw)
+		return nil, "", t.named(t.fail(st, raw))
 	case "Task", "Parallel", "Map":
 		out, next, err = t.retry(st, raw)
 	default:
@@ -549,7 +442,7 @@ func (t *thread) step(name string, st *State, raw any) (out any, next string, er
 		if st.Type == "Task" && errors.Is(err, errAborted) { // cut by a sibling's failure or a stop
 			t.event("TaskStateAborted", nil)
 		}
-		return nil, "", err
+		return nil, "", t.named(err)
 	}
 	exited := map[string]any{"name": name, "output": js(out), "outputDetails": notTruncated}
 	if t.assigned != nil {
@@ -620,6 +513,9 @@ func (t *thread) outputPath(st *State, v any) (any, error) {
 
 // resultOut applies ResultPath and OutputPath.
 func (t *thread) resultOut(st *State, raw, res any) (any, error) {
+	if _, ok := t.inspect["afterResultSelector"]; !ok { // without a ResultSelector the result passes through
+		t.note("afterResultSelector", res)
+	}
 	out, err := t.resultPath(st.ResultPath, raw, res)
 	if err != nil {
 		return nil, err
@@ -672,7 +568,7 @@ func (t *thread) choice(st *State, raw any) (any, string, error) {
 		}
 	}
 	if next == "" {
-		return nil, "", &failure{"States.NoChoiceMatched", "No Choice Rules matched and no Default was specified"}
+		return nil, "", runtimeErr("Failed to transition out of the state. The state does not point to a next state.")
 	}
 	out, err := t.outputPath(st, eff)
 	return out, next, err
@@ -695,7 +591,7 @@ func (t *thread) waitState(st *State, raw any) (any, error) {
 		}
 		d = seconds(f)
 	case st.SecondsPath != "":
-		v, err := t.path(st.SecondsPath, eff, "SecondsPath")
+		v, err := t.pathOrRuntime(st.SecondsPath, eff, "The SecondsPath parameter does not reference an input value: %s")
 		if err != nil {
 			return nil, err
 		}
@@ -711,7 +607,7 @@ func (t *thread) waitState(st *State, raw any) (any, error) {
 				return nil, err
 			}
 		} else if st.TimestampPath != "" {
-			if v, err = t.path(st.TimestampPath, eff, "TimestampPath"); err != nil {
+			if v, err = t.pathOrRuntime(st.TimestampPath, eff, "The TimestampPath parameter does not reference an input value: %s"); err != nil {
 				return nil, err
 			}
 		}
@@ -755,6 +651,9 @@ func (t *thread) fail(st *State, raw any) error {
 		if err != nil {
 			return err
 		}
+		if _, ok := v.(string); !ok {
+			return runtimeErr("The value referenced by ErrorPath must be a string, but the value was: %s", js(v))
+		}
 		f.name = text(v)
 	}
 	if st.CausePath != "" {
@@ -762,9 +661,37 @@ func (t *thread) fail(st *State, raw any) error {
 		if err != nil {
 			return err
 		}
+		if _, ok := v.(string); !ok {
+			return runtimeErr("The value referenced by CausePath must be a string, but the value was: %s", js(v))
+		}
 		f.cause = text(v)
 	}
 	return f
+}
+
+// pathOrRuntime looks a path up; a path that selects nothing is a States.Runtime error worded by missing.
+func (t *thread) pathOrRuntime(p string, input any, missing string) (any, error) {
+	v, ok, err := t.lookup(p, input)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, runtimeErr(missing, p)
+	}
+	return v, nil
+}
+
+// secondsPath reads a TimeoutSecondsPath or HeartbeatSecondsPath: a positive whole number of seconds.
+func (t *thread) secondsPath(p string, input any, field string) (int, error) {
+	v, err := t.pathOrRuntime(p, input, "The "+field+" parameter does not reference an input value: %s")
+	if err != nil {
+		return 0, err
+	}
+	n, err := integer(v)
+	if err != nil || n <= 0 {
+		return 0, runtimeErr("The %s parameter cannot be parsed as a long value: %s == %s", field, p, js(v))
+	}
+	return n, nil
 }
 
 // sleep waits (capped at MaxWait) unless the execution stops first.
@@ -785,6 +712,11 @@ func (t *thread) sleep(d time.Duration) error {
 // retry runs a Task, Parallel or Map state with its Retry and Catch rules.
 func (t *thread) retry(st *State, raw any) (any, string, error) {
 	tries := make([]int, len(st.Retry))
+	if t.mock != nil {
+		for i := range tries {
+			tries[i] = t.mock.retryCount
+		}
+	}
 	for {
 		out, err := t.attempt(st, raw)
 		var f *failure
@@ -795,6 +727,9 @@ func (t *thread) retry(st *State, raw any) (any, string, error) {
 		if i >= 0 && tries[i] < st.Retry[i].attempts() {
 			if t.test {
 				t.status = "RETRIABLE"
+				if t.inspect != nil {
+					t.inspect["errorDetails"] = map[string]any{"retryBackoffIntervalSeconds": int(st.Retry[i].delay(tries[i]) / time.Second), "retryIndex": i}
+				}
 				return nil, "", f
 			}
 			d := st.Retry[i].delay(tries[i])
@@ -805,9 +740,15 @@ func (t *thread) retry(st *State, raw any) (any, string, error) {
 			}
 			continue
 		}
-		for _, c := range st.Catch {
+		if i >= 0 && t.inspect != nil { // the matching retrier has no attempts left
+			t.inspect["errorDetails"] = map[string]any{"retryIndex": i}
+		}
+		for ci, c := range st.Catch {
 			if matches(c.ErrorEquals, f.name) {
 				t.caught = f
+				if t.inspect != nil {
+					t.inspect["errorDetails"] = map[string]any{"catchIndex": ci}
+				}
 				errOut := map[string]any{"Error": f.name, "Cause": f.cause}
 				if st.lang == "JSONata" {
 					out, err := t.jfinish(c.Assign, c.Output, bind{input: raw, errOut: errOut, hasErr: true}, errOut)
@@ -835,7 +776,9 @@ func (t *thread) attempt(st *State, raw any) (any, error) {
 	case "Task":
 		res, err = t.task(st, raw, eff)
 	case "Parallel":
-		if res, err = t.params(st, eff); err == nil {
+		if res, err = t.params(st, eff); err == nil && t.mock != nil {
+			res, err = t.mocked(st, len(st.Branches))
+		} else if err == nil {
 			res, err = t.parallel(st, res)
 		}
 	case "Map":
@@ -869,11 +812,15 @@ func (t *thread) task(st *State, raw, eff any) (any, error) {
 	if mode == "waitForTaskToken" || svc == "activity" {
 		t.token = newToken()
 		w = t.s.expect(t.token)
+		w.resource = st.Resource
 		defer t.s.forget(t.token)
 	}
 	params, err := t.params(st, eff)
 	if err != nil {
 		return nil, err
+	}
+	if t.mock != nil {
+		return t.mocked(st, -1)
 	}
 	secs, err := t.numField(st, st.TimeoutSeconds, "TimeoutSeconds", raw)
 	if err != nil {
@@ -881,13 +828,9 @@ func (t *thread) task(st *State, raw, eff any) (any, error) {
 	}
 	timeout := seconds(secs)
 	if st.TimeoutSecondsPath != "" {
-		v, err := t.path(st.TimeoutSecondsPath, raw, "TimeoutSecondsPath")
+		n, err := t.secondsPath(st.TimeoutSecondsPath, raw, "TimeoutSecondsPath")
 		if err != nil {
 			return nil, err
-		}
-		n, err := integer(v)
-		if err != nil || n <= 0 {
-			return nil, runtimeErr("TimeoutSecondsPath must select a positive integer, got %s", js(v))
 		}
 		timeout = time.Duration(n) * time.Second
 	}
@@ -899,9 +842,19 @@ func (t *thread) task(st *State, raw, eff any) (any, error) {
 		deadline = tm.C
 		limits["timeoutInSeconds"] = int(timeout / time.Second)
 	}
-	if hb, err := t.numField(st, st.HeartbeatSeconds, "HeartbeatSeconds", raw); err != nil {
+	hb, err := t.numField(st, st.HeartbeatSeconds, "HeartbeatSeconds", raw)
+	if err == nil && st.HeartbeatSecondsPath != "" {
+		var n int
+		n, err = t.secondsPath(st.HeartbeatSecondsPath, raw, "HeartbeatSecondsPath")
+		hb = float64(n)
+	}
+	if err != nil {
 		return nil, err
-	} else if hb > 0 {
+	}
+	if w != nil {
+		w.hb = seconds(hb)
+	}
+	if hb > 0 {
 		limits["heartbeatInSeconds"] = int(hb)
 	}
 	switch svc {
@@ -969,9 +922,36 @@ func (t *thread) await(deadline <-chan time.Time, f func() (any, error)) (any, e
 
 // recv waits for SendTaskSuccess/Failure, recording when an activity worker picks the task up.
 func (t *thread) recv(w *waiter, deadline <-chan time.Time) (any, error) {
-	started := func(name string) { t.event("ActivityStarted", map[string]any{"workerName": name}) }
+	var hbTimer *time.Timer // runs once a worker has the task, and restarts on each heartbeat
+	var hbDue <-chan time.Time
+	restart := func() {
+		if w.hb <= 0 {
+			return
+		}
+		if hbTimer != nil {
+			hbTimer.Stop()
+		}
+		hbTimer = time.NewTimer(w.hb)
+		hbDue = hbTimer.C
+	}
+	defer func() {
+		if hbTimer != nil {
+			hbTimer.Stop()
+		}
+	}()
+	started := func(name string) {
+		t.event("ActivityStarted", map[string]any{"workerName": name})
+		restart()
+	}
 	for {
 		select {
+		case <-w.beat:
+			if hbDue != nil {
+				restart()
+			}
+		case <-hbDue:
+			t.s.expire(t.token, w.resource)
+			return nil, &failure{"States.Timeout", ""}
 		case name := <-w.started:
 			started(name)
 		case r := <-w.done:
@@ -982,11 +962,26 @@ func (t *thread) recv(w *waiter, deadline <-chan time.Time) (any, error) {
 			}
 			return r.v, r.err
 		case <-deadline:
+			t.s.expire(t.token, w.resource)
 			return nil, &failure{"States.Timeout", ""}
 		case <-t.ctx.Done():
 			return nil, errAborted
 		}
 	}
+}
+
+// expire remembers that a task timed out, so its token is answered with TaskTimedOut afterwards.
+func (s *Service) expire(token, resource string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireLocked(token, resource)
+}
+
+func (s *Service) expireLocked(token, resource string) {
+	if len(s.expired) >= 1000 { // ponytail: a plain reset; keep an LRU if old tokens must stay answerable
+		clear(s.expired)
+	}
+	s.expired[token] = resource
 }
 
 // child waits for an execution started by states:startExecution.sync.
@@ -1192,7 +1187,10 @@ func (t *thread) mapState(st *State, eff any) (any, error) {
 	}
 	items, ok := v.([]any)
 	if !ok {
-		return nil, runtimeErr("The Items of a Map state must be an array, got %s", js(v))
+		if st.lang == "JSONata" {
+			return nil, runtimeErr("The Items of a Map state must be an array, got %s", js(v))
+		}
+		return nil, runtimeErr("Reference path %q must point to array.", st.ItemsPath.path())
 	}
 	t.note("afterItemsPath", items)
 	n, err := t.numField(st, st.MaxConcurrency, "MaxConcurrency", eff)
@@ -1215,6 +1213,16 @@ func (t *thread) mapState(st *State, eff any) (any, error) {
 	proc, sel := cmp.Or(st.ItemProcessor, st.Iterator), st.ItemSelector
 	if sel == nil {
 		sel = st.Parameters
+	}
+	if t.mock != nil {
+		return t.mockedMap(st, items, eff, sel, int(n))
+	}
+	if proc.ProcessorConfig.Mode == "DISTRIBUTED" {
+		count, pct, err := t.tolerance(st, eff)
+		if err != nil {
+			return nil, err
+		}
+		return t.distributedMap(st, items, int(n), count, pct, proc, sel, eff)
 	}
 	t.event("MapStateStarted", map[string]any{"length": len(items)})
 	out := make([]any, len(items))
@@ -1256,6 +1264,35 @@ func (t *thread) mapState(st *State, eff any) (any, error) {
 	return out, nil
 }
 
+// tolerance reads a Map state's tolerated failure count and percentage.
+func (t *thread) tolerance(st *State, eff any) (int, float64, error) {
+	count, err := t.numField(st, st.ToleratedFailureCount, "ToleratedFailureCount", eff)
+	if err != nil {
+		return 0, 0, err
+	}
+	pct, err := t.numField(st, st.ToleratedFailurePercentage, "ToleratedFailurePercentage", eff)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, p := range []struct {
+		path string
+		to   *float64
+	}{{st.ToleratedFailureCountPath, &count}, {st.ToleratedFailurePercentagePath, &pct}} {
+		if p.path != "" {
+			v, err := t.path(p.path, eff, "ToleratedFailure path")
+			if err != nil {
+				return 0, 0, err
+			}
+			f, ok := v.(float64)
+			if !ok {
+				return 0, 0, runtimeErr("%s must select a number, got %s", p.path, js(v))
+			}
+			*p.to = f
+		}
+	}
+	return int(count), pct, nil
+}
+
 // fan runs n child threads, at most limit at once (0 = all), and stops the rest when one fails.
 func (t *thread) fan(n, limit int, f func(i int, c *thread) error) error {
 	ctx, cancel := context.WithCancel(t.ctx)
@@ -1275,7 +1312,7 @@ func (t *thread) fan(n, limit int, f func(i int, c *thread) error) error {
 		if ctx.Err() != nil {
 			break
 		}
-		c := &thread{shared: t.shared, ctx: ctx, prev: t.prev, vars: maps.Clone(t.vars)}
+		c := &thread{shared: t.shared, ctx: ctx, prev: t.prev, vars: maps.Clone(t.vars), quiet: t.quiet}
 		wg.Go(func() {
 			defer func() { <-sem }()
 			if err := f(i, c); err != nil {

@@ -8,6 +8,7 @@ package timestreaminfluxdb
 import (
 	"cmp"
 	"encoding/json"
+	"github.com/nrndev/pogi/internal/docker"
 	"maps"
 	"net/http"
 	"regexp"
@@ -128,7 +129,7 @@ var (
 func newID() string { return core.RandString(10, "abcdefghijklmnopqrstuvwxyz0123456789") }
 
 func (i *instance) spec() rds.Spec {
-	return rds.Spec{Image: "influxdb:2", Port: 8086, Host: i.Pogi.HostPort, Data: "/var/lib/influxdb2", Hello: "GET /health HTTP/1.0\r\n\r\n",
+	return rds.Spec{Image: image, Port: 8086, Host: i.Pogi.HostPort, Data: "/var/lib/influxdb2", Hello: "GET /health HTTP/1.0\r\n\r\n",
 		Env: []string{"DOCKER_INFLUXDB_INIT_MODE=setup", "DOCKER_INFLUXDB_INIT_USERNAME=" + i.Username, "DOCKER_INFLUXDB_INIT_PASSWORD=" + i.Pogi.Password,
 			"DOCKER_INFLUXDB_INIT_ORG=" + i.Organization, "DOCKER_INFLUXDB_INIT_BUCKET=" + i.Bucket, "DOCKER_INFLUXDB_INIT_ADMIN_TOKEN=" + i.Token}}
 }
@@ -526,3 +527,5 @@ func (s *Service) Inspect(table, name string) any {
 	}
 	return nil
 }
+
+var image = docker.RegisterImage("timestream-influxdb", "influxdb:2")

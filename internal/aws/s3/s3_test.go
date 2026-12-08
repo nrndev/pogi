@@ -994,3 +994,76 @@ func TestPagingParameters(t *testing.T) {
 		}
 	}
 }
+
+// A new object is SSE-S3 encrypted unless the request or the bucket default says otherwise; a copy takes the
+// destination's default, not the source's encryption; GetBucketEncryption shows the whole rule.
+func TestDefaultEncryption(t *testing.T) {
+	c, _, _ := setup(t)
+	b := aws.String("enc")
+	must(c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: b}))
+	head := func(k string) *s3.HeadObjectOutput {
+		return must(c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: b, Key: aws.String(k)}))
+	}
+
+	put := must(c.PutObject(ctx, &s3.PutObjectInput{Bucket: b, Key: aws.String("plain"), Body: strings.NewReader("x")}))
+	if put.ServerSideEncryption != types.ServerSideEncryptionAes256 || head("plain").ServerSideEncryption != types.ServerSideEncryptionAes256 {
+		t.Fatalf("put %q, head %q; want AES256", put.ServerSideEncryption, head("plain").ServerSideEncryption)
+	}
+	ge := must(c.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{Bucket: b}))
+	if r := ge.ServerSideEncryptionConfiguration.Rules[0]; r.BucketKeyEnabled == nil || r.BlockedEncryptionTypes == nil {
+		t.Fatalf("default rule %+v shows no blocked types", r)
+	}
+
+	// explicit SSE-KMS stays; a copy without headers takes the bucket default (AES256), not the source's KMS
+	must(c.PutObject(ctx, &s3.PutObjectInput{Bucket: b, Key: aws.String("kms"), Body: strings.NewReader("x"),
+		ServerSideEncryption: types.ServerSideEncryptionAwsKms, SSEKMSKeyId: aws.String("k1")}))
+	if h := head("kms"); h.ServerSideEncryption != types.ServerSideEncryptionAwsKms || aws.ToString(h.SSEKMSKeyId) != "k1" {
+		t.Fatalf("kms object: %q %q", h.ServerSideEncryption, aws.ToString(h.SSEKMSKeyId))
+	}
+	cp := must(c.CopyObject(ctx, &s3.CopyObjectInput{Bucket: b, Key: aws.String("copy"), CopySource: aws.String("enc/kms")}))
+	if cp.ServerSideEncryption != types.ServerSideEncryptionAes256 || head("copy").ServerSideEncryption != types.ServerSideEncryptionAes256 {
+		t.Fatalf("copy %q; want AES256", cp.ServerSideEncryption)
+	}
+	if head("kms").ServerSideEncryption != types.ServerSideEncryptionAwsKms {
+		t.Fatal("the copy changed its source")
+	}
+
+	// multipart: Create, UploadPart and Complete all name the default
+	mp := must(c.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: b, Key: aws.String("big")}))
+	if mp.ServerSideEncryption != types.ServerSideEncryptionAes256 {
+		t.Fatalf("create multipart %q", mp.ServerSideEncryption)
+	}
+	pt := must(c.UploadPart(ctx, &s3.UploadPartInput{Bucket: b, Key: aws.String("big"), UploadId: mp.UploadId, PartNumber: aws.Int32(1), Body: strings.NewReader("x")}))
+	done := must(c.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: b, Key: aws.String("big"), UploadId: mp.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: pt.ETag, ChecksumCRC32: pt.ChecksumCRC32}}}}))
+	if pt.ServerSideEncryption != types.ServerSideEncryptionAes256 || done.ServerSideEncryption != types.ServerSideEncryptionAes256 {
+		t.Fatalf("part %q, complete %q", pt.ServerSideEncryption, done.ServerSideEncryption)
+	}
+
+	// a KMS bucket default applies, with its key
+	must(c.PutBucketEncryption(ctx, &s3.PutBucketEncryptionInput{Bucket: b, ServerSideEncryptionConfiguration: &types.ServerSideEncryptionConfiguration{
+		Rules: []types.ServerSideEncryptionRule{{ApplyServerSideEncryptionByDefault: &types.ServerSideEncryptionByDefault{
+			SSEAlgorithm: types.ServerSideEncryptionAwsKms, KMSMasterKeyID: aws.String("k2")}, BucketKeyEnabled: aws.Bool(true)}}}}))
+	must(c.PutObject(ctx, &s3.PutObjectInput{Bucket: b, Key: aws.String("dflt"), Body: strings.NewReader("x")}))
+	if h := head("dflt"); h.ServerSideEncryption != types.ServerSideEncryptionAwsKms || aws.ToString(h.SSEKMSKeyId) != "k2" || !aws.ToBool(h.BucketKeyEnabled) {
+		t.Fatalf("kms default: %q %q %v", h.ServerSideEncryption, aws.ToString(h.SSEKMSKeyId), aws.ToBool(h.BucketKeyEnabled))
+	}
+	got := must(c.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{Bucket: b})).ServerSideEncryptionConfiguration.Rules[0]
+	if got.BlockedEncryptionTypes == nil || len(got.BlockedEncryptionTypes.EncryptionType) != 1 || got.BlockedEncryptionTypes.EncryptionType[0] != types.EncryptionTypeSseC {
+		t.Fatalf("stored rule shows %+v; want SSE-C blocked", got.BlockedEncryptionTypes)
+	}
+}
+
+// CompleteMultipartUpload names the object in Location the way S3 writes a key: a space is +, a slash is %2F.
+func TestCompleteUploadLocationEscapesKey(t *testing.T) {
+	c, _, _ := setup(t)
+	b, k := aws.String("loc"), aws.String("two parts/x.bin")
+	must(c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: b}))
+	mp := must(c.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: b, Key: k}))
+	pt := must(c.UploadPart(ctx, &s3.UploadPartInput{Bucket: b, Key: k, UploadId: mp.UploadId, PartNumber: aws.Int32(1), Body: strings.NewReader("x")}))
+	done := must(c.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: b, Key: k, UploadId: mp.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: pt.ETag, ChecksumCRC32: pt.ChecksumCRC32}}}}))
+	if !strings.HasSuffix(aws.ToString(done.Location), "/loc/two+parts%2Fx.bin") {
+		t.Fatalf("Location = %q", aws.ToString(done.Location))
+	}
+}

@@ -26,7 +26,7 @@ type snapPogi struct {
 
 // DBClusterSnapshot is a manual snapshot of a DB cluster.
 type DBClusterSnapshot struct {
-	AvailabilityZones                []string
+	AvailabilityZones                []string `query:",empty"`
 	DBClusterSnapshotIdentifier      string
 	DBClusterIdentifier              string
 	SnapshotCreateTime               time.Time
@@ -46,7 +46,7 @@ type DBClusterSnapshot struct {
 	KmsKeyId                         string `json:",omitempty"`
 	DBClusterSnapshotArn             string
 	IAMDatabaseAuthenticationEnabled bool
-	TagList                          []Tag
+	TagList                          []Tag `query:",empty"`
 	DbClusterResourceId              string
 	StorageType                      string
 	Pogi                             snapPogi `json:"pogi" query:"-"`
@@ -148,7 +148,7 @@ func (s *Service) dump(name, engine, pw, file string) error {
 
 type snapshotAttribute struct {
 	AttributeName   string
-	AttributeValues []string
+	AttributeValues []string `query:",empty"`
 }
 
 // describeDBSnapshotAttributes: snapshots are not shared, so "restore" names no accounts.
@@ -221,7 +221,7 @@ func (s *Service) clusterSnapshot(c *core.Ctx, id string) (*DBClusterSnapshot, e
 	if sn := s.st.ClusterSnapshots[key(c, ident(id))]; sn != nil {
 		return sn, nil
 	}
-	return nil, core.Errorf(404, "DBClusterSnapshotNotFoundFault", "DBClusterSnapshot %s not found.", id)
+	return nil, core.Errorf(404, "DBClusterSnapshotNotFoundFault", "DBClusterSnapshot not found: %s", id)
 }
 
 func (s *Service) describeDBClusterSnapshots(c *core.Ctx, in *clusterSnapshotInput) (any, error) {
@@ -298,6 +298,10 @@ func (s *Service) restoreDBInstance(c *core.Ctx, in *restoreInstanceInput) (any,
 		if err != nil {
 			s.mu.Unlock()
 			return nil, err
+		}
+		if ci.Engine != "" && ci.Engine != sn.Engine {
+			s.mu.Unlock()
+			return nil, combo("Requested DBSnapshot and Engine are incompatible.")
 		}
 		ci.Engine, ci.EngineVersion, ci.MasterUsername, ci.DBName = sn.Engine, sn.EngineVersion, sn.MasterUsername, sn.Pogi.DBName
 		ci.DBInstanceClass, ci.AllocatedStorage = cmp.Or(ci.DBInstanceClass, sn.Pogi.Class), cmp.Or(ci.AllocatedStorage, sn.AllocatedStorage)
@@ -430,9 +434,12 @@ func (s *Service) copyDBSnapshot(c *core.Ctx, in *struct {
 	if in.SourceRegion != "" && in.SourceRegion != from.Region {
 		return nil, invalid("SourceRegion %s is not the region of the source snapshot (%s).", in.SourceRegion, from.Region)
 	}
+	if _, _, _, _, isARN := core.ParseARN(in.SourceDBSnapshotIdentifier); !isARN && !idRe.MatchString(in.SourceDBSnapshotIdentifier) {
+		return nil, invalid("Invalid snapshot identifier:  %s", in.SourceDBSnapshotIdentifier)
+	}
 	src, err := s.snapshot(from, in.SourceDBSnapshotIdentifier)
 	if err != nil {
-		return nil, err
+		return nil, core.Errorf(404, "DBSnapshotNotFound", "Requested snapshot %s not found in source region %s", in.SourceDBSnapshotIdentifier, from.Region)
 	}
 	if src.Status != "available" {
 		return nil, core.Errorf(400, "InvalidDBSnapshotState", "Cannot copy the snapshot %s because it is in state %s.", src.DBSnapshotIdentifier, src.Status)

@@ -331,7 +331,7 @@ func TestSignUpAndTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc.Reset()
-	a.fails("GetUser", M{"AccessToken": access}, "NotAuthorizedException")
+	a.fails("GetUser", M{"AccessToken": access}, "ResourceNotFoundException") // the pool is gone, as after DeleteUserPool
 	if err := svc.Load(snap); err != nil {
 		t.Fatal(err)
 	}
@@ -724,8 +724,13 @@ func TestMFA(t *testing.T) {
 	answer := M{"ClientId": id, "ChallengeName": "SMS_MFA", "Session": ch["Session"], "ChallengeResponses": M{"USERNAME": "gus", "SMS_MFA_CODE": "x"}}
 	a.fails("RespondToAuthChallenge", answer, "CodeMismatchException")
 	answer["ChallengeResponses"].(M)["SMS_MFA_CODE"] = code.Code // the same session may retry
-	verifyJWT(t, a.url, pool, str(a.must("RespondToAuthChallenge", answer), "AuthenticationResult", "AccessToken"))
+	access := str(a.must("RespondToAuthChallenge", answer), "AuthenticationResult", "AccessToken")
+	verifyJWT(t, a.url, pool, access)
 
+	// a software token must be registered before it can be turned on
+	a.fails("AdminSetUserMFAPreference", M{"UserPoolId": pool, "Username": "gus", "SoftwareTokenMfaSettings": M{"Enabled": true}}, "InvalidParameterException")
+	secret := str(a.must("AssociateSoftwareToken", M{"AccessToken": access}), "SecretCode")
+	a.must("VerifySoftwareToken", M{"AccessToken": access, "UserCode": totpNow(secret)})
 	a.must("AdminSetUserMFAPreference", M{"UserPoolId": pool, "Username": "gus", "SoftwareTokenMfaSettings": M{"Enabled": true, "PreferredMfa": true}})
 	if u := a.must("AdminGetUser", M{"UserPoolId": pool, "Username": "gus"}); u["PreferredMfaSetting"] != "SOFTWARE_TOKEN_MFA" {
 		t.Fatalf("user = %v", u)
@@ -735,7 +740,7 @@ func TestMFA(t *testing.T) {
 		t.Fatalf("challenge = %v", ch)
 	}
 	a.must("RespondToAuthChallenge", M{"ClientId": id, "ChallengeName": "SOFTWARE_TOKEN_MFA", "Session": ch["Session"],
-		"ChallengeResponses": M{"USERNAME": "gus", "SOFTWARE_TOKEN_MFA_CODE": "123456"}})
+		"ChallengeResponses": M{"USERNAME": "gus", "SOFTWARE_TOKEN_MFA_CODE": totpNow(secret)}})
 }
 
 const triggers = `
@@ -1162,8 +1167,8 @@ func TestFlociLowFixes(t *testing.T) {
 		"EmailConfiguration": M{"EmailSendingAccount": "DEVELOPER", "From": "Acme <noreply@acme.test>"}})
 	cl := a.client(M{"UserPoolId": pool, "ClientName": "x", "AllowedOAuthFlowsUserPoolClient": true, "AllowedOAuthFlows": []string{"code"},
 		"AllowedOAuthScopes": []string{"openid"}, "CallbackURLs": []string{"http://localhost:3000/cb"}})
-	if f, _ := cl["ExplicitAuthFlows"].([]any); len(f) != 3 {
-		t.Errorf("ExplicitAuthFlows = %v, want the three defaults", f)
+	if f, ok := cl["ExplicitAuthFlows"]; ok { // the recorded AWS answer leaves it out when none was asked for
+		t.Errorf("ExplicitAuthFlows = %v, want it left out", f)
 	}
 	id := str(cl, "ClientId")
 	a.must("SignUp", M{"ClientId": id, "Username": "u1", "Password": "Passw0rd!", "UserAttributes": []M{{"Name": "email", "Value": "u1@example.com"}}})
@@ -1184,5 +1189,183 @@ func TestFlociLowFixes(t *testing.T) {
 	res, err := browser.Get(a.url + "/oauth2/authorize?" + q.Encode())
 	if err != nil || !strings.Contains(res.Header.Get("Location"), "error=invalid_scope") || !strings.Contains(res.Header.Get("Location"), "state=s1") {
 		t.Errorf("authorize with a refused scope: %v %v", res, err)
+	}
+}
+
+// Client secrets: two at most, a chosen value is not sent back, the last one cannot be deleted blind.
+func TestClientSecretsAndRules(t *testing.T) {
+	a, _ := setup(t)
+	pool := a.pool(M{})
+	cl := a.client(M{"UserPoolId": pool, "ClientName": "x", "GenerateSecret": true})
+	id := str(cl, "ClientId")
+	added := a.must("AddUserPoolClientSecret", M{"UserPoolId": pool, "ClientId": id, "ClientSecret": "Cust0mRotationSecretValue0123456"})
+	d := added["ClientSecretDescriptor"].(M)
+	if _, ok := d["ClientSecretValue"]; ok {
+		t.Error("a chosen secret value was sent back")
+	}
+	if !strings.HasPrefix(str(d, "ClientSecretId"), id+"--") {
+		t.Errorf("secret id = %v", d["ClientSecretId"])
+	}
+	a.fails("AddUserPoolClientSecret", M{"UserPoolId": pool, "ClientId": id}, "LimitExceededException")
+
+	// MFA ON needs one method; OPTIONAL with every method off is allowed.
+	a.fails("SetUserPoolMfaConfig", M{"UserPoolId": pool, "MfaConfiguration": "ON"}, "InvalidParameterException")
+	a.must("SetUserPoolMfaConfig", M{"UserPoolId": pool, "MfaConfiguration": "OPTIONAL", "SoftwareTokenMfaConfiguration": M{"Enabled": false}})
+
+	// AdminDeleteSoftwareToken refuses a user with no token.
+	a.must("AdminCreateUser", M{"UserPoolId": pool, "Username": "u1"})
+	a.fails("AdminDeleteSoftwareToken", M{"UserPoolId": pool, "Username": "u1"}, "ResourceNotFoundException")
+}
+
+// Custom attribute bounds, immutable attributes and required attributes are held on every write.
+func TestAttributeRules(t *testing.T) {
+	a, _ := setup(t)
+	pool := a.pool(M{"Schema": []M{
+		{"Name": "score", "AttributeDataType": "Number", "Mutable": true, "NumberAttributeConstraints": M{"MinValue": "1", "MaxValue": "10"}},
+		{"Name": "fixed", "AttributeDataType": "String", "Mutable": false},
+	}})
+	id := str(a.client(M{"UserPoolId": pool, "ClientName": "c"}), "ClientId")
+	up := func(v string) M {
+		return M{"ClientId": id, "Username": "u", "Password": "Passw0rd!", "UserAttributes": []M{{"Name": "custom:score", "Value": v}}}
+	}
+	for v, want := range map[string]string{"11": "MAX_VALUE_VALIDATION", "0": "MIN_VALUE_VALIDATION", "abc": "1 validation error"} {
+		if e := a.fails("SignUp", up(v), "InvalidParameterException"); !strings.Contains(e.Message, want) {
+			t.Errorf("SignUp %q: %s", v, e.Message)
+		}
+	}
+	a.must("SignUp", up("10"))
+	e := a.fails("AdminUpdateUserAttributes", M{"UserPoolId": pool, "Username": "u", "UserAttributes": []M{{"Name": "custom:score", "Value": "11"}}}, "InvalidParameterException")
+	if e.Message != "user.custom:score: Number must be less than 10\n" {
+		t.Errorf("update message = %q", e.Message)
+	}
+	a.fails("AdminUpdateUserAttributes", M{"UserPoolId": pool, "Username": "u", "UserAttributes": []M{{"Name": "custom:fixed", "Value": "x"}}}, "InvalidParameterException")
+	e = a.fails("AdminDeleteUserAttributes", M{"UserPoolId": pool, "Username": "u", "UserAttributeNames": []string{"custom:nope"}}, "InvalidParameterException")
+	if !strings.Contains(e.Message, "could not be determined") {
+		t.Errorf("delete message = %q", e.Message)
+	}
+}
+
+// Tag keys, password edges and page tokens are refused as AWS refuses them.
+func TestInputEdges(t *testing.T) {
+	a, _ := setup(t)
+	pool := a.pool(M{})
+	arn := str(a.must("DescribeUserPool", M{"UserPoolId": pool}), "UserPool", "Arn")
+	a.fails("TagResource", M{"ResourceArn": arn, "Tags": M{"aws:x": "1"}}, "InvalidParameterException")
+	a.fails("TagResource", M{"ResourceArn": arn, "Tags": M{strings.Repeat("q", 129): "1"}}, "InvalidParameterException")
+	a.must("TagResource", M{"ResourceArn": arn, "Tags": M{strings.Repeat("q", 128): "1"}})
+	a.must("AdminCreateUser", M{"UserPoolId": pool, "Username": "u", "MessageAction": "SUPPRESS"})
+	a.fails("AdminSetUserPassword", M{"UserPoolId": pool, "Username": "u", "Password": " Passw0rd!", "Permanent": true}, "InvalidParameterException")
+	a.must("AdminSetUserPassword", M{"UserPoolId": pool, "Username": "u", "Password": "Pass w0rd!", "Permanent": true})
+	a.must("CreateGroup", M{"UserPoolId": pool, "GroupName": "g"})
+	a.fails("ListGroups", M{"UserPoolId": pool, "NextToken": "not-a-real-token"}, "InvalidParameterException")
+}
+
+// A "none" attestation registers a passkey; a wrong challenge, a replay and a foreign relying party are refused.
+func TestWebAuthnRegistration(t *testing.T) {
+	a, _ := setup(t)
+	pool := a.pool(M{"Policies": M{"SignInPolicy": M{"AllowedFirstAuthFactors": []string{"PASSWORD", "WEB_AUTHN"}}}})
+	a.must("SetUserPoolMfaConfig", M{"UserPoolId": pool, "WebAuthnConfiguration": M{"RelyingPartyId": "example.com"}})
+	id := str(a.client(M{"UserPoolId": pool, "ClientName": "c", "ExplicitAuthFlows": []string{"ALLOW_USER_PASSWORD_AUTH", "ALLOW_USER_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"}}), "ClientId")
+	a.must("AdminCreateUser", M{"UserPoolId": pool, "Username": "u", "MessageAction": "SUPPRESS"})
+	a.must("AdminSetUserPassword", M{"UserPoolId": pool, "Username": "u", "Password": "Passw0rd!", "Permanent": true})
+	tok := str(a.must("InitiateAuth", M{"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": id, "AuthParameters": M{"USERNAME": "u", "PASSWORD": "Passw0rd!"}}), "AuthenticationResult", "AccessToken")
+
+	build := func(challenge, rp, origin string) M {
+		hash := sha256.Sum256([]byte(rp))
+		credID := make([]byte, 16)
+		rand.Read(credID)
+		cose := append([]byte{0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20}, make([]byte, 32)...)
+		cose = append(append(cose, 0x22, 0x58, 0x20), make([]byte, 32)...)
+		auth := append(append(hash[:], 0x41, 0, 0, 0, 0), make([]byte, 16)...)
+		auth = append(append(append(auth, 0, byte(len(credID))), credID...), cose...)
+		cd, _ := json.Marshal(M{"type": "webauthn.create", "challenge": challenge, "origin": origin})
+		return M{"id": b64.EncodeToString(credID), "response": M{"clientDataJSON": b64.EncodeToString(cd),
+			"attestationObject": b64.EncodeToString(core.EncodeCBOR(map[string]any{"fmt": "none", "attStmt": map[string]any{}, "authData": auth}))}}
+	}
+	opts := a.must("StartWebAuthnRegistration", M{"AccessToken": tok})["CredentialCreationOptions"].(M)
+	ch := opts["challenge"].(string)
+	a.fails("CompleteWebAuthnRegistration", M{"AccessToken": tok, "Credential": build("nope", "example.com", "https://example.com")}, "WebAuthnChallengeNotFoundException")
+	a.fails("CompleteWebAuthnRegistration", M{"AccessToken": tok, "Credential": build(ch, "example.com", "https://evil.test")}, "WebAuthnOriginNotAllowedException")
+	a.fails("CompleteWebAuthnRegistration", M{"AccessToken": tok, "Credential": build(ch, "other.com", "https://example.com")}, "WebAuthnRelyingPartyMismatchException")
+	a.must("CompleteWebAuthnRegistration", M{"AccessToken": tok, "Credential": build(ch, "example.com", "https://example.com")})
+	a.fails("CompleteWebAuthnRegistration", M{"AccessToken": tok, "Credential": build(ch, "example.com", "https://example.com")}, "WebAuthnChallengeNotFoundException")
+	if l := a.must("ListWebAuthnCredentials", M{"AccessToken": tok})["Credentials"].([]any); len(l) != 1 {
+		t.Errorf("credentials = %v", l)
+	}
+}
+
+// The custom CSS and the logo of a hosted page are served at the addresses SetUICustomization gives.
+func TestUICustomizationAssets(t *testing.T) {
+	a, _ := setup(t)
+	pool := a.pool(M{})
+	id := str(a.client(M{"UserPoolId": pool, "ClientName": "c"}), "ClientId")
+	png := []byte("\x89PNG\r\n\x1a\n0000")
+	u := a.must("SetUICustomization", M{"UserPoolId": pool, "ClientId": id, "CSS": ".a{color:red}", "ImageFile": base64.StdEncoding.EncodeToString(png)})["UICustomization"].(M)
+	for key, want := range map[string]string{"CSSUrl": ".a{color:red}", "ImageUrl": string(png)} {
+		pu, err := url.Parse(str(u, key))
+		if err != nil || !strings.HasSuffix(pu.Hostname(), ".cognito-idp.localhost") {
+			t.Fatalf("%s = %v", key, u[key])
+		}
+		res, err := http.Get(a.url + pu.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != 200 || string(b) != want {
+			t.Errorf("GET %s: %d %q", pu.Path, res.StatusCode, b)
+		}
+	}
+}
+
+// A signed-out refresh token is "revoked", an unknown one "invalid", and another client's one "different".
+func TestRefreshTokenWords(t *testing.T) {
+	a, _ := setup(t)
+	pool := a.pool(M{})
+	id := str(a.client(M{"UserPoolId": pool, "ClientName": "c", "ExplicitAuthFlows": []string{"ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"}}), "ClientId")
+	other := str(a.client(M{"UserPoolId": pool, "ClientName": "d", "ExplicitAuthFlows": []string{"ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"}}), "ClientId")
+	a.must("AdminCreateUser", M{"UserPoolId": pool, "Username": "u", "MessageAction": "SUPPRESS"})
+	a.must("AdminSetUserPassword", M{"UserPoolId": pool, "Username": "u", "Password": "Passw0rd!", "Permanent": true})
+	res := a.must("InitiateAuth", M{"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": id, "AuthParameters": M{"USERNAME": "u", "PASSWORD": "Passw0rd!"}})["AuthenticationResult"].(M)
+	refresh := func(client, tok string) string {
+		_, err := a.call("InitiateAuth", M{"AuthFlow": "REFRESH_TOKEN_AUTH", "ClientId": client, "AuthParameters": M{"REFRESH_TOKEN": tok}})
+		if err == nil {
+			return ""
+		}
+		return err.(*apiError).Message
+	}
+	rt := str(res, "RefreshToken")
+	if m := refresh(other, rt); m != "Refresh Token has different Client" {
+		t.Errorf("other client: %q", m)
+	}
+	if m := refresh(id, "x.y"); m != "Invalid Refresh Token" {
+		t.Errorf("unknown: %q", m)
+	}
+	a.must("GlobalSignOut", M{"AccessToken": str(res, "AccessToken")})
+	if m := refresh(id, rt); m != "Refresh Token has been revoked" {
+		t.Errorf("signed out: %q", m)
+	}
+}
+
+// With the advanced security add-on a sign-in leaves an event, and admin feedback lands on the one asked for.
+func TestAuthEvents(t *testing.T) {
+	a, _ := setup(t)
+	pool := a.pool(M{"UserPoolTier": "PLUS", "UserPoolAddOns": M{"AdvancedSecurityMode": "AUDIT"}})
+	id := str(a.client(M{"UserPoolId": pool, "ClientName": "c", "ExplicitAuthFlows": []string{"ALLOW_USER_PASSWORD_AUTH"}}), "ClientId")
+	a.must("AdminCreateUser", M{"UserPoolId": pool, "Username": "u", "MessageAction": "SUPPRESS"})
+	a.must("AdminSetUserPassword", M{"UserPoolId": pool, "Username": "u", "Password": "Passw0rd!", "Permanent": true})
+	login := func(pw string) {
+		a.call("InitiateAuth", M{"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": id, "AuthParameters": M{"USERNAME": "u", "PASSWORD": pw}})
+	}
+	login("Passw0rd!")
+	login("wrong")
+	ev := a.must("AdminListUserAuthEvents", M{"UserPoolId": pool, "Username": "u"})["AuthEvents"].([]any)
+	if len(ev) != 2 || ev[0].(M)["EventResponse"] != "Fail" || ev[1].(M)["EventResponse"] != "Pass" {
+		t.Fatalf("events = %v", ev)
+	}
+	a.must("AdminUpdateAuthEventFeedback", M{"UserPoolId": pool, "Username": "u", "EventId": ev[1].(M)["EventId"], "FeedbackValue": "Valid"})
+	ev = a.must("AdminListUserAuthEvents", M{"UserPoolId": pool, "Username": "u"})["AuthEvents"].([]any)
+	if ev[0].(M)["EventFeedback"] != nil || str(ev[1].(M), "EventFeedback", "FeedbackValue") != "Valid" {
+		t.Errorf("feedback landed wrong: %v", ev)
 	}
 }

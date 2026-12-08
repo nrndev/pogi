@@ -284,8 +284,8 @@ func TestMetadataOnly(t *testing.T) {
 	must(g.CreateJob(ctx, &glue.CreateJobInput{Name: aws.String("etl"), Role: aws.String("arn:aws:iam::000000000000:role/glue"),
 		Command: &types.JobCommand{Name: aws.String("glueetl"), ScriptLocation: aws.String("s3://code/etl.py")}, DefaultArguments: map[string]string{"--x": "1"}}))
 	_, err := g.CreateJob(ctx, &glue.CreateJobInput{Name: aws.String("etl"), Role: aws.String("r"), Command: &types.JobCommand{Name: aws.String("glueetl")}})
-	isErr[*types.AlreadyExistsException](t, err)
-	if j := must(g.GetJob(ctx, &glue.GetJobInput{JobName: aws.String("etl")})).Job; *j.Command.ScriptLocation != "s3://code/etl.py" || *j.Timeout != 2880 {
+	isErr[*types.IdempotentParameterMismatchException](t, err)
+	if j := must(g.GetJob(ctx, &glue.GetJobInput{JobName: aws.String("etl")})).Job; *j.Command.ScriptLocation != "s3://code/etl.py" || *j.Timeout != 480 {
 		t.Fatalf("job %+v", j)
 	}
 	id := must(g.StartJobRun(ctx, &glue.StartJobRunInput{JobName: aws.String("etl")})).JobRunId

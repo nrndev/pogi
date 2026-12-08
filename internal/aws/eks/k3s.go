@@ -25,7 +25,8 @@ type K3s struct {
 	Service  string   // pogi.service label
 	Resource string   // pogi.resource label
 	Token    string   // k3s server token
-	Webhook  string   // URL of a TokenReview webhook that authenticates bearer tokens; empty: none
+	Webhook  string   // path on pogi (port Port) of a TokenReview webhook that authenticates bearer tokens; empty: none
+	Port     string   // pogi's port, for Webhook
 	Args     []string // more k3s server flags
 
 	// Watch and OnExit, when both are set, report a container that stops on its own after Run succeeded: OnExit gets
@@ -60,7 +61,11 @@ func (k *K3s) Run(ctx context.Context, d *docker.Client, restart bool) (endpoint
 		}
 	}
 	if k.Webhook != "" { // on every start: pogi's port may have changed since
-		if err := d.CopyTo(ctx, k.Name, "/etc", webhookConfig(k.Webhook)); err != nil {
+		addr, err := d.Callback(ctx, k.Port) // where the container reaches pogi (see Callback)
+		if err != nil {
+			return "", nil, fmt.Errorf("opening a way for the cluster to call pogi: %w", err)
+		}
+		if err := d.CopyTo(ctx, k.Name, "/etc", webhookConfig("http://"+addr+k.Webhook)); err != nil {
 			return "", nil, err
 		}
 	}
