@@ -2,6 +2,7 @@ package ses
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/mail"
 	"slices"
@@ -204,9 +205,12 @@ func (s *Service) createEventDestination(c *core.Ctx, in *struct {
 	ConfigurationSetName string
 	EventDestination     destV1
 }) (any, error) {
+	if sn := in.EventDestination.SNSDestination; sn != nil && !s.has("sns", "Topics", sn.TopicARN) {
+		return nil, core.Errorf(400, "InvalidSNSDestination", "SNS topic <%s> not found.", sn.TopicARN)
+	}
 	return empty, s.changeDests(c, in.ConfigurationSetName, func(cs *ConfigSet) error {
 		return addDest(cs, in.EventDestination.toDest(), badV1,
-			core.Errorf(400, "EventDestinationAlreadyExists", "Event destination <%s> already exists.", in.EventDestination.Name))
+			core.Errorf(400, "EventDestinationAlreadyExists", "An event destination with name <%s> already exists for configuration set <%s>.", in.EventDestination.Name, in.ConfigurationSetName))
 	})
 }
 
@@ -214,16 +218,19 @@ func (s *Service) updateEventDestination(c *core.Ctx, in *struct {
 	ConfigurationSetName string
 	EventDestination     destV1
 }) (any, error) {
+	if sn := in.EventDestination.SNSDestination; sn != nil && !s.has("sns", "Topics", sn.TopicARN) {
+		return nil, core.Errorf(400, "InvalidSNSDestination", "SNS topic <%s> not found.", sn.TopicARN)
+	}
 	return empty, s.changeDests(c, in.ConfigurationSetName, func(cs *ConfigSet) error {
 		return replaceDest(cs, in.EventDestination.toDest(), badV1,
-			core.Errorf(400, "EventDestinationDoesNotExist", "Event destination <%s> does not exist.", in.EventDestination.Name))
+			core.Errorf(400, "EventDestinationDoesNotExist", "No EventDestination found for %s", in.ConfigurationSetName))
 	})
 }
 
 func (s *Service) deleteEventDestination(c *core.Ctx, in *struct{ ConfigurationSetName, EventDestinationName string }) (any, error) {
 	return empty, s.changeDests(c, in.ConfigurationSetName, func(cs *ConfigSet) error {
 		return removeDest(cs, in.EventDestinationName,
-			core.Errorf(400, "EventDestinationDoesNotExist", "Event destination <%s> does not exist.", in.EventDestinationName))
+			core.Errorf(400, "EventDestinationDoesNotExist", "No EventDestination found for %s", in.ConfigurationSetName))
 	})
 }
 
@@ -241,33 +248,57 @@ func (s *Service) putDeliveryOptionsV1(c *core.Ctx, in *struct {
 }) (any, error) {
 	p := strings.ToUpper(in.DeliveryOptions.TlsPolicy)
 	if p != "" && p != "REQUIRE" && p != "OPTIONAL" {
-		return nil, invalid("TlsPolicy must be Require or Optional.")
+		return nil, core.Errorf(400, "ValidationError", "1 validation error detected: Value at 'deliveryOptions.tlsPolicy' failed to satisfy constraint: Member must satisfy enum value set: [Optional, Require]")
 	}
 	return empty, s.changeDests(c, in.ConfigurationSetName, func(cs *ConfigSet) error {
 		if cs.Options == nil {
 			cs.Options = map[string]json.RawMessage{}
 		}
 		cs.Options["DeliveryOptions"], _ = json.Marshal(map[string]string{"TlsPolicy": p})
+		if p == "" { // a put without options clears them
+			delete(cs.Options, "DeliveryOptions")
+		}
 		return nil
 	})
 }
 
-func (s *Service) describeConfigurationSet(c *core.Ctx, in *struct{ ConfigurationSetName string }) (any, error) {
+func (s *Service) describeConfigurationSet(c *core.Ctx, in *struct {
+	ConfigurationSetName           string
+	ConfigurationSetAttributeNames []string
+}) (any, error) {
 	if in.ConfigurationSetName == "" || !s.hasConfigSet(c, in.ConfigurationSetName) {
 		return nil, noConfigSet(in.ConfigurationSetName)
 	}
 	out := map[string]any{"ConfigurationSet": configSet{in.ConfigurationSetName}}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cs := s.st.ConfigDetails[scope(c)+in.ConfigurationSetName]; cs != nil {
-		dests := []destV1{}
-		for _, d := range cs.Dests {
-			dests = append(dests, d.toV1())
-		}
-		out["EventDestinations"] = dests
-		var do struct{ TlsPolicy string }
-		if json.Unmarshal(cs.Options["DeliveryOptions"], &do) == nil && do.TlsPolicy != "" {
-			out["DeliveryOptions"] = struct{ TlsPolicy string }{tlsV1(do.TlsPolicy)}
+	cs := s.st.ConfigDetails[scope(c)+in.ConfigurationSetName]
+	if cs == nil {
+		cs = &ConfigSet{}
+	}
+	for _, a := range in.ConfigurationSetAttributeNames {
+		switch a {
+		case "eventDestinations":
+			dests := []destV1{}
+			for _, d := range cs.Dests {
+				dests = append(dests, d.toV1())
+			}
+			if len(dests) > 0 {
+				out["EventDestinations"] = dests
+			}
+		case "deliveryOptions":
+			var do struct{ TlsPolicy string }
+			if json.Unmarshal(cs.Options["DeliveryOptions"], &do) == nil && do.TlsPolicy != "" {
+				out["DeliveryOptions"] = struct{ TlsPolicy string }{tlsV1(do.TlsPolicy)}
+			}
+		case "trackingOptions":
+			if d := s.trackingOf(c, in.ConfigurationSetName); d != "" {
+				out["TrackingOptions"] = struct{ CustomRedirectDomain string }{d}
+			}
+		case "reputationOptions":
+			var rep struct{ ReputationMetricsEnabled bool }
+			json.Unmarshal(cs.Options["ReputationOptions"], &rep)
+			out["ReputationOptions"] = struct{ SendingEnabled, ReputationMetricsEnabled bool }{s.configSending(c, in.ConfigurationSetName), rep.ReputationMetricsEnabled}
 		}
 	}
 	return out, nil
@@ -404,15 +435,35 @@ func (s *Service) getConfigurationSetV2(c *core.Ctx, r *http.Request) (any, erro
 }
 
 func (s *Service) listConfigurationSetsV2(c *core.Ctx, r *http.Request) (any, error) {
+	max, token := 0, r.URL.Query().Get("NextToken")
+	fmt.Sscan(r.URL.Query().Get("PageSize"), &max)
+	if r.Method == http.MethodPost { // the newer SDKs send these in the body
+		var in struct {
+			PageSize  int
+			NextToken string
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		max, token = in.PageSize, in.NextToken
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	names := []string{}
+	var all []string
 	for _, k := range core.SortedKeys(s.st.ConfigSets) {
 		if n, ok := strings.CutPrefix(k, scope(c)); ok {
-			names = append(names, n)
+			all = append(all, n)
 		}
 	}
-	return map[string]any{"ConfigurationSets": names}, nil
+	page, next, ok := paginate(all, func(n string) string { return n }, token, cmpMax(max))
+	if !ok {
+		return nil, badRequest("Invalid NextToken <%s>.", token)
+	}
+	out := map[string]any{"ConfigurationSets": append([]string{}, page...)}
+	if next != "" {
+		out["NextToken"] = next
+	}
+	return out, nil
 }
 
 func (s *Service) deleteConfigurationSetV2(c *core.Ctx, r *http.Request) (any, error) {

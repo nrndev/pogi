@@ -66,9 +66,11 @@ def lean(doc):
         if t in SCALARS:
             return lo is not None or hi is not None
         if t == "string":
-            return bool(sh.get("enum")) or bool(lo) or hi is not None
+            return bool(sh.get("enum")) or bool(lo) or hi is not None or bool(sh.get("pattern"))
         if t in ("list", "map"):
             return bool(lo) or hi is not None
+        if t == "structure":
+            return bool(sh.get("required"))
         return False
 
     def kids(sh):
@@ -94,14 +96,14 @@ def lean(doc):
         sh = shapes[n]
         o = kept[n] = {"type": sh["type"]}
         if direct(sh):
-            for k in ("min", "max", "enum"):
+            for k in ("min", "max", "enum", "pattern", "required", "sensitive"):
                 if sh.get(k) is not None and not (k == "min" and sh["type"] not in SCALARS and sh[k] == 0):
                     o[k] = sh[k]
         for k in ("flattened", "locationName", "timestampFormat"):
             if k in sh:
                 o[k] = sh[k]
         if sh["type"] == "structure":
-            ms = {m: ref(r) for m, r in sh.get("members", {}).items() if r["shape"] in held}
+            ms = {m: ref(r) for m, r in sh.get("members", {}).items() if r["shape"] in held or m in sh.get("required", [])}  # a required member is kept to be seen
             if ms:
                 o["members"] = ms
             if sh.get("payload") in ms:

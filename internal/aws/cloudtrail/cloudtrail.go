@@ -9,6 +9,7 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -42,13 +43,16 @@ type Service struct {
 }
 
 type state struct {
-	Trails map[string]*trail `json:"trails"`          // account/region/name
-	Stores map[string]*Store `json:"eventDataStores"` // ARN
-	Tags   map[string][]Tag  `json:"tags,omitempty"`  // ARN → tags
+	Trails   map[string]*trail       `json:"trails"`             // account/region/name
+	Stores   map[string]*Store       `json:"eventDataStores"`    // ARN
+	Tags     map[string][]Tag        `json:"tags,omitempty"`     // ARN → tags
+	Channels map[string]*Channel     `json:"channels,omitempty"` // ARN
+	Policies map[string]string       `json:"policies,omitempty"` // channel or event data store ARN → resource policy
+	Configs  map[string]*EventConfig `json:"configs,omitempty"`  // trail or event data store ARN → event configuration
 }
 
 func newState() state {
-	return state{Trails: map[string]*trail{}, Stores: map[string]*Store{}, Tags: map[string][]Tag{}}
+	return state{Trails: map[string]*trail{}, Stores: map[string]*Store{}, Tags: map[string][]Tag{}, Channels: map[string]*Channel{}, Policies: map[string]string{}, Configs: map[string]*EventConfig{}}
 }
 
 // Trail is a trail in the API's shape.
@@ -69,6 +73,7 @@ type Trail struct {
 	HasCustomEventSelectors    bool
 	HasInsightSelectors        bool
 	IsOrganizationTrail        bool
+	RecursiveLogging           bool
 }
 
 // trail is a stored trail: its API shape, selectors and delivery status.
@@ -122,7 +127,7 @@ type Store struct {
 // Tag is a resource tag.
 type Tag struct {
 	Key   string
-	Value string `json:",omitempty"`
+	Value string
 }
 
 // Event is one LookupEvents result.
@@ -170,6 +175,14 @@ type record struct {
 	ManagementEvent    bool            `json:"managementEvent"`
 	RecipientAccountID string          `json:"recipientAccountId"`
 	EventCategory      string          `json:"eventCategory"`
+	TLSDetails         *tlsDetails     `json:"tlsDetails,omitempty"`
+}
+
+// tlsDetails is the connection of a call.
+type tlsDetails struct {
+	TLSVersion               string `json:"tlsVersion"`
+	CipherSuite              string `json:"cipherSuite"`
+	ClientProvidedHostHeader string `json:"clientProvidedHostHeader"`
 }
 
 type identity struct {
@@ -186,28 +199,41 @@ type identity struct {
 func New(hub *core.Hub) *Service {
 	s := &Service{hub: hub, st: newState()}
 	s.rpc = &core.RPC{JSONVersion: "1.1", Ops: map[string]core.Handler{
-		"CreateTrail":          core.H(s.createTrail),
-		"UpdateTrail":          core.H(s.updateTrail),
-		"DeleteTrail":          core.H(s.deleteTrail),
-		"GetTrail":             core.H(s.getTrail),
-		"DescribeTrails":       core.H(s.describeTrails),
-		"ListTrails":           core.H(s.listTrails),
-		"StartLogging":         core.H(s.startLogging),
-		"StopLogging":          core.H(s.stopLogging),
-		"GetTrailStatus":       core.H(s.getTrailStatus),
-		"PutEventSelectors":    core.H(s.putEventSelectors),
-		"GetEventSelectors":    core.H(s.getEventSelectors),
-		"PutInsightSelectors":  core.H(s.putInsightSelectors),
-		"GetInsightSelectors":  core.H(s.getInsightSelectors),
-		"AddTags":              core.H(s.addTags),
-		"RemoveTags":           core.H(s.removeTags),
-		"ListTags":             core.H(s.listTags),
-		"LookupEvents":         core.H(s.lookupEvents),
-		"CreateEventDataStore": core.H(s.createStore),
-		"GetEventDataStore":    core.H(s.getStore),
-		"ListEventDataStores":  core.H(s.listStores),
-		"UpdateEventDataStore": core.H(s.updateStore),
-		"DeleteEventDataStore": core.H(s.deleteStore),
+		"CreateTrail":            core.H(s.createTrail),
+		"UpdateTrail":            core.H(s.updateTrail),
+		"DeleteTrail":            core.H(s.deleteTrail),
+		"GetTrail":               core.H(s.getTrail),
+		"DescribeTrails":         core.H(s.describeTrails),
+		"ListTrails":             core.H(s.listTrails),
+		"StartLogging":           core.H(s.startLogging),
+		"StopLogging":            core.H(s.stopLogging),
+		"GetTrailStatus":         core.H(s.getTrailStatus),
+		"PutEventSelectors":      core.H(s.putEventSelectors),
+		"GetEventSelectors":      core.H(s.getEventSelectors),
+		"PutInsightSelectors":    core.H(s.putInsightSelectors),
+		"GetInsightSelectors":    core.H(s.getInsightSelectors),
+		"AddTags":                core.H(s.addTags),
+		"RemoveTags":             core.H(s.removeTags),
+		"ListTags":               core.H(s.listTags),
+		"LookupEvents":           core.H(s.lookupEvents),
+		"ListPublicKeys":         core.H(s.listPublicKeys),
+		"ListInsightsData":       core.H(s.listInsightsData),
+		"ListInsightsMetricData": core.H(s.listInsightsMetricData),
+		"PutResourcePolicy":      core.H(s.putResourcePolicy),
+		"GetResourcePolicy":      core.H(s.getResourcePolicy),
+		"DeleteResourcePolicy":   core.H(s.deleteResourcePolicy),
+		"GetEventConfiguration":  core.H(s.getEventConfiguration),
+		"PutEventConfiguration":  core.H(s.putEventConfiguration),
+		"CreateChannel":          core.H(s.createChannel),
+		"GetChannel":             core.H(s.getChannel),
+		"ListChannels":           core.H(s.listChannels),
+		"UpdateChannel":          core.H(s.updateChannel),
+		"DeleteChannel":          core.H(s.deleteChannel),
+		"CreateEventDataStore":   core.H(s.createStore),
+		"GetEventDataStore":      core.H(s.getStore),
+		"ListEventDataStores":    core.H(s.listStores),
+		"UpdateEventDataStore":   core.H(s.updateStore),
+		"DeleteEventDataStore":   core.H(s.deleteStore),
 	}}
 	ctx, quit := context.WithCancel(context.Background())
 	s.quit = quit
@@ -222,13 +248,19 @@ func New(hub *core.Hub) *Service {
 
 func (s *Service) Info() core.Info {
 	return core.Info{Name: "cloudtrail", Cloud: core.AWS, Title: "CloudTrail", Targets: []string{"CloudTrail_20131101"},
-		Signing: []string{"cloudtrail"}, Protocol: "json"}
+		Signing: []string{"cloudtrail", "cloudtrail-data"}, Protocol: "json"}
 }
 
 // ServeHTTP accepts both targets SDKs send: CloudTrail_20131101.Op and
 // com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.Op (routed here by its signing name).
 // core.TargetOp reads the operation from either.
-func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.rpc.ServeHTTP(w, r) }
+func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasSuffix(r.URL.Path, "/PutAuditEvents") { // CloudTrail Data, signed as cloudtrail-data
+		s.putAuditEvents(w, r)
+		return
+	}
+	s.rpc.ServeHTTP(w, r)
+}
 
 // Close stops following the request log and delivering.
 func (s *Service) Close() error {
@@ -257,6 +289,7 @@ func (s *Service) Load(b []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, t := range st.Trails {
+		t.RecursiveLogging = true
 		t.cursor = s.newest()
 	}
 	s.st = st
@@ -281,7 +314,7 @@ func (s *Service) follow() int64 {
 		if sum.Cloud != core.AWS || sum.Op == "" || strings.HasPrefix(sum.Path, "/_") {
 			continue // GCP, Azure, unknown operations and pogi's own endpoints
 		}
-		if e, ok := s.hub.Requests.Get(sum.ID); ok {
+		if e, ok := s.hub.Requests.Get(sum.ID); ok && e.Error != "UnknownOperationException" && e.Error != "InvalidAction" { // a call pogi did not serve is not an event
 			ev := s.event(e)
 			s.mu.Lock()
 			if s.events = append(s.events, ev); len(s.events) > maxEvents+maxEvents/10 {
@@ -332,6 +365,9 @@ func (s *Service) event(e core.Entry) *event {
 		EventName: e.Op, AWSRegion: e.Region, SourceIPAddress: "127.0.0.1", // ponytail: the request log keeps no client address
 		UserAgent: e.ReqHeaders["User-Agent"], ErrorCode: e.Error, RequestID: e.RequestID, EventID: core.UUID(),
 		ReadOnly: ro, EventType: "AwsApiCall", ManagementEvent: true, RecipientAccountID: e.Account, EventCategory: "Management"}
+	if h := e.ReqHeaders["Host"]; h != "" {
+		r.TLSDetails = &tlsDetails{"TLSv1.3", "TLS_AES_128_GCM_SHA256", h}
+	}
 	var params map[string]any
 	if bucket, key, _ := strings.Cut(strings.TrimPrefix(strings.SplitN(e.Path, "?", 2)[0], "/"), "/"); e.Service == "s3" && bucket != "" {
 		params = map[string]any{"bucketName": bucket} // the body is object data, not parameters
@@ -339,8 +375,8 @@ func (s *Service) event(e core.Entry) *event {
 			params["key"] = key
 		}
 		r.RequestParameters, _ = json.Marshal(params)
-	} else if body := []byte(e.ReqBody); json.Unmarshal(body, &params) == nil && params != nil {
-		r.RequestParameters = body
+	} else {
+		r.RequestParameters, params = requestParams(e.ReqBody)
 	}
 	if body := []byte(e.RespBody); e.Error != "" {
 		var m struct{ Message string } // message or Message
@@ -350,7 +386,9 @@ func (s *Service) event(e core.Entry) *event {
 			r.ErrorMessage = x[1]
 		}
 	} else if !ro && len(body) > 0 && body[0] == '{' && json.Valid(body) {
-		r.ResponseElements = body
+		var resp map[string]any
+		json.Unmarshal(body, &resp)
+		r.ResponseElements, _ = json.Marshal(camel(resp))
 	}
 	rec, _ := json.Marshal(r)
 	return &event{id: e.ID, account: e.Account, region: e.Region, record: rec, out: Event{EventId: r.EventID, EventName: e.Op,
@@ -410,21 +448,34 @@ type lookupInput struct {
 	StartTime        *core.Time
 	EndTime          *core.Time
 	EventCategory    string
-	MaxResults       int
+	MaxResults       *int
 	NextToken        string
 }
 
+// pageToken is LookupEvents' opaque NextToken: the event it stops before and the lookup it belongs to.
+func pageToken(before int64, key, value string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(before, 10) + "|" + key + "|" + value))
+}
+
 func (s *Service) lookupEvents(c *core.Ctx, in *lookupInput) (any, error) {
-	if len(in.LookupAttributes) > 1 {
-		return nil, invalid("InvalidLookupAttributesException", "You cannot specify more than one lookup attribute.")
-	}
-	for _, a := range in.LookupAttributes {
-		if !slices.Contains([]string{"EventId", "EventName", "ReadOnly", "Username", "ResourceType", "ResourceName", "EventSource", "AccessKeyId"}, a.AttributeKey) {
-			return nil, invalid("InvalidLookupAttributesException", "Invalid lookup attribute key: %s", a.AttributeKey)
+	var attr struct{ AttributeKey, AttributeValue string }
+	if len(in.LookupAttributes) > 0 { // AWS applies only the first attribute
+		attr = in.LookupAttributes[0]
+		if !slices.Contains([]string{"EventId", "EventName", "ReadOnly", "Username", "ResourceType", "ResourceName", "EventSource", "AccessKeyId"}, attr.AttributeKey) {
+			return nil, invalid("InvalidLookupAttributesException", "Lookup attribute key cannot be null or empty.")
+		}
+		if attr.AttributeValue == "" {
+			return nil, invalid("InvalidLookupAttributesException", "Lookup attribute value cannot be null or empty.")
+		}
+		if attr.AttributeKey == "ReadOnly" && attr.AttributeValue != "true" && attr.AttributeValue != "false" {
+			return nil, invalid("InvalidLookupAttributesException", "Lookup attribute key is invalid.")
 		}
 	}
-	if in.MaxResults < 0 || in.MaxResults > 50 {
-		return nil, invalid("InvalidMaxResultsException", "MaxResults must be between 1 and 50.")
+	if in.EventCategory != "" && in.EventCategory != "insight" {
+		return nil, invalid("InvalidEventCategoryException", "Invalid event category specified.")
+	}
+	if in.MaxResults != nil && *in.MaxResults < 1 {
+		return nil, invalid("InvalidMaxResultsException", "A max results value of %d is invalid. Specify max results between 1 and 1000.", *in.MaxResults)
 	}
 	from, to := time.Time{}, time.Now().Add(time.Hour)
 	if in.StartTime != nil {
@@ -434,17 +485,31 @@ func (s *Service) lookupEvents(c *core.Ctx, in *lookupInput) (any, error) {
 		to = time.Time(*in.EndTime)
 	}
 	if from.After(to) {
-		return nil, invalid("InvalidTimeRangeException", "Start time must be before end time.")
+		return nil, invalid("InvalidTimeRangeException", "The start time precedes the end time.")
 	}
 	before := int64(1<<63 - 1)
 	if in.NextToken != "" {
-		n, err := strconv.ParseInt(in.NextToken, 10, 64)
-		if err != nil {
-			return nil, invalid("InvalidNextTokenException", "Invalid NextToken.")
+		raw, err := base64.RawURLEncoding.DecodeString(in.NextToken)
+		n, k, v := "", "", ""
+		if err == nil {
+			parts := strings.SplitN(string(raw), "|", 3)
+			if len(parts) == 3 {
+				n, k, v = parts[0], parts[1], parts[2]
+			}
 		}
-		before = n
+		id, perr := strconv.ParseInt(n, 10, 64)
+		if err != nil || perr != nil {
+			return nil, invalid("InvalidNextTokenException", "Can't decrypt marker")
+		}
+		if k != attr.AttributeKey || v != attr.AttributeValue {
+			return nil, invalid("InvalidNextTokenException", "Your pagination token does not match your request")
+		}
+		before = id
 	}
-	limit := cmp.Or(in.MaxResults, 50)
+	limit := 50
+	if in.MaxResults != nil {
+		limit = min(*in.MaxResults, 50)
+	}
 	s.follow()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -457,13 +522,13 @@ func (s *Service) lookupEvents(c *core.Ctx, in *lookupInput) (any, error) {
 	evs := s.recent()
 	for i := len(evs) - 1; i >= 0; i-- {
 		e := evs[i]
-		t := time.Time(e.out.EventTime)
-		if e.id >= before || e.account != c.Account || e.region != c.Region || t.Before(from) || t.After(to) ||
-			len(in.LookupAttributes) == 1 && !e.has(in.LookupAttributes[0].AttributeKey, in.LookupAttributes[0].AttributeValue) {
+		t := time.Time(e.out.EventTime).Truncate(time.Second) // windows are whole seconds, inclusive at both ends
+		if e.id >= before || e.account != c.Account || e.region != c.Region || t.Before(from.Truncate(time.Second)) || t.After(to) ||
+			attr.AttributeKey != "" && !e.has(attr.AttributeKey, attr.AttributeValue) {
 			continue
 		}
 		if len(list) == limit {
-			out["NextToken"] = strconv.FormatInt(last, 10)
+			out["NextToken"] = pageToken(last, attr.AttributeKey, attr.AttributeValue)
 			break
 		}
 		list, last = append(list, e.out), e.id
@@ -498,8 +563,6 @@ func (e *event) has(key, value string) bool {
 
 func key(account, region, name string) string { return account + "/" + region + "/" + name }
 
-var trailName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{1,126}[A-Za-z0-9]$`)
-
 type trailInput struct {
 	Name                       string
 	S3BucketName               *string
@@ -515,14 +578,6 @@ type trailInput struct {
 	TagsList                   []Tag
 }
 
-// bucket checks that a trail's bucket exists.
-func (s *Service) bucket(c *core.Ctx, name string) error {
-	if status, _, _ := s.hub.Do(c.Account, c.Region, "s3", http.MethodHead, "/"+url.PathEscape(name), nil, nil); name == "" || status != http.StatusOK {
-		return invalid("S3BucketDoesNotExistException", "S3 bucket %s does not exist.", name)
-	}
-	return nil
-}
-
 func (t *trail) apply(c *core.Ctx, in *trailInput) {
 	for dst, v := range map[*string]*string{&t.S3BucketName: in.S3BucketName, &t.S3KeyPrefix: in.S3KeyPrefix, &t.KmsKeyId: in.KmsKeyId,
 		&t.CloudWatchLogsLogGroupArn: in.CloudWatchLogsLogGroupArn, &t.CloudWatchLogsRoleArn: in.CloudWatchLogsRoleArn, &t.SnsTopicName: in.SnsTopicName} {
@@ -536,6 +591,9 @@ func (t *trail) apply(c *core.Ctx, in *trailInput) {
 			*dst = *v
 		}
 	}
+	if k := t.KmsKeyId; k != "" && !strings.HasPrefix(k, "arn:") { // AWS stores the key's ARN
+		t.KmsKeyId = c.ARN("kms", map[bool]string{true: k, false: "key/" + k}[strings.HasPrefix(k, "alias/")])
+	}
 	t.SnsTopicARN = ""
 	if t.SnsTopicName != "" {
 		t.SnsTopicARN = c.ARN("sns", t.SnsTopicName)
@@ -543,10 +601,14 @@ func (t *trail) apply(c *core.Ctx, in *trailInput) {
 }
 
 func (s *Service) createTrail(c *core.Ctx, in *trailInput) (any, error) {
-	if !trailName.MatchString(in.Name) {
-		return nil, invalid("InvalidTrailNameException", "Trail name %s is not valid.", in.Name)
+	if err := checkName(in.Name); err != nil {
+		return nil, err
 	}
-	if err := s.bucket(c, *cmp.Or(in.S3BucketName, new(string))); err != nil {
+	bucket := *cmp.Or(in.S3BucketName, new(string))
+	if err := s.bucket(c, bucket); err != nil {
+		return nil, err
+	}
+	if err := s.checkTargets(c, in, bucket); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -556,7 +618,7 @@ func (s *Service) createTrail(c *core.Ctx, in *trailInput) (any, error) {
 		return nil, invalid("TrailAlreadyExistsException", "Trail %s already exists for customer: %s", in.Name, c.Account)
 	}
 	t := &trail{Account: c.Account, Trail: Trail{Name: in.Name, HomeRegion: c.Region, TrailARN: c.ARN("cloudtrail", "trail/"+in.Name),
-		IncludeGlobalServiceEvents: true}}
+		IncludeGlobalServiceEvents: true, RecursiveLogging: true}}
 	t.apply(c, in)
 	s.st.Trails[k] = t
 	if len(in.TagsList) > 0 {
@@ -566,28 +628,38 @@ func (s *Service) createTrail(c *core.Ctx, in *trailInput) (any, error) {
 }
 
 // trail finds a trail by name or ARN: in this region, or a multi-region
-// trail of the account elsewhere. Lock held.
-func (s *Service) trail(c *core.Ctx, ref string) (*trail, error) {
-	account, region, name := c.Account, c.Region, ref
-	if _, r, a, res, ok := core.ParseARN(ref); ok {
-		account, region, name = a, r, strings.TrimPrefix(res, "trail/")
+// trail of the account elsewhere. Lock held. A trail that is not found is
+// named as the caller gave it, or by its ARN when full is set (AWS does
+// either, by operation).
+func (s *Service) trail(c *core.Ctx, ref string, full bool) (*trail, error) {
+	r, err := parseTrailRef(c, ref)
+	if err != nil {
+		return nil, err
 	}
-	if t := s.st.Trails[key(account, region, name)]; t != nil {
+	if t := s.st.Trails[key(r.account, r.region, r.name)]; t != nil {
 		return t, nil
 	}
 	for _, t := range s.st.Trails {
-		if t.Account == account && t.Name == name && t.IsMultiRegionTrail {
+		if t.Account == r.account && t.Name == r.name && t.IsMultiRegionTrail {
 			return t, nil
 		}
+	}
+	if full {
+		ref = r.full()
 	}
 	return nil, notFound(c, ref)
 }
 
-// withTrail runs f on a trail under the lock.
+// withTrail runs f on a trail under the lock; a missing trail is named by its ARN.
 func (s *Service) withTrail(c *core.Ctx, ref string, f func(t *trail) (any, error)) (any, error) {
+	return s.withTrailAs(c, ref, true, f)
+}
+
+// withTrailAs is withTrail naming a missing trail as the caller gave it when full is false.
+func (s *Service) withTrailAs(c *core.Ctx, ref string, full bool, f func(t *trail) (any, error)) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t, err := s.trail(c, ref)
+	t, err := s.trail(c, ref, full)
 	if err != nil {
 		return nil, err
 	}
@@ -595,12 +667,17 @@ func (s *Service) withTrail(c *core.Ctx, ref string, f func(t *trail) (any, erro
 }
 
 func (s *Service) updateTrail(c *core.Ctx, in *trailInput) (any, error) {
-	if in.S3BucketName != nil {
-		if err := s.bucket(c, *in.S3BucketName); err != nil {
+	return s.withTrail(c, in.Name, func(t *trail) (any, error) {
+		bucket := t.S3BucketName
+		if in.S3BucketName != nil {
+			bucket = *in.S3BucketName
+			if err := s.bucket(c, bucket); err != nil {
+				return nil, err
+			}
+		}
+		if err := s.checkTargets(c, in, bucket); err != nil {
 			return nil, err
 		}
-	}
-	return s.withTrail(c, in.Name, func(t *trail) (any, error) {
 		t.apply(c, in)
 		return t.Trail, nil
 	})
@@ -615,7 +692,7 @@ func (s *Service) deleteTrail(c *core.Ctx, in *struct{ Name string }) (any, erro
 }
 
 func (s *Service) getTrail(c *core.Ctx, in *struct{ Name string }) (any, error) {
-	return s.withTrail(c, in.Name, func(t *trail) (any, error) { return map[string]any{"Trail": t.Trail}, nil })
+	return s.withTrailAs(c, in.Name, false, func(t *trail) (any, error) { return map[string]any{"Trail": t.Trail}, nil })
 }
 
 func (s *Service) describeTrails(c *core.Ctx, in *struct {
@@ -672,6 +749,10 @@ func (s *Service) stopLogging(c *core.Ctx, in *struct{ Name string }) (any, erro
 func (s *Service) getTrailStatus(c *core.Ctx, in *struct{ Name string }) (any, error) {
 	return s.withTrail(c, in.Name, func(t *trail) (any, error) {
 		out := map[string]any{"IsLogging": t.Logging}
+		for _, k := range []string{"LatestDeliveryAttemptTime", "LatestNotificationAttemptTime", "LatestNotificationAttemptSucceeded",
+			"LatestDeliveryAttemptSucceeded", "TimeLoggingStarted", "TimeLoggingStopped"} {
+			out[k] = "" // the deprecated String members are "" until set
+		}
 		stamp := func(k string, v *core.Time) {
 			if v != nil {
 				out[k] = time.Time(*v).UTC().Format(time.RFC3339)
@@ -722,13 +803,49 @@ func (s *Service) putEventSelectors(c *core.Ctx, in *struct {
 	EventSelectors         []EventSelector
 	AdvancedEventSelectors []json.RawMessage
 }) (any, error) {
-	if len(in.EventSelectors) > 0 == (len(in.AdvancedEventSelectors) > 0) {
-		return nil, invalid("InvalidParameterCombinationException", "Specify either EventSelectors or AdvancedEventSelectors, but not both.")
+	bad := func(format string, a ...any) error { return invalid("InvalidEventSelectorsException", format, a...) }
+	basic, advanced := len(in.EventSelectors) > 0, len(in.AdvancedEventSelectors) > 0
+	switch {
+	case basic && advanced:
+		return nil, bad("You can select events by using either EventSelectors or AdvancedEventSelectors, but not both.")
+	case !basic && !advanced:
+		return nil, bad("You must select events by using either EventSelectors or AdvancedEventSelectors, but you cannot use both.")
+	case len(in.EventSelectors) > 5:
+		return nil, bad("Specify a valid number of selectors (1 to 5) for your trail")
+	case len(in.AdvancedEventSelectors) > 500:
+		return nil, bad("Specify a valid number of advanced event selectors (1 to 500) for your trail")
 	}
 	for i := range in.EventSelectors {
 		sel := &in.EventSelectors[i]
 		sel.ReadWriteType = cmp.Or(sel.ReadWriteType, "All")
+		if !slices.Contains([]string{"All", "ReadOnly", "WriteOnly"}, sel.ReadWriteType) {
+			return nil, bad("Value %s for ReadWriteType is invalid.", sel.ReadWriteType)
+		}
+		for _, d := range sel.DataResources {
+			if !slices.Contains(resourceTypes, d.Type) {
+				return nil, bad("Value %s for DataResources.Type is invalid.", d.Type)
+			}
+		}
 		sel.IncludeManagementEvents = cmp.Or(sel.IncludeManagementEvents, ptr(true))
+		if sel.DataResources == nil {
+			sel.DataResources = []DataResource{}
+		}
+		if sel.ExcludeManagementEventSources == nil {
+			sel.ExcludeManagementEventSources = []string{}
+		}
+		for j := range sel.DataResources {
+			if sel.DataResources[j].Values == nil {
+				sel.DataResources[j].Values = []string{}
+			}
+		}
+		if !*sel.IncludeManagementEvents && len(sel.DataResources) == 0 {
+			return nil, bad("Invalid combination of parameters in EventSelectors. When includeManagementEvents is false, DataResources must not be empty")
+		}
+	}
+	for _, raw := range in.AdvancedEventSelectors {
+		if err := checkAdvanced(raw); err != nil {
+			return nil, err
+		}
 	}
 	return s.withTrail(c, in.TrailName, func(t *trail) (any, error) {
 		t.Selectors, t.Advanced, t.HasCustomEventSelectors = in.EventSelectors, in.AdvancedEventSelectors, true
@@ -744,16 +861,46 @@ func (s *Service) putInsightSelectors(c *core.Ctx, in *struct {
 	TrailName        string
 	InsightSelectors []json.RawMessage
 }) (any, error) {
-	return s.withTrail(c, in.TrailName, func(t *trail) (any, error) {
-		t.Insights, t.HasInsightSelectors = append([]json.RawMessage{}, in.InsightSelectors...), len(in.InsightSelectors) > 0
+	for _, raw := range in.InsightSelectors {
+		var sel struct{ InsightType string }
+		json.Unmarshal(raw, &sel)
+		if sel.InsightType != "ApiCallRateInsight" && sel.InsightType != "ApiErrorRateInsight" {
+			return nil, invalid("InvalidInsightSelectorsException", "The provided value is not a valid Insights type: %s. Valid Insight types are: ApiCallRateInsight and ApiErrorRateInsight. Verify your input and then try again.", sel.InsightType)
+		}
+	}
+	return s.withTrailAs(c, in.TrailName, false, func(t *trail) (any, error) {
+		if len(in.InsightSelectors) > 0 {
+			if err := s.bucket(c, t.S3BucketName); err != nil {
+				return nil, err
+			}
+			if t.KmsKeyId != "" {
+				if err := s.checkKey(c, &trailInput{KmsKeyId: &t.KmsKeyId}, t.S3BucketName); err != nil {
+					return nil, err
+				}
+			}
+		}
+		t.Insights = append([]json.RawMessage{}, in.InsightSelectors...)
+		t.HasInsightSelectors = len(t.Insights) > 0
 		return map[string]any{"TrailARN": t.TrailARN, "InsightSelectors": t.Insights}, nil
 	})
 }
 
-func (s *Service) getInsightSelectors(c *core.Ctx, in *struct{ TrailName string }) (any, error) {
-	return s.withTrail(c, in.TrailName, func(t *trail) (any, error) {
+func (s *Service) getInsightSelectors(c *core.Ctx, in *struct{ TrailName, EventDataStore string }) (any, error) {
+	if in.TrailName != "" == (in.EventDataStore != "") {
+		return nil, invalid("InvalidParameterCombinationException", "You must specify either a trail or an event data store.")
+	}
+	if in.EventDataStore != "" {
+		s.mu.Lock()
+		st, err := s.store(c, in.EventDataStore)
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return nil, invalid("InsightNotEnabledException", "Event data store %s does not have Insights enabled. Edit the event data store settings to enable Insights, and then try the operation again.", st.EventDataStoreArn)
+	}
+	return s.withTrailAs(c, in.TrailName, false, func(t *trail) (any, error) {
 		if len(t.Insights) == 0 {
-			return nil, invalid("InsightNotEnabledException", "Trail %s does not have Insights enabled. Enable Insights on the trail, and then try again.", t.Name)
+			return nil, invalid("InsightNotEnabledException", "Trail %s does not have Insights enabled. Edit the trail settings to enable Insights, and then try the operation again.", t.TrailARN)
 		}
 		return map[string]any{"TrailARN": t.TrailARN, "InsightSelectors": t.Insights}, nil
 	})
@@ -761,17 +908,35 @@ func (s *Service) getInsightSelectors(c *core.Ctx, in *struct{ TrailName string 
 
 // ---- tags ----
 
-// tagged checks that a trail or event data store has this ARN; lock held.
-func (s *Service) tagged(arn string) error {
-	if s.st.Stores[arn] != nil {
-		return nil
+// tagged checks that a trail, event data store or channel has this ARN and
+// says as AWS does when not; lock held. list is set for ListTags, which names a missing trail by its ARN.
+func (s *Service) tagged(c *core.Ctx, arn string, list bool) error {
+	svc, _, account, res, ok := core.ParseARN(arn)
+	kind, id, _ := strings.Cut(res, "/")
+	if !ok || svc != "cloudtrail" || id == "" || kind != "trail" && kind != "eventdatastore" && kind != "channel" {
+		return invalid("CloudTrailARNInvalidException", "The ARN %s is invalid.", arn)
 	}
-	for _, t := range s.st.Trails {
-		if t.TrailARN == arn {
-			return nil
+	switch kind {
+	case "eventdatastore":
+		if s.st.Stores[arn] == nil {
+			return invalid("EventDataStoreNotFoundException", "The event data store %s was not found.", arn)
 		}
+	case "channel":
+		if s.st.Channels[arn] == nil {
+			return invalid("ChannelNotFoundException", "The channel %s was not found.", arn)
+		}
+	default:
+		for _, t := range s.st.Trails {
+			if t.TrailARN == arn {
+				return nil
+			}
+		}
+		if list {
+			id = arn
+		}
+		return invalid("ResourceNotFoundException", "Unknown trail: %s for the user: %s", id, account)
 	}
-	return invalid("ResourceNotFoundException", "Resource %s not found.", arn)
+	return nil
 }
 
 type tagsInput struct {
@@ -782,8 +947,16 @@ type tagsInput struct {
 func (s *Service) addTags(c *core.Ctx, in *tagsInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.tagged(in.ResourceId); err != nil {
+	if err := s.tagged(c, in.ResourceId, false); err != nil {
 		return nil, err
+	}
+	for _, t := range in.TagsList {
+		if len(t.Key) > 128 {
+			return nil, invalid("InvalidTagParameterException", "Tag key length cannot be more than 128 characters.")
+		}
+		if len(t.Value) > 256 {
+			return nil, invalid("InvalidTagParameterException", "Tag value length cannot be more than 256 characters.")
+		}
 	}
 	tags := s.st.Tags[in.ResourceId]
 	for _, t := range in.TagsList {
@@ -796,7 +969,7 @@ func (s *Service) addTags(c *core.Ctx, in *tagsInput) (any, error) {
 func (s *Service) removeTags(c *core.Ctx, in *tagsInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.tagged(in.ResourceId); err != nil {
+	if err := s.tagged(c, in.ResourceId, false); err != nil {
 		return nil, err
 	}
 	s.st.Tags[in.ResourceId] = slices.DeleteFunc(s.st.Tags[in.ResourceId], func(x Tag) bool {
@@ -810,7 +983,7 @@ func (s *Service) listTags(c *core.Ctx, in *struct{ ResourceIdList []string }) (
 	defer s.mu.Unlock()
 	list := []map[string]any{}
 	for _, arn := range in.ResourceIdList {
-		if err := s.tagged(arn); err != nil {
+		if err := s.tagged(c, arn, true); err != nil {
 			return nil, err
 		}
 		list = append(list, map[string]any{"ResourceId": arn, "TagsList": append([]Tag{}, s.st.Tags[arn]...)})
@@ -862,7 +1035,7 @@ func (s *Service) store(c *core.Ctx, ref string) (*Store, error) {
 			return st, nil
 		}
 	}
-	return nil, invalid("EventDataStoreNotFoundException", "The specified event data store %s was not found.", ref)
+	return nil, invalid("EventDataStoreNotFoundException", "The event data store %s was not found.", ref)
 }
 
 func (s *Service) createStore(c *core.Ctx, in *storeInput) (any, error) {

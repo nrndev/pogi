@@ -97,7 +97,7 @@ func TestWithoutDocker(t *testing.T) {
 		types.ProjectArtifacts{Type: types.ArtifactsTypeNoArtifacts})
 	p := must(c.CreateProject(ctx, in)).Project
 	if *p.Arn != "arn:aws:codebuild:us-east-1:000000000000:project/app" || *p.TimeoutInMinutes != 60 || p.Badge.BadgeEnabled ||
-		p.LogsConfig.CloudWatchLogs.Status != types.LogsConfigStatusTypeEnabled || p.Cache.Type != types.CacheTypeNoCache {
+		p.LogsConfig != nil || p.Cache.Type != types.CacheTypeNoCache {
 		t.Fatalf("project %+v", p)
 	}
 	_, err := c.CreateProject(ctx, in)
@@ -116,7 +116,7 @@ func TestWithoutDocker(t *testing.T) {
 
 	started := must(c.StartBuild(ctx, &codebuild.StartBuildInput{ProjectName: aws.String("app")})).Build
 	if *started.BuildNumber != 1 || started.BuildStatus != types.StatusTypeInProgress || !strings.HasPrefix(*started.Id, "app:") ||
-		*started.Logs.GroupName != "/aws/codebuild/app" {
+		started.Logs == nil {
 		t.Fatalf("started %+v", started)
 	}
 	b := wait(t, c, *started.Id)
@@ -141,11 +141,13 @@ func TestWithoutDocker(t *testing.T) {
 		t.Fatalf("delete %+v", del)
 	}
 
-	hook := must(c.CreateWebhook(ctx, &codebuild.CreateWebhookInput{ProjectName: aws.String("app"), BranchFilter: aws.String("main")})).Webhook
+	must(c.CreateProject(ctx, project("hooked", types.ProjectSource{Type: types.SourceTypeGithub, Location: aws.String("https://github.com/o/r.git")},
+		types.ProjectArtifacts{Type: types.ArtifactsTypeNoArtifacts})))
+	hook := must(c.CreateWebhook(ctx, &codebuild.CreateWebhookInput{ProjectName: aws.String("hooked"), BranchFilter: aws.String("main")})).Webhook
 	if hook.PayloadUrl == nil || *hook.BranchFilter != "main" {
 		t.Fatalf("webhook %+v", hook)
 	}
-	must(c.DeleteWebhook(ctx, &codebuild.DeleteWebhookInput{ProjectName: aws.String("app")}))
+	must(c.DeleteWebhook(ctx, &codebuild.DeleteWebhookInput{ProjectName: aws.String("hooked")}))
 	rg := must(c.CreateReportGroup(ctx, &codebuild.CreateReportGroupInput{Name: aws.String("tests"), Type: types.ReportTypeTest,
 		ExportConfig: &types.ReportExportConfig{ExportConfigType: types.ReportExportConfigTypeNoExport}})).ReportGroup
 	if got := must(c.BatchGetReportGroups(ctx, &codebuild.BatchGetReportGroupsInput{ReportGroupArns: []string{*rg.Arn}})).ReportGroups; len(got) != 1 || got[0].Type != types.ReportTypeTest {
@@ -287,4 +289,124 @@ func logText(t *testing.T, cw *cloudwatchlogs.Client, group, stream string) stri
 		lines = append(lines, *e.Message)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// errCode is the code of an AWS error.
+func errCode(err error) string {
+	var ae interface{ ErrorCode() string }
+	if errors.As(err, &ae) {
+		return ae.ErrorCode()
+	}
+	return ""
+}
+
+// TestControlPlane covers the parts of CodeBuild that need no Docker: resource policies, fleets, source
+// credentials, sandboxes that cannot start, build batches and AWS's refusals.
+func TestControlPlane(t *testing.T) {
+	c := setup(t, false).cb
+	spec := "version: 0.2\nbatch:\n  build-list:\n    - identifier: one\n    - identifier: two\nphases:\n  build:\n    commands:\n      - echo hi\n"
+	plain := project("plain", types.ProjectSource{Type: types.SourceTypeNoSource, Buildspec: aws.String(spec)}, types.ProjectArtifacts{Type: types.ArtifactsTypeNoArtifacts})
+	must(c.CreateProject(ctx, plain))
+	if _, err := c.StartBuildBatch(ctx, &codebuild.StartBuildBatchInput{ProjectName: aws.String("plain")}); errCode(err) != "InvalidInputException" {
+		t.Fatalf("batch of a project without batch config: %v", err)
+	}
+	withBatch := project("cp", types.ProjectSource{Type: types.SourceTypeNoSource, Buildspec: aws.String(spec)}, types.ProjectArtifacts{Type: types.ArtifactsTypeNoArtifacts})
+	withBatch.BuildBatchConfig = &types.ProjectBuildBatchConfig{ServiceRole: withBatch.ServiceRole}
+	must(c.CreateProject(ctx, withBatch))
+
+	// a project that gives no source location, or a NO_SOURCE project without a buildspec, is refused
+	for _, src := range []types.ProjectSource{{Type: types.SourceTypeS3}, {Type: types.SourceTypeNoSource}} {
+		if _, err := c.CreateProject(ctx, project("bad", src, types.ProjectArtifacts{Type: types.ArtifactsTypeNoArtifacts})); errCode(err) != "InvalidInputException" {
+			t.Fatalf("source %v: %v", src.Type, err)
+		}
+	}
+
+	// resource policy: stored in AWS's compact form, refused for a write action
+	arn := "arn:aws:codebuild:us-east-1:000000000000:project/cp"
+	doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":["000000000000"]},"Action":["codebuild:BatchGetProjects"],"Resource":"` + arn + `"}]}`
+	if _, err := c.GetResourcePolicy(ctx, &codebuild.GetResourcePolicyInput{ResourceArn: &arn}); errCode(err) != "ResourceNotFoundException" {
+		t.Fatalf("get before put: %v", err)
+	}
+	must(c.PutResourcePolicy(ctx, &codebuild.PutResourcePolicyInput{ResourceArn: &arn, Policy: &doc}))
+	got := *must(c.GetResourcePolicy(ctx, &codebuild.GetResourcePolicyInput{ResourceArn: &arn})).Policy
+	if !strings.Contains(got, `"Principal":{"AWS":"arn:aws:iam::000000000000:root"},"Action":"codebuild:BatchGetProjects"`) {
+		t.Fatalf("policy %s", got)
+	}
+	bad := strings.Replace(doc, "BatchGetProjects", "DeleteProject", 1)
+	if _, err := c.PutResourcePolicy(ctx, &codebuild.PutResourcePolicyInput{ResourceArn: &arn, Policy: &bad}); errCode(err) != "InvalidInputException" {
+		t.Fatalf("write action: %v", err)
+	}
+	if _, err := c.PutResourcePolicy(ctx, &codebuild.PutResourcePolicyInput{ResourceArn: &arn, Policy: aws.String("not json")}); errCode(err) != "InvalidInputException" {
+		t.Fatalf("bad json: %v", err)
+	}
+
+	// fleets
+	fl := must(c.CreateFleet(ctx, &codebuild.CreateFleetInput{Name: aws.String("f1"), BaseCapacity: aws.Int32(1),
+		EnvironmentType: types.EnvironmentTypeLinuxContainer, ComputeType: types.ComputeTypeBuildGeneral1Small})).Fleet
+	if _, err := c.CreateFleet(ctx, &codebuild.CreateFleetInput{Name: aws.String("f2"), BaseCapacity: aws.Int32(0),
+		EnvironmentType: types.EnvironmentTypeLinuxContainer, ComputeType: types.ComputeTypeBuildGeneral1Small}); errCode(err) != "InvalidInputException" {
+		t.Fatalf("capacity 0: %v", err)
+	}
+	if l := must(c.ListFleets(ctx, &codebuild.ListFleetsInput{})).Fleets; !slices.Equal(l, []string{*fl.Arn}) {
+		t.Fatalf("fleets %v", l)
+	}
+	must(c.DeleteFleet(ctx, &codebuild.DeleteFleetInput{Arn: fl.Arn}))
+	if f := must(c.BatchGetFleets(ctx, &codebuild.BatchGetFleetsInput{Names: []string{"f1"}})).Fleets; len(f) != 1 || f[0].Status.StatusCode != "PENDING_DELETION" {
+		t.Fatalf("deleted fleet %+v", f)
+	}
+
+	// source credentials
+	cred := must(c.ImportSourceCredentials(ctx, &codebuild.ImportSourceCredentialsInput{Token: aws.String("t"), ServerType: types.ServerTypeGithub, AuthType: types.AuthTypePersonalAccessToken})).Arn
+	if l := must(c.ListSourceCredentials(ctx, &codebuild.ListSourceCredentialsInput{})).SourceCredentialsInfos; len(l) != 1 || *l[0].Arn != *cred {
+		t.Fatalf("credentials %+v", l)
+	}
+	must(c.DeleteSourceCredentials(ctx, &codebuild.DeleteSourceCredentialsInput{Arn: cred}))
+
+	// a sandbox cannot start without Docker, and takes no commands
+	sb := must(c.StartSandbox(ctx, &codebuild.StartSandboxInput{ProjectName: aws.String("cp")})).Sandbox
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		got := must(c.BatchGetSandboxes(ctx, &codebuild.BatchGetSandboxesInput{Ids: []string{*sb.Id}})).Sandboxes[0]
+		if *got.Status == "FAILED" {
+			break
+		} else if time.Now().After(end) {
+			t.Fatalf("sandbox %v", *got.Status)
+		}
+	}
+	if _, err := c.StartCommandExecution(ctx, &codebuild.StartCommandExecutionInput{SandboxId: sb.Id, Command: aws.String("true")}); errCode(err) != "InvalidInputException" {
+		t.Fatalf("command in failed sandbox: %v", err)
+	}
+	if _, err := c.StopSandbox(ctx, &codebuild.StopSandboxInput{Id: aws.String("cp:00000000-0000-0000-0000-000000000000")}); errCode(err) != "ResourceNotFoundException" {
+		t.Fatalf("stop absent sandbox: %v", err)
+	}
+
+	// a build batch has one build for each entry of its buildspec; it ends once they have, and is then deletable
+	b := must(c.StartBuildBatch(ctx, &codebuild.StartBuildBatchInput{ProjectName: aws.String("cp")})).BuildBatch
+	if len(b.BuildGroups) != 3 || *b.BuildGroups[1].Identifier != "one" {
+		t.Fatalf("batch groups %+v", b.BuildGroups)
+	}
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		got := must(c.BatchGetBuildBatches(ctx, &codebuild.BatchGetBuildBatchesInput{Ids: []string{*b.Id}})).BuildBatches[0]
+		if b = &got; b.Complete {
+			break
+		} else if time.Now().After(end) {
+			t.Fatal("batch did not end")
+		}
+	}
+	if b.BuildBatchStatus != types.StatusTypeFailed { // the builds cannot run without Docker
+		t.Fatalf("batch status %v", b.BuildBatchStatus)
+	}
+	if _, err := c.DeleteBuildBatch(ctx, &codebuild.DeleteBuildBatchInput{Id: b.Id}); err != nil {
+		t.Fatal(err)
+	}
+	if ids := must(c.ListBuildBatchesForProject(ctx, &codebuild.ListBuildBatchesForProjectInput{ProjectName: aws.String("cp")})).Ids; len(ids) != 0 {
+		t.Fatalf("batches left: %v", ids)
+	}
+
+	// identifiers and paging
+	if _, err := c.StopBuild(ctx, &codebuild.StopBuildInput{Id: aws.String("cp")}); errCode(err) != "InvalidInputException" {
+		t.Fatalf("stop without uuid: %v", err)
+	}
+	if _, err := c.ListBuilds(ctx, &codebuild.ListBuildsInput{NextToken: aws.String("junk")}); errCode(err) != "InvalidInputException" {
+		t.Fatalf("junk token: %v", err)
+	}
 }

@@ -58,6 +58,12 @@ var engines = map[string]*engine{
 	},
 }
 
+func init() {
+	for _, e := range engines {
+		docker.RegisterImage("mq", e.versions[0][1])
+	}
+}
+
 // engineName is AWS's name of an engine type given in any case, or "".
 func engineName(s string) string {
 	for n := range engines {

@@ -28,6 +28,9 @@ func (m *model) modelErr(op *operation, k errKind, typ, msg string) *core.Error 
 	if k == eNotFound && m.meta.Name == "sagemaker" { // SageMaker has no not-found error: it is a ValidationException
 		return core.Errorf(http.StatusBadRequest, "ValidationException", "%s", sagemakerNotFound(typ, msg))
 	}
+	if k == eInvalid && m.meta.Name == "cloudcontrol" { // Cloud Control keeps InvalidRequestException for what a handler reports
+		return core.Errorf(http.StatusBadRequest, "ValidationException", "%s", msg)
+	}
 	var cands []*shape
 	if op != nil {
 		for _, e := range op.Errors {

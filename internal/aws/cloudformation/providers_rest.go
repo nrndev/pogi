@@ -35,11 +35,11 @@ func init() {
 			return dig(out, "Id"), map[string]any{"ApplicationId": dig(out, "Id")}, err
 		},
 		update: func(c *pctx, phys string, old, p map[string]any) (map[string]any, bool, error) {
-			if differs(old, p, "Name", "Description") {
-				_, err := apc(c, "PATCH", "/applications/"+phys, pick(p, "Name", "Description"))
-				return nil, false, err
+			if differs(old, p, "Name", "Description") { // Tags changed: replace
+				return nil, true, nil
 			}
-			return nil, true, nil
+			_, err := apc(c, "PATCH", "/applications/"+phys, pick(p, "Name", "Description"))
+			return nil, false, err
 		},
 		del: func(c *pctx, phys string, p map[string]any) error {
 			return c.rest("appconfig", "DELETE", "/applications/"+phys, nil, nil)

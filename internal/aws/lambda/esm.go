@@ -173,11 +173,17 @@ func (s *Service) apply(c *core.Ctx, m *Mapping, in *mappingInput) error {
 			m.Access = append(m.Access, accessConfig{a.Type, a.URI})
 		}
 	}
+	if svc, _, _, res, _ := core.ParseARN(m.SourceArn); svc == "sqs" && !strings.HasSuffix(res, ".fifo") && m.BatchSize > 10 && m.Window == 0 {
+		return invalid("Maximum batch window in seconds must be greater than 0 if maximum batch size is greater than 10")
+	}
 	m.Modified = time.Now().UTC()
 	return nil
 }
 
 func (s *Service) createMapping(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
+	if err := tooLarge(r, "CreateEventSourceMapping"); err != nil {
+		return err
+	}
 	var in mappingInput
 	if err := decode(r, &in); err != nil {
 		return err

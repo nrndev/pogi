@@ -2,6 +2,8 @@ package cloudformation
 
 // AWS Batch, Organizations, and the DocumentDB and Neptune types that the RDS service runs.
 
+import "strings"
+
 const (
 	batchSvc = "batch"
 	orgT     = "AWSOrganizationsV20161128"
@@ -58,9 +60,17 @@ func init() {
 		}
 		return in
 	}
+	// cm is pick with the members of nested values in lowerCamel, as the Batch API spells them
+	cm := func(p map[string]any, keys ...string) map[string]any {
+		in := pick(p, keys...)
+		for k, v := range in {
+			in[k] = camel(v, false)
+		}
+		return in
+	}
 	register("AWS::Batch::ComputeEnvironment", &provider{
 		create: func(c *pctx, p map[string]any) (string, map[string]any, error) {
-			in := pick(p, "Type", "State", "ServiceRole", "ComputeResources", "UnmanagedvCpus", "EksConfiguration", "ReplaceComputeEnvironment")
+			in := cm(p, "Type", "State", "ServiceRole", "ComputeResources", "UnmanagedvCpus", "EksConfiguration", "ReplaceComputeEnvironment")
 			in["ComputeEnvironmentName"] = or(str(p["ComputeEnvironmentName"]), c.name(128, false))
 			out, err := bt(c, "createcomputeenvironment", tagsOf(p, in))
 			arn := dig(out, "computeEnvironmentArn")
@@ -70,7 +80,7 @@ func init() {
 			if differs(old, p, "State", "ServiceRole", "ComputeResources", "UnmanagedvCpus", "Tags") {
 				return nil, true, nil
 			}
-			in := pick(p, "State", "ServiceRole", "ComputeResources", "UnmanagedvCpus")
+			in := cm(p, "State", "ServiceRole", "ComputeResources", "UnmanagedvCpus")
 			in["ComputeEnvironment"] = phys
 			_, err := bt(c, "updatecomputeenvironment", in)
 			return nil, false, err
@@ -84,7 +94,7 @@ func init() {
 	})
 	register("AWS::Batch::JobQueue", &provider{
 		create: func(c *pctx, p map[string]any) (string, map[string]any, error) {
-			in := pick(p, "State", "Priority", "ComputeEnvironmentOrder", "SchedulingPolicyArn")
+			in := cm(p, "State", "Priority", "ComputeEnvironmentOrder", "SchedulingPolicyArn", "ServiceEnvironmentOrder", "JobQueueType", "JobStateTimeLimitActions")
 			in["JobQueueName"] = or(str(p["JobQueueName"]), c.name(128, false))
 			out, err := bt(c, "createjobqueue", tagsOf(p, in))
 			arn := dig(out, "jobQueueArn")
@@ -94,7 +104,7 @@ func init() {
 			if differs(old, p, "State", "Priority", "ComputeEnvironmentOrder", "SchedulingPolicyArn", "Tags") {
 				return nil, true, nil
 			}
-			in := pick(p, "State", "Priority", "ComputeEnvironmentOrder", "SchedulingPolicyArn")
+			in := cm(p, "State", "Priority", "ComputeEnvironmentOrder", "SchedulingPolicyArn", "ServiceEnvironmentOrder", "JobStateTimeLimitActions")
 			in["JobQueue"] = phys
 			_, err := bt(c, "updatejobqueue", in)
 			return nil, false, err
@@ -107,7 +117,7 @@ func init() {
 	})
 	register("AWS::Batch::JobDefinition", &provider{
 		create: func(c *pctx, p map[string]any) (string, map[string]any, error) {
-			in := pick(p, "Type", "ContainerProperties", "Parameters", "RetryStrategy", "Timeout", "PlatformCapabilities", "PropagateTags", "NodeProperties", "EksProperties", "SchedulingPriority")
+			in := cm(p, "Type", "ContainerProperties", "Parameters", "RetryStrategy", "Timeout", "PlatformCapabilities", "PropagateTags", "NodeProperties", "EksProperties", "EcsProperties", "ConsumableResourceProperties", "SchedulingPriority")
 			in["JobDefinitionName"] = or(str(p["JobDefinitionName"]), c.name(128, false))
 			out, err := bt(c, "registerjobdefinition", tagsOf(p, in))
 			arn := dig(out, "jobDefinitionArn")
@@ -120,7 +130,7 @@ func init() {
 	})
 	register("AWS::Batch::SchedulingPolicy", &provider{
 		create: func(c *pctx, p map[string]any) (string, map[string]any, error) {
-			in := pick(p, "FairsharePolicy")
+			in := cm(p, "FairsharePolicy", "QuotaSharePolicy")
 			in["Name"] = or(str(p["Name"]), c.name(128, false))
 			out, err := bt(c, "createschedulingpolicy", tagsOf(p, in))
 			arn := dig(out, "arn")
@@ -131,6 +141,35 @@ func init() {
 			return err
 		},
 	})
+	// a service environment, quota share or consumable resource is disabled (or just deleted) when its stack goes
+	for _, r := range []struct {
+		typ, create, name, nameProp, arn, attr, update, key string
+		props                                               []string
+	}{
+		{"ServiceEnvironment", "createserviceenvironment", "serviceEnvironmentName", "ServiceEnvironmentName", "serviceEnvironmentArn", "ServiceEnvironmentArn", "updateserviceenvironment", "ServiceEnvironment",
+			[]string{"ServiceEnvironmentType", "State", "CapacityLimits"}},
+		{"QuotaShare", "createquotashare", "quotaShareName", "QuotaShareName", "quotaShareArn", "QuotaShareArn", "updatequotashare", "QuotaShareArn",
+			[]string{"JobQueue", "CapacityLimits", "ResourceSharingConfiguration", "PreemptionConfiguration", "State"}},
+		{"ConsumableResource", "createconsumableresource", "consumableResourceName", "ConsumableResourceName", "consumableResourceArn", "ConsumableResourceArn", "", "ConsumableResource",
+			[]string{"TotalQuantity", "ResourceType"}},
+	} {
+		register("AWS::Batch::"+r.typ, &provider{
+			create: func(c *pctx, p map[string]any) (string, map[string]any, error) {
+				in := cm(p, r.props...)
+				in[r.nameProp] = or(str(p[r.nameProp]), c.name(128, false))
+				out, err := bt(c, r.create, tagsOf(p, in))
+				arn := dig(out, r.arn)
+				return arn, map[string]any{r.attr: arn}, err
+			},
+			del: func(c *pctx, phys string, p map[string]any) error {
+				if r.update != "" {
+					bt(c, r.update, map[string]any{r.key: phys, "State": "DISABLED"})
+				}
+				_, err := bt(c, "delete"+strings.TrimPrefix(r.create, "create"), map[string]any{r.key: phys})
+				return err
+			},
+		})
+	}
 
 	// ---- Organizations ----
 	register("AWS::Organizations::OrganizationalUnit", &provider{

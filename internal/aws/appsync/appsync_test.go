@@ -80,7 +80,7 @@ func (e *env) key(id string) string {
 
 func (e *env) source(id, name string, typ types.DataSourceType, cfg func(*appsync.CreateDataSourceInput)) {
 	e.t.Helper()
-	in := &appsync.CreateDataSourceInput{ApiId: &id, Name: &name, Type: typ}
+	in := &appsync.CreateDataSourceInput{ApiId: &id, Name: &name, Type: typ, ServiceRoleArn: aws.String("arn:aws:iam::000000000000:role/appsync")}
 	if cfg != nil {
 		cfg(in)
 	}
@@ -152,8 +152,8 @@ func TestControlPlane(t *testing.T) {
 	api := must(c.CreateGraphqlApi(ctx, &appsync.CreateGraphqlApiInput{Name: aws.String("cp"), AuthenticationType: types.AuthenticationTypeApiKey,
 		Tags: map[string]string{"team": "core"}})).GraphqlApi
 	id := aws.ToString(api.ApiId)
-	if api.Uris["GRAPHQL"] != "http://"+id+".appsync-api.localhost:"+port(e.url)+"/graphql" ||
-		!strings.HasPrefix(api.Uris["REALTIME"], "ws://"+id+".appsync-realtime-api.localhost:") ||
+	if api.Uris["GRAPHQL"] != "https://"+id+".appsync-api.localhost:"+port(e.url)+"/graphql" ||
+		!strings.HasPrefix(api.Uris["REALTIME"], "wss://"+id+".appsync-realtime-api.localhost:") ||
 		aws.ToString(api.Arn) != "arn:aws:appsync:us-east-1:000000000000:apis/"+id || api.Visibility != types.GraphQLApiVisibilityGlobal {
 		t.Fatalf("api = %+v", api)
 	}
@@ -229,7 +229,7 @@ type Subscription { onPost: Post @aws_subscribe(mutations: ["addPost"]) }`
 	if _, err := c.CreateDataSource(ctx, &appsync.CreateDataSourceInput{ApiId: &id, Name: aws.String("fn"), Type: types.DataSourceTypeAwsLambda}); !errors.As(err, &bad) {
 		t.Fatalf("lambda without config = %v", err)
 	}
-	must(c.UpdateDataSource(ctx, &appsync.UpdateDataSourceInput{ApiId: &id, Name: aws.String("posts"), Type: types.DataSourceTypeAmazonDynamodb,
+	must(c.UpdateDataSource(ctx, &appsync.UpdateDataSourceInput{ApiId: &id, Name: aws.String("posts"), Type: types.DataSourceTypeAmazonDynamodb, ServiceRoleArn: aws.String("arn:aws:iam::000000000000:role/appsync"),
 		Description: aws.String("all posts"), DynamodbConfig: &types.DynamodbDataSourceConfig{TableName: aws.String("posts2"), AwsRegion: aws.String("us-east-1")}}))
 	ds := must(c.GetDataSource(ctx, &appsync.GetDataSourceInput{ApiId: &id, Name: aws.String("posts")})).DataSource
 	if aws.ToString(ds.DynamodbConfig.TableName) != "posts2" || aws.ToString(ds.Description) != "all posts" ||

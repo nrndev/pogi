@@ -124,7 +124,7 @@ func call(t *testing.T, method, url, host string, header map[string]string) (int
 func TestLoadBalancers(t *testing.T) {
 	e := setup(t)
 	out := must(e.elb.CreateLoadBalancer(ctx, &elb.CreateLoadBalancerInput{Name: aws.String("web"), Subnets: []string{"subnet-1", "subnet-2"},
-		SecurityGroups: []string{"sg-1"}, Tags: []types.Tag{{Key: aws.String("env"), Value: aws.String("dev")}}}))
+		SecurityGroups: []string{"sg-00000001"}, Tags: []types.Tag{{Key: aws.String("env"), Value: aws.String("dev")}}}))
 	lb := out.LoadBalancers[0]
 	if lb.State.Code != types.LoadBalancerStateEnumProvisioning || lb.Type != types.LoadBalancerTypeEnumApplication ||
 		lb.Scheme != types.LoadBalancerSchemeEnumInternetFacing || *lb.CanonicalHostedZoneId != "Z35SXDOTRQ7X7K" ||
@@ -133,12 +133,13 @@ func TestLoadBalancers(t *testing.T) {
 		t.Fatalf("created %+v", lb)
 	}
 	got := must(e.elb.DescribeLoadBalancers(ctx, &elb.DescribeLoadBalancersInput{Names: []string{"web"}})).LoadBalancers
-	if len(got) != 1 || got[0].State.Code != types.LoadBalancerStateEnumActive || got[0].SecurityGroups[0] != "sg-1" {
+	if len(got) != 1 || got[0].State.Code != types.LoadBalancerStateEnumActive || got[0].SecurityGroups[0] != "sg-00000001" {
 		t.Fatalf("described %+v", got)
 	}
 
 	// same settings: the same load balancer; other settings: a clash
-	again := must(e.elb.CreateLoadBalancer(ctx, &elb.CreateLoadBalancerInput{Name: aws.String("web")})).LoadBalancers[0]
+	again := must(e.elb.CreateLoadBalancer(ctx, &elb.CreateLoadBalancerInput{Name: aws.String("web"), Subnets: []string{"subnet-1", "subnet-2"},
+		Tags: []types.Tag{{Key: aws.String("env"), Value: aws.String("dev")}}})).LoadBalancers[0]
 	if *again.LoadBalancerArn != *lb.LoadBalancerArn {
 		t.Fatal("create is not idempotent")
 	}
@@ -171,7 +172,7 @@ func TestLoadBalancers(t *testing.T) {
 	must(e.elb.ModifyLoadBalancerAttributes(ctx, &elb.ModifyLoadBalancerAttributesInput{LoadBalancerArn: lb.LoadBalancerArn,
 		Attributes: []types.LoadBalancerAttribute{{Key: aws.String("deletion_protection.enabled"), Value: aws.String("false")}}}))
 
-	must(e.elb.SetSecurityGroups(ctx, &elb.SetSecurityGroupsInput{LoadBalancerArn: lb.LoadBalancerArn, SecurityGroups: []string{"sg-2", "sg-3"}}))
+	must(e.elb.SetSecurityGroups(ctx, &elb.SetSecurityGroupsInput{LoadBalancerArn: lb.LoadBalancerArn, SecurityGroups: []string{"sg-00000002", "sg-00000003"}}))
 	must(e.elb.SetSubnets(ctx, &elb.SetSubnetsInput{LoadBalancerArn: lb.LoadBalancerArn, Subnets: []string{"subnet-1", "subnet-2", "subnet-3"}}))
 	must(e.elb.SetIpAddressType(ctx, &elb.SetIpAddressTypeInput{LoadBalancerArn: lb.LoadBalancerArn, IpAddressType: types.IpAddressTypeDualstack}))
 	if _, err := e.elb.SetIpAddressType(ctx, &elb.SetIpAddressTypeInput{LoadBalancerArn: lb.LoadBalancerArn, IpAddressType: "ipv5"}); code(err) != "ValidationError" {
@@ -185,10 +186,10 @@ func TestLoadBalancers(t *testing.T) {
 	if c := must(e.elb.DescribeCapacityReservation(ctx, &elb.DescribeCapacityReservationInput{LoadBalancerArn: lb.LoadBalancerArn})); c.MinimumLoadBalancerCapacity != nil {
 		t.Fatalf("capacity %+v", c.MinimumLoadBalancerCapacity)
 	}
-	must(e.elb.ModifyCapacityReservation(ctx, &elb.ModifyCapacityReservationInput{LoadBalancerArn: lb.LoadBalancerArn,
-		MinimumLoadBalancerCapacity: &types.MinimumLoadBalancerCapacity{CapacityUnits: aws.Int32(100)}}))
-	if c := must(e.elb.DescribeCapacityReservation(ctx, &elb.DescribeCapacityReservationInput{LoadBalancerArn: lb.LoadBalancerArn})); *c.MinimumLoadBalancerCapacity.CapacityUnits != 100 {
-		t.Fatalf("capacity %+v", c.MinimumLoadBalancerCapacity)
+	// like an AWS account without the entitlement, setting a minimum is refused
+	if _, err := e.elb.ModifyCapacityReservation(ctx, &elb.ModifyCapacityReservationInput{LoadBalancerArn: lb.LoadBalancerArn,
+		MinimumLoadBalancerCapacity: &types.MinimumLoadBalancerCapacity{CapacityUnits: aws.Int32(100)}}); code(err) != "OperationNotPermitted" {
+		t.Fatalf("modify capacity: %v", err)
 	}
 	must(e.elb.AddTags(ctx, &elb.AddTagsInput{ResourceArns: []string{*lb.LoadBalancerArn}, Tags: []types.Tag{{Key: aws.String("team"), Value: aws.String("a")}}}))
 	must(e.elb.RemoveTags(ctx, &elb.RemoveTagsInput{ResourceArns: []string{*lb.LoadBalancerArn}, TagKeys: []string{"env"}}))
@@ -252,6 +253,12 @@ func TestListenersAndRules(t *testing.T) {
 	if tcp.HealthCheckProtocol != types.ProtocolEnumTcp || *tcp.HealthCheckTimeoutSeconds != 10 || tcp.Matcher != nil || tcp.TargetType != types.TargetTypeEnumInstance {
 		t.Fatalf("tcp defaults %+v", tcp)
 	}
+	// ELB refuses an interval under the timeout but takes one equal to it, as an NLB check with
+	// interval 10 and TCP's default 10 s timeout does on AWS.
+	e.group(t, "tcp10", &elb.CreateTargetGroupInput{Protocol: types.ProtocolEnumTcp, Port: aws.Int32(80), VpcId: aws.String("vpc-1"), HealthCheckIntervalSeconds: aws.Int32(10)})
+	if _, err := e.elb.ModifyTargetGroup(ctx, &elb.ModifyTargetGroupInput{TargetGroupArn: tcp.TargetGroupArn, HealthCheckIntervalSeconds: aws.Int32(5)}); err == nil || !strings.Contains(err.Error(), "Health check interval must be greater than the timeout.") {
+		t.Fatalf("interval 5 under timeout 10: %v", err)
+	}
 	fn := e.group(t, "fn", &elb.CreateTargetGroupInput{TargetType: types.TargetTypeEnumLambda})
 	if *fn.HealthCheckEnabled || fn.Port != nil || *fn.HealthCheckIntervalSeconds != 35 {
 		t.Fatalf("lambda defaults %+v", fn)
@@ -268,7 +275,7 @@ func TestListenersAndRules(t *testing.T) {
 	l := must(e.elb.CreateListener(ctx, &elb.CreateListenerInput{LoadBalancerArn: lb.LoadBalancerArn, Protocol: types.ProtocolEnumHttp,
 		Port: aws.Int32(freePort(t)), DefaultActions: forward(tg.TargetGroupArn)})).Listeners[0]
 	d := l.DefaultActions[0]
-	if *d.TargetGroupArn != *tg.TargetGroupArn || *d.Order != 1 || *d.ForwardConfig.TargetGroups[0].Weight != 1 || *d.ForwardConfig.TargetGroupStickinessConfig.Enabled {
+	if *d.TargetGroupArn != *tg.TargetGroupArn || d.Order != nil || *d.ForwardConfig.TargetGroups[0].Weight != 1 || *d.ForwardConfig.TargetGroupStickinessConfig.Enabled {
 		t.Fatalf("default action %+v", d)
 	}
 	https := must(e.elb.CreateListener(ctx, &elb.CreateListenerInput{LoadBalancerArn: lb.LoadBalancerArn, Protocol: types.ProtocolEnumHttps,
@@ -305,7 +312,7 @@ func TestListenersAndRules(t *testing.T) {
 	}
 	swapped := must(e.elb.SetRulePriorities(ctx, &elb.SetRulePrioritiesInput{RulePriorities: []types.RulePriorityPair{
 		{RuleArn: r10.RuleArn, Priority: aws.Int32(20)}, {RuleArn: r20.RuleArn, Priority: aws.Int32(10)}}})).Rules
-	if *swapped[0].RuleArn != *r20.RuleArn || *swapped[1].Priority != "20" {
+	if *swapped[0].RuleArn != *r10.RuleArn || *swapped[0].Priority != "20" || *swapped[1].Priority != "10" { // in request order
 		t.Fatalf("swapped %+v", swapped)
 	}
 	mod := must(e.elb.ModifyRule(ctx, &elb.ModifyRuleInput{RuleArn: r10.RuleArn, Conditions: []types.RuleCondition{{Field: aws.String("http-request-method"),
@@ -583,7 +590,7 @@ func TestHealthChecks(t *testing.T) {
 		return aws.Int32(int32(p))
 	}
 	tg := e.group(t, "web", &elb.CreateTargetGroupInput{Protocol: types.ProtocolEnumHttp, Port: aws.Int32(80), VpcId: aws.String("vpc-1"),
-		TargetType: types.TargetTypeEnumIp, HealthCheckPath: aws.String("/health"), HealthCheckIntervalSeconds: aws.Int32(5)})
+		TargetType: types.TargetTypeEnumIp, HealthCheckPath: aws.String("/health"), HealthCheckIntervalSeconds: aws.Int32(5), HealthCheckTimeoutSeconds: aws.Int32(2)})
 	targets := []types.TargetDescription{{Id: aws.String("127.0.0.1"), Port: port(ok)}, {Id: aws.String("127.0.0.1"), Port: port(sick)},
 		{Id: aws.String("127.0.0.1"), Port: aws.Int32(freePort(t))}, {Id: aws.String("10.255.0.1")}}
 	must(e.elb.RegisterTargets(ctx, &elb.RegisterTargetsInput{TargetGroupArn: tg.TargetGroupArn, Targets: targets}))
@@ -734,7 +741,7 @@ func TestInProcess(t *testing.T) {
 	if d := out.TargetHealthDescriptions; len(d) != 1 || d[0].Target.Id != "10.0.3.7" || d[0].Target.Port != 8080 || d[0].TargetHealth.State != "unused" {
 		t.Fatalf("described %+v", out)
 	}
-	err := e.hub.Call("000000000000", "us-east-1", "ElasticLoadBalancing_v10", "DeregisterTargets", map[string]any{"TargetGroupArn": "nope"}, nil)
+	err := e.hub.Call("000000000000", "us-east-1", "ElasticLoadBalancing_v10", "DeregisterTargets", map[string]any{"TargetGroupArn": "arn:aws:elasticloadbalancing:us-east-1:000000000000:targetgroup/nope/0123456789abcdef"}, nil)
 	if ae := core.AsError(err); ae.Code != "TargetGroupNotFound" {
 		t.Fatalf("deregister: %v", err)
 	}

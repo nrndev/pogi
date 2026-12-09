@@ -69,6 +69,7 @@ func (s *Service) createCrawler(c *core.Ctx, in *obj) (any, error) {
 	cr["SchemaChangePolicy"] = cmp.Or(cr["SchemaChangePolicy"], any(obj{"UpdateBehavior": "UPDATE_IN_DATABASE", "DeleteBehavior": "DEPRECATE_IN_DATABASE"}))
 	cr["RecrawlPolicy"] = cmp.Or(cr["RecrawlPolicy"], any(obj{"RecrawlBehavior": "CRAWL_EVERYTHING"}))
 	schedule(cr)
+	normalizeCrawler(c, cr)
 	return nil, s.put(c, "Crawler", str(cr["Name"]), cr, tagMap(tags))
 }
 
@@ -79,9 +80,13 @@ func (s *Service) updateCrawler(c *core.Ctx, in *obj) (any, error) {
 		}
 		maps.Copy(cr, *in)
 		schedule(cr)
+		normalizeCrawler(c, cr)
 		cr["Version"], cr["LastUpdated"] = num(cr["Version"])+1, now()
 		return nil
 	})
+	if code(err) == "EntityNotFoundException" {
+		err = notFound("Crawler with provided name does not exist")
+	}
 	return nil, err
 }
 
@@ -110,6 +115,9 @@ func (s *Service) startCrawler(c *core.Ctx, in *struct{ Name string }) (any, err
 	})
 	if err != nil {
 		stop()
+		if code(err) == "EntityNotFoundException" {
+			err = notFound("Crawler with name %s does not exist", in.Name)
+		}
 		return nil, err
 	}
 	s.wg.Add(1)
@@ -120,7 +128,7 @@ func (s *Service) startCrawler(c *core.Ctx, in *struct{ Name string }) (any, err
 func (s *Service) stopCrawler(c *core.Ctx, in *struct{ Name string }) (any, error) {
 	_, err := s.change(c, "Crawler", in.Name, func(cr obj) error {
 		if cr["State"] != "RUNNING" {
-			return core.Errorf(400, "CrawlerNotRunningException", "Crawler with name %s isn't running.", in.Name)
+			return core.Errorf(400, "CrawlerNotRunningException", "Crawler with name %s is not running", in.Name)
 		}
 		cr["State"] = "STOPPING"
 		s.stops[key(c, in.Name)]()
@@ -141,7 +149,8 @@ func (s *Service) getCrawlerMetrics(c *core.Ctx, in *struct {
 		}
 		m, err := s.get(c, "Metrics", name)
 		if err != nil {
-			m = obj{"CrawlerName": name, "TablesCreated": 0, "TablesUpdated": 0, "TablesDeleted": 0, "StillEstimating": false}
+			m = obj{"CrawlerName": name, "TablesCreated": 0, "TablesUpdated": 0, "TablesDeleted": 0, "AssetsCreated": 0, "AssetsUpdated": 0, "AssetsDeleted": 0,
+				"StillEstimating": false, "LastRuntimeSeconds": 0.0, "MedianRuntimeSeconds": 0.0, "TimeLeftSeconds": 0.0}
 		}
 		out = append(out, m)
 	}

@@ -477,6 +477,15 @@
   "targetPrefix": "GlobalAccelerator_V20180706",
   "title": "AWS Global Accelerator"
  },
+ "glue": {
+  "apiVersion": "2017-03-31",
+  "endpointPrefix": "glue",
+  "jsonVersion": "1.1",
+  "protocol": "json",
+  "serviceId": "Glue",
+  "targetPrefix": "AWSGlue",
+  "title": "AWS Glue"
+ },
  "grafana": {
   "apiVersion": "2020-08-18",
   "endpointPrefix": "grafana",
@@ -715,6 +724,13 @@
   "signingName": "odb",
   "targetPrefix": "Odb",
   "title": "odb"
+ },
+ "opensearch": {
+  "apiVersion": "2021-01-01",
+  "endpointPrefix": "es",
+  "protocol": "rest-json",
+  "serviceId": "OpenSearch",
+  "title": "Amazon OpenSearch Service"
  },
  "payment-cryptography": {
   "apiVersion": "2021-09-14",

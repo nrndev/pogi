@@ -17,7 +17,7 @@ import (
 // User is an ElastiCache user.
 type User struct {
 	UserId, UserName, Status, Engine, MinimumEngineVersion, AccessString string
-	UserGroupIds                                                         []string
+	UserGroupIds                                                         []string `query:",empty"`
 	Authentication                                                       Authentication
 	ARN                                                                  string
 	Tags                                                                 []rds.Tag `json:",omitempty" query:"-"`
@@ -35,7 +35,7 @@ type UserGroup struct {
 	UserGroupId, Status, Engine         string
 	UserIds                             []string
 	MinimumEngineVersion                string
-	ReplicationGroups, ServerlessCaches []string
+	ReplicationGroups, ServerlessCaches []string `query:",empty"`
 	ARN                                 string
 	Tags                                []rds.Tag `json:",omitempty" query:"-"`
 }
@@ -125,7 +125,7 @@ func (in *userInput) auth(id, name string) (pws []string, a Authentication, ok b
 	}
 	for _, p := range pws {
 		if len(p) < 16 || len(p) > 128 {
-			return nil, a, false, invalid("Passwords must be 16 to 128 characters long.")
+			return nil, a, false, invalid("Passwords length must be between 16-128 characters.")
 		}
 	}
 	switch {
@@ -141,12 +141,78 @@ func (in *userInput) auth(id, name string) (pws []string, a Authentication, ok b
 	return nil, a, false, combo("Specify one or two Passwords for the password authentication mode, and none otherwise (got %s).", mode)
 }
 
+func engineTitle(e string) string {
+	if e == "valkey" {
+		return "Valkey"
+	}
+	return "Redis"
+}
+
+// minEngine is the oldest engine version that runs users of the engine; IAM needs a newer one.
+func minEngine(engine string, iam bool) string {
+	switch {
+	case engine == "valkey":
+		return "7.2"
+	case iam:
+		return "7.0"
+	}
+	return "6.0"
+}
+
+// userID checks a user or user group id; what names the thing ("User", "User group").
+func userID(what, id string) error {
+	switch {
+	case len(id) > 40:
+		return invalid("%s id length must be less than 40.", what)
+	case !idOK(id):
+		return invalid("%s id must begin with a letter; must contain only ASCII letters, digits, and hyphens; and must not end with a hyphen or contain two consecutive hyphens.", what)
+	}
+	return nil
+}
+
+var accessCategories = map[string]bool{"keyspace": true, "read": true, "write": true, "set": true, "sortedset": true, "list": true, "hash": true,
+	"string": true, "bitmap": true, "hyperloglog": true, "geo": true, "stream": true, "pubsub": true, "admin": true, "fast": true, "slow": true,
+	"blocking": true, "dangerous": true, "connection": true, "transaction": true, "scripting": true, "all": true}
+
+var accessWords = map[string]bool{"allkeys": true, "resetkeys": true, "allchannels": true, "resetchannels": true, "allcommands": true, "nocommands": true, "nopass": true, "reset": true}
+
+// accessString checks an ACL access string and adds the -@all ElastiCache puts before the first allow rule.
+func accessString(a string) (string, error) {
+	toks := strings.Fields(a)
+	if len(toks) == 0 || toks[0] != "on" && toks[0] != "off" {
+		return "", invalid("The access-string is invalid.")
+	}
+	hasAll := false
+	for _, t := range toks[1:] {
+		switch {
+		case strings.HasPrefix(t, "+@") || strings.HasPrefix(t, "-@"):
+			if !accessCategories[t[2:]] {
+				return "", invalid("Access string contains invalid category(s). Please verify the list of available category in user-api.")
+			}
+			hasAll = hasAll || t[2:] == "all"
+		case strings.HasPrefix(t, "~"), strings.HasPrefix(t, "%R~"), strings.HasPrefix(t, "%W~"), strings.HasPrefix(t, "%RW~"), strings.HasPrefix(t, "&"),
+			strings.HasPrefix(t, "+") && len(t) > 1, strings.HasPrefix(t, "-") && len(t) > 1, accessWords[t]:
+		default:
+			return "", invalid("The access-string is invalid.")
+		}
+	}
+	if !hasAll {
+		for i, t := range toks {
+			if strings.HasPrefix(t, "+") {
+				toks = slices.Insert(toks, i, "-@all")
+				break
+			}
+		}
+	}
+	return strings.Join(toks, " "), nil
+}
+
 func engineOf(e string) (string, error) {
 	switch e = strings.ToLower(e); e {
 	case "redis", "valkey":
 		return e, nil
 	}
-	return "", invalid("Invalid engine: %s. Users and user groups support redis and valkey.", e)
+	return "", invalid("Access control options are available for Redis version 6.0 onwards.")
 }
 
 func (s *Service) createUser(c *core.Ctx, in *userInput) (any, error) {
@@ -154,10 +220,13 @@ func (s *Service) createUser(c *core.Ctx, in *userInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := rds.ValidID("UserId", in.UserId, 40); err != nil {
+	if err := userID("User", in.UserId); err != nil {
 		return nil, err
 	}
+	access, err := accessString(in.AccessString)
 	switch {
+	case in.AccessString != "" && err != nil:
+		return nil, err
 	case in.UserName == "":
 		return nil, invalid("The parameter UserName must be provided and must not be blank.")
 	case in.AccessString == "":
@@ -175,11 +244,8 @@ func (s *Service) createUser(c *core.Ctx, in *userInput) (any, error) {
 	if _, err := s.user(c, in.UserId); err == nil {
 		return nil, core.Errorf(400, "UserAlreadyExists", "User %s already exists.", in.UserId)
 	}
-	u := &User{UserId: in.UserId, UserName: in.UserName, Status: "active", Engine: engine, MinimumEngineVersion: "6.0",
-		AccessString: in.AccessString, Authentication: a, ARN: c.ARN("elasticache", "user:"+in.UserId), Tags: rds.AddTags(nil, in.Tags), Passwords: pws}
-	if a.Type == "iam" {
-		u.MinimumEngineVersion = "7.0"
-	}
+	u := &User{UserId: in.UserId, UserName: in.UserName, Status: "active", Engine: engine, MinimumEngineVersion: minEngine(engine, a.Type == "iam"),
+		AccessString: access, Authentication: a, ARN: c.ARN("elasticache", "user:"+in.UserId), Tags: rds.AddTags(nil, in.Tags), Passwords: pws}
 	s.st.Users[key(c, in.UserId)] = u
 	return s.userView(c, u), nil
 }
@@ -204,10 +270,13 @@ func (s *Service) describeUsers(c *core.Ctx, in *userInput) (any, error) {
 	for n, u := range list {
 		out[n] = s.userView(c, u)
 	}
-	return map[string]any{"Users": out, "Marker": marker}, nil
+	return map[string]any{"Users": core.Listed[*User](out), "Marker": marker}, nil
 }
 
 func (s *Service) modifyUser(c *core.Ctx, in *userInput) (any, error) {
+	if err := userID("User", in.UserId); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, err := s.user(c, in.UserId)
@@ -215,24 +284,34 @@ func (s *Service) modifyUser(c *core.Ctx, in *userInput) (any, error) {
 		return nil, err
 	}
 	if s.st.Users[key(c, in.UserId)] == nil {
-		return nil, invalid("The default user cannot be modified; make another user named default.")
+		return nil, invalid("default user can't be modified.")
+	}
+	if in.NoPasswordRequired != nil && *in.NoPasswordRequired && in.AuthenticationMode != nil && in.AuthenticationMode.Type != "no-password-required" {
+		return nil, combo("No password required flag is true but provided authentication type is %s", in.AuthenticationMode.Type)
 	}
 	pws, a, ok, err := in.auth(u.UserId, u.UserName)
 	if err != nil {
 		return nil, err
 	}
+	access := cmp.Or(in.AccessString, u.AccessString)
+	if in.AppendAccessString != "" {
+		access += " " + in.AppendAccessString
+	}
+	if access, err = accessString(access); err != nil {
+		return nil, err
+	}
 	if ok {
 		u.Passwords, u.Authentication = pws, a
 	}
-	u.AccessString = cmp.Or(in.AccessString, u.AccessString)
-	if in.AppendAccessString != "" {
-		u.AccessString += " " + in.AppendAccessString
-	}
+	u.AccessString = access
 	s.sync()
 	return s.userView(c, u), nil
 }
 
 func (s *Service) deleteUser(c *core.Ctx, in *userInput) (any, error) {
+	if err := userID("User", in.UserId); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, err := s.user(c, in.UserId)
@@ -242,7 +321,7 @@ func (s *Service) deleteUser(c *core.Ctx, in *userInput) (any, error) {
 	v := s.userView(c, u)
 	switch {
 	case s.st.Users[key(c, in.UserId)] == nil:
-		return nil, invalid("The default user cannot be deleted.")
+		return nil, invalid("default user can't be deleted.")
 	case u.UserName == "default" && len(v.UserGroupIds) > 0:
 		return nil, core.Errorf(400, "DefaultUserAssociatedToUserGroup", "User %s is the default user of user group %s.", u.UserId, v.UserGroupIds[0])
 	}
@@ -268,7 +347,7 @@ type userGroupInput struct {
 
 // checkUsers validates the users of a user group: they exist, and exactly
 // one of them, by name, is default. Lock held.
-func (s *Service) checkUsers(c *core.Ctx, ids []string) error {
+func (s *Service) checkUsers(c *core.Ctx, engine string, ids []string) error {
 	names := map[string]bool{}
 	for _, id := range ids {
 		u, err := s.user(c, id)
@@ -281,7 +360,7 @@ func (s *Service) checkUsers(c *core.Ctx, ids []string) error {
 		names[u.UserName] = true
 	}
 	if !names["default"] {
-		return core.Errorf(400, "DefaultUserRequired", "A user group must contain a user named default.")
+		return core.Errorf(400, "DefaultUserRequired", "%s user group needs to contain a user with the user name default.", engineTitle(engine))
 	}
 	return nil
 }
@@ -292,22 +371,26 @@ func (s *Service) createUserGroup(c *core.Ctx, in *userGroupInput) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	if err := rds.ValidID("UserGroupId", id, 40); err != nil {
-		return nil, err
+	if len(id) > 50 || !idOK(id) {
+		return nil, invalid("User group id must begin with a letter; must contain only ASCII letters, digits, and hyphens; and must not end with a hyphen or contain two consecutive hyphens.")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.st.UserGroups[key(c, id)] != nil {
-		return nil, core.Errorf(400, "UserGroupAlreadyExists", "User group %s already exists.", id)
+		return nil, core.Errorf(400, "UserGroupAlreadyExists", "User group %s already exists. Please retry with another name.", id)
 	}
-	ids := slices.Compact(slices.Sorted(slices.Values(in.UserIds)))
-	if err := s.checkUsers(c, ids); err != nil {
+	ids := slices.DeleteFunc(slices.Clone(in.UserIds), func(u string) bool { return false })
+	seen := map[string]bool{}
+	ids = slices.DeleteFunc(ids, func(u string) bool { dup := seen[u]; seen[u] = true; return dup })
+	if err := s.checkUsers(c, engine, ids); err != nil {
 		return nil, err
 	}
-	g := &UserGroup{UserGroupId: id, Status: "active", Engine: engine, UserIds: ids, MinimumEngineVersion: "6.0",
+	g := &UserGroup{UserGroupId: id, Status: "active", Engine: engine, UserIds: ids, MinimumEngineVersion: minEngine(engine, false),
 		ARN: c.ARN("elasticache", "usergroup:"+id), Tags: rds.AddTags(nil, in.Tags)}
 	s.st.UserGroups[key(c, id)] = g
-	return s.userGroupView(c, g), nil
+	v := s.userGroupView(c, g)
+	v.Status = "creating"
+	return v, nil
 }
 
 func (s *Service) describeUserGroups(c *core.Ctx, in *userGroupInput) (any, error) {
@@ -332,10 +415,13 @@ func (s *Service) describeUserGroups(c *core.Ctx, in *userGroupInput) (any, erro
 	for n, g := range list {
 		out[n] = s.userGroupView(c, g)
 	}
-	return map[string]any{"UserGroups": out, "Marker": marker}, nil
+	return map[string]any{"UserGroups": core.Listed[*UserGroup](out), "Marker": marker}, nil
 }
 
 func (s *Service) modifyUserGroup(c *core.Ctx, in *userGroupInput) (any, error) {
+	if len(in.UserGroupId) > 40 {
+		return nil, invalid("User group id length must be less than 40.")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g, err := s.userGroup(c, in.UserGroupId)
@@ -343,8 +429,9 @@ func (s *Service) modifyUserGroup(c *core.Ctx, in *userGroupInput) (any, error) 
 		return nil, err
 	}
 	ids := slices.DeleteFunc(append(slices.Clone(g.UserIds), in.UserIdsToAdd...), func(id string) bool { return slices.Contains(in.UserIdsToRemove, id) })
-	ids = slices.Compact(slices.Sorted(slices.Values(ids)))
-	if err := s.checkUsers(c, ids); err != nil {
+	seen := map[string]bool{}
+	ids = slices.DeleteFunc(ids, func(u string) bool { dup := seen[u]; seen[u] = true; return dup })
+	if err := s.checkUsers(c, g.Engine, ids); err != nil {
 		return nil, err
 	}
 	g.UserIds = ids
@@ -353,6 +440,9 @@ func (s *Service) modifyUserGroup(c *core.Ctx, in *userGroupInput) (any, error) 
 }
 
 func (s *Service) deleteUserGroup(c *core.Ctx, in *userGroupInput) (any, error) {
+	if len(in.UserGroupId) > 40 {
+		return nil, invalid("User group id length must be less than 40.")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g, err := s.userGroup(c, in.UserGroupId)

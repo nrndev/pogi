@@ -134,6 +134,10 @@ type Client struct {
 	checked time.Time      // last lookup that found nothing
 	netOK   bool           // the network exists
 	addrs   map[int]string // nested: where the container that publishes a host port is (see Addr)
+	pulled  []string       // images this Client pulled from pogi's own registry; Close removes them
+
+	relays   map[string]string // Callback: gateway/port -> relay address
+	relayLns []net.Listener    // their listeners; Close ends them
 
 	tasks Tasks // downloads and starts, for the console
 
@@ -636,6 +640,11 @@ func (c *Client) pullFor(ctx context.Context, image, service, resource string) (
 		c.opt.Log.Warn("image has no build for this machine's CPU; pulling the "+p+" build, which runs under emulation (slower)", "image", image)
 		err = c.pull(ctx, cn, image, p, tr)
 	}
+	if err == nil && c.opt.ECR != "" && strings.HasPrefix(image, c.opt.ECR+"/") {
+		c.mu.Lock()
+		c.pulled = append(c.pulled, image)
+		c.mu.Unlock()
+	}
 	return err
 }
 
@@ -721,11 +730,18 @@ func (c *Client) HasImage(ctx context.Context, image string) (bool, error) {
 	return err == nil, err
 }
 
-// Commit saves a container's filesystem as the image repo:tag.
-func (c *Client) Commit(ctx context.Context, id, repo, tag string) error {
+// Commit saves a container's filesystem as the image repo:tag. The image
+// keeps the container's labels, pogi's owner among them, so the startup sweep
+// removes it once that pogi has exited; labels overrides some of them (nil:
+// none). Kept is the override for an image that outlives its pogi.
+func (c *Client) Commit(ctx context.Context, id, repo, tag string, labels map[string]string) error {
 	q := url.Values{"container": {id}, "repo": {repo}, "tag": {tag}}
-	return c.long(ctx, "POST", "/commit?"+q.Encode(), map[string]any{}, nil)
+	return c.long(ctx, "POST", "/commit?"+q.Encode(), map[string]any{"Labels": labels}, nil)
 }
+
+// Kept marks a committed image as not pogi's to sweep: Docker keeps a label the
+// commit sets over the container's, and the sweep takes only pogi.managed=true.
+var Kept = map[string]string{LabelManaged: ""}
 
 // RemoveImage deletes an image by name; a missing one, or one a container
 // still uses, is no error.
@@ -1126,6 +1142,20 @@ func (c *Client) Sweep() {
 			c.RemoveVolume(ctx, v.Name)
 		}
 	}
+	// AMI images (pogi-ami:...) keep the labels of the container they were made from.
+	// ponytail: images pulled from pogi's own registry have no labels, so a killed pogi leaves them; they can't be told from the user's own.
+	var imgs []struct {
+		ID     string
+		Labels map[string]string
+	}
+	f, _ := json.Marshal(map[string][]string{"label": {LabelManaged + "=true"}})
+	if c.do(ctx, "GET", "/images/json?filters="+url.QueryEscape(string(f)), nil, &imgs) == nil {
+		for _, im := range imgs {
+			if im.Labels[LabelData] == "" && Orphan(im.Labels) {
+				c.RemoveImage(ctx, im.ID)
+			}
+		}
+	}
 	if err != nil || n > 0 {
 		c.opt.Log.Info("removed containers a previous pogi left behind", "count", n, "err", err)
 	}
@@ -1187,6 +1217,11 @@ func (c *Client) used() bool {
 // ones before). With persisted state it stops them, and the next run starts
 // them again; otherwise it removes them, and the volumes this Client made.
 func (c *Client) Close() {
+	c.mu.Lock()
+	for _, ln := range c.relayLns {
+		ln.Close()
+	}
+	c.mu.Unlock()
 	if !c.used() {
 		return
 	}
@@ -1204,6 +1239,14 @@ func (c *Client) Close() {
 	wg.Wait()
 	if c.opt.Keep {
 		return
+	}
+	if c.opt.DataDir == "" { // with a data dir the registry persists, and the image may be used again
+		c.mu.Lock()
+		pulled := c.pulled
+		c.mu.Unlock()
+		for _, im := range pulled {
+			c.RemoveImage(ctx, im)
+		}
 	}
 	vols, _ := c.Volumes(ctx, LabelOwner+"="+c.owner)
 	for _, v := range vols {

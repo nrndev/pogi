@@ -18,7 +18,7 @@ func TestDirectoryService(t *testing.T) {
 	o, err := c.CreateDirectory(ctx, &directoryservice.CreateDirectoryInput{
 		Name: aws.String("corp.example.com"), Password: aws.String("Sup3rSecret!"), Size: types.DirectorySizeSmall,
 		ShortName: aws.String("CORP"), Description: aws.String("d"),
-		VpcSettings: &types.DirectoryVpcSettings{VpcId: aws.String("vpc-0123"), SubnetIds: []string{"subnet-a", "subnet-b"}},
+		VpcSettings: &types.DirectoryVpcSettings{VpcId: aws.String("vpc-01234567"), SubnetIds: []string{"subnet-a", "subnet-b"}},
 		Tags:        []types.Tag{{Key: aws.String("env"), Value: aws.String("dev")}},
 	})
 	if err != nil || aws.ToString(o.DirectoryId) == "" || (*o.DirectoryId)[:2] != "d-" {

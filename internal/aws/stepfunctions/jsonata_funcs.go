@@ -125,7 +125,7 @@ func toString(v any) (string, error) {
 // ---- argument helpers ----
 
 func badArg(name string, i int) error {
-	return jfail("T0410", "Argument %d of function %s does not match function signature", i+1, name)
+	return jfail("T0410", "Argument %d of function \"%s\" does not match function signature", i+1, name)
 }
 
 func argAt(a []any, i int) any {
@@ -177,7 +177,7 @@ func numList(name string, a []any) ([]float64, bool, error) {
 	for _, v := range items(a[0]) {
 		f, ok := v.(float64)
 		if !ok {
-			return nil, false, jfail("T0412", "Argument 1 of function %s must be an array of numbers", name)
+			return nil, false, jfail("T0412", "Argument 1 of function \"%s\" must be an array of \"numbers\"", name)
 		}
 		out = append(out, f)
 	}
@@ -378,7 +378,7 @@ func init() {
 		for _, v := range items(a[0]) {
 			s, ok := v.(string)
 			if !ok {
-				return nil, jfail("T0412", "Argument 1 of function join must be an array of strings")
+				return nil, jfail("T0412", "Argument 1 of function \"join\" must be an array of \"strings\"")
 			}
 			parts = append(parts, s)
 		}
@@ -482,9 +482,9 @@ func init() {
 			if f, ok := parseNumber(s); ok {
 				return f, nil
 			}
-			return nil, jfail("D3030", "Unable to cast value to a number: %s", v)
+			return nil, jfail("D3030", "Unable to cast value to a number: %s", jsonString(v, false))
 		}
-		return nil, jfail("T0410", "Argument 1 of function number does not match function signature")
+		return nil, jfail("T0410", "Argument 1 of function \"number\" does not match function signature")
 	})
 	reg("formatNumber", 2, 3, 0, func(x *jx, a []any) (any, error) {
 		n, ok, err := numArg("formatNumber", a, 0)
@@ -704,7 +704,7 @@ func init() {
 		for _, v := range items(a[0]) {
 			m, ok := v.(map[string]any)
 			if !ok {
-				return nil, jfail("T0412", "Argument 1 of function merge must be an array of objects")
+				return nil, jfail("T0412", "Argument 1 of function \"merge\" must be an array of \"objects\"")
 			}
 			for k, e := range m {
 				out[k] = e

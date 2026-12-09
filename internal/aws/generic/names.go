@@ -45,7 +45,7 @@ type maybeOp struct {
 var verbs = []string{"Deregister", "Unregister", "Deprecate", "Register", "Describe", "Create", "Update", "Modify", "Delete", "List", "Get", "Put", "Import"}
 
 // importCreates are the services whose Import<X> operations create an X (Translate terminologies).
-var importCreates = map[string]bool{"translate": true}
+var importCreates = map[string]bool{"translate": true, "transfer": true}
 
 var verbKind = map[string]kind{"Create": kCreate, "Put": kCreate, "Register": kCreate, "Describe": kRead, "Get": kRead,
 	"List": kList, "Update": kUpdate, "Modify": kUpdate, "Delete": kDelete, "Deregister": kDelete, "Unregister": kDelete, "Deprecate": kDelete}

@@ -55,7 +55,27 @@ func (k k256) Sign(_ io.Reader, digest []byte, _ crypto.SignerOpts) ([]byte, err
 	return k256ecdsa.Sign(k.PrivateKey, digest).Serialize(), nil
 }
 
+// curveOIDs name the NIST curves. AWS puts the curve inside the ECPrivateKey as well, which the
+// standard library leaves out, so the private keys of data key pairs are built here.
+var curveOIDs = map[string]asn1.ObjectIdentifier{"P-256": {1, 2, 840, 10045, 3, 1, 7}, "P-384": {1, 3, 132, 0, 34}, "P-521": {1, 3, 132, 0, 35}}
+
 func privDER(priv crypto.Signer) ([]byte, error) {
+	if e, ok := priv.(*ecdsa.PrivateKey); ok {
+		oid := curveOIDs[e.Curve.Params().Name]
+		d, err := e.Bytes()
+		if err != nil {
+			return nil, err
+		}
+		pub, err := e.PublicKey.Bytes()
+		if err != nil {
+			return nil, err
+		}
+		inner, err := asn1.Marshal(ecPrivateKey{Version: 1, PrivateKey: d, Params: oid, PublicKey: asn1.BitString{Bytes: pub, BitLength: 8 * len(pub)}})
+		if err != nil {
+			return nil, err
+		}
+		return asn1.Marshal(pkcs8{Algo: algID{oidECPublicKey, oid}, PrivateKey: inner})
+	}
 	k, ok := priv.(k256)
 	if !ok {
 		return x509.MarshalPKCS8PrivateKey(priv)

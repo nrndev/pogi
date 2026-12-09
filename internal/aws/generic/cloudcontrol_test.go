@@ -66,12 +66,22 @@ func TestCloudControl(t *testing.T) {
 		t.Fatalf("properties: %v", props)
 	}
 
+	// a request holds its resource until it succeeds: wait before the next call about it
+	settle := func(ev *types.ProgressEvent) {
+		t.Helper()
+		if err := cloudcontrol.NewResourceRequestSuccessWaiter(cc, func(o *cloudcontrol.ResourceRequestSuccessWaiterOptions) {
+			o.MinDelay, o.MaxDelay = 100*time.Millisecond, 500*time.Millisecond
+		}).Wait(ctx, &cloudcontrol.GetResourceRequestStatusInput{RequestToken: ev.RequestToken}, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// An SQS queue is updated by a JSON patch, and SQS sees it.
 	q, err := cc.CreateResource(ctx, &cloudcontrol.CreateResourceInput{TypeName: aws.String("AWS::SQS::Queue"), DesiredState: aws.String(`{"QueueName":"cc-queue","VisibilityTimeout":30}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	qurl := aws.ToString(q.ProgressEvent.Identifier)
+	settle(q.ProgressEvent)
 	sq := sqs.NewFromConfig(cfg)
 	vt := func() string {
 		a, err := sq.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{QueueUrl: aws.String(qurl), AttributeNames: []sqstypes.QueueAttributeName{"VisibilityTimeout"}})
@@ -88,6 +98,7 @@ func TestCloudControl(t *testing.T) {
 	if err != nil || u.ProgressEvent.Operation != types.OperationUpdate {
 		t.Fatalf("update: %v %+v", err, u)
 	}
+	settle(u.ProgressEvent)
 	if vt() != "60" {
 		t.Fatalf("visibility timeout after patch %s", vt())
 	}
@@ -98,8 +109,54 @@ func TestCloudControl(t *testing.T) {
 	}
 	// a patch that cannot apply is refused
 	if _, err := cc.UpdateResource(ctx, &cloudcontrol.UpdateResourceInput{TypeName: aws.String("AWS::SQS::Queue"), Identifier: aws.String(qurl),
-		PatchDocument: aws.String(`[{"op":"replace","path":"/Nope","value":1}]`)}); apiCode(err) != "InvalidRequestException" {
+		PatchDocument: aws.String(`[{"op":"replace","path":"/Nope","value":1}]`)}); apiCode(err) != "ValidationException" {
 		t.Fatalf("bad patch: %v", err)
+	}
+
+	// a second request about a resource that one is still working on is refused
+	d1, err := cc.DeleteResource(ctx, &cloudcontrol.DeleteResourceInput{TypeName: aws.String("AWS::SQS::Queue"), Identifier: aws.String(qurl)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cc.DeleteResource(ctx, &cloudcontrol.DeleteResourceInput{TypeName: aws.String("AWS::SQS::Queue"), Identifier: aws.String(qurl)}); apiCode(err) != "ConcurrentOperationException" {
+		t.Fatalf("overlapping delete: %v", err)
+	}
+	settle(d1.ProgressEvent)
+	q, err = cc.CreateResource(ctx, &cloudcontrol.CreateResourceInput{TypeName: aws.String("AWS::SQS::Queue"), DesiredState: aws.String(`{"QueueName":"cc-queue"}`), ClientToken: aws.String("tok-1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q2, err := cc.CreateResource(ctx, &cloudcontrol.CreateResourceInput{TypeName: aws.String("AWS::SQS::Queue"), DesiredState: aws.String(`{"QueueName":"cc-queue"}`), ClientToken: aws.String("tok-1")}); err != nil || aws.ToString(q2.ProgressEvent.RequestToken) != aws.ToString(q.ProgressEvent.RequestToken) {
+		t.Fatalf("retry with the same ClientToken: %v", err)
+	}
+	if _, err := cc.CreateResource(ctx, &cloudcontrol.CreateResourceInput{TypeName: aws.String("AWS::SQS::Queue"), DesiredState: aws.String(`{"QueueName":"cc-other"}`), ClientToken: aws.String("tok-1")}); apiCode(err) != "ClientTokenConflictException" {
+		t.Fatalf("ClientToken of another request: %v", err)
+	}
+	settle(q.ProgressEvent)
+	// a create is refused when the schema says so, before any handler runs
+	if _, err := cc.CreateResource(ctx, &cloudcontrol.CreateResourceInput{TypeName: aws.String("AWS::SQS::Queue"), DesiredState: aws.String(`{"DelaySeconds":"5"}`)}); apiCode(err) != "ValidationException" {
+		t.Fatalf("wrong type: %v", err)
+	}
+	if _, err := cc.UpdateResource(ctx, &cloudcontrol.UpdateResourceInput{TypeName: aws.String("AWS::SQS::Queue"), Identifier: aws.String(qurl),
+		PatchDocument: aws.String(`[{"op":"replace","path":"/FifoQueue","value":true}]`)}); apiCode(err) != "NotUpdatableException" {
+		t.Fatalf("create-only property: %v", err)
+	}
+	// a cancel stops an in-flight request, and takes back a create
+	cq, err := cc.CreateResource(ctx, &cloudcontrol.CreateResourceInput{TypeName: aws.String("AWS::SQS::Queue"), DesiredState: aws.String(`{"QueueName":"cc-cancel"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cc.CancelResourceRequest(ctx, &cloudcontrol.CancelResourceRequestInput{RequestToken: cq.ProgressEvent.RequestToken}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sq.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{QueueUrl: cq.ProgressEvent.Identifier}); err == nil {
+		t.Fatal("a canceled create left its queue")
+	}
+	if st, err := cc.GetResourceRequestStatus(ctx, &cloudcontrol.GetResourceRequestStatusInput{RequestToken: cq.ProgressEvent.RequestToken}); err != nil || st.ProgressEvent.OperationStatus != types.OperationStatusCancelInProgress {
+		t.Fatalf("canceled request: %v %+v", err, st)
+	}
+	if _, err := cc.CancelResourceRequest(ctx, &cloudcontrol.CancelResourceRequestInput{RequestToken: q.ProgressEvent.RequestToken}); apiCode(err) != "ValidationException" {
+		t.Fatalf("cancel of a finished request: %v", err)
 	}
 
 	// list, and request listing
@@ -135,6 +192,7 @@ func TestCloudControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	fid := aws.ToString(f.ProgressEvent.Identifier)
+	settle(f.ProgressEvent)
 	if fid == "" {
 		t.Fatalf("efs create: %+v", f.ProgressEvent)
 	}
@@ -152,7 +210,7 @@ func TestCloudControl(t *testing.T) {
 	}
 
 	// unknown types
-	if _, err := cc.CreateResource(ctx, &cloudcontrol.CreateResourceInput{TypeName: aws.String("AWS::Nope::Thing"), DesiredState: aws.String(`{}`)}); apiCode(err) != "UnsupportedActionException" {
+	if _, err := cc.CreateResource(ctx, &cloudcontrol.CreateResourceInput{TypeName: aws.String("AWS::Nope::Thing"), DesiredState: aws.String(`{}`)}); apiCode(err) != "TypeNotFoundException" {
 		t.Fatalf("unknown type: %v", err)
 	}
 }

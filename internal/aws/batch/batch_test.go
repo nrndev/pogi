@@ -71,7 +71,7 @@ func TestWithoutDocker(t *testing.T) {
 	_, err := c.CreateComputeEnvironment(ctx, &batch.CreateComputeEnvironmentInput{ComputeEnvironmentName: aws.String("ce"), Type: types.CETypeUnmanaged})
 	clientErr(t, err)
 	envs := must(c.DescribeComputeEnvironments(ctx, &batch.DescribeComputeEnvironmentsInput{})).ComputeEnvironments
-	if len(envs) != 1 || envs[0].Status != types.CEStatusCreating || envs[0].State != types.CEStateEnabled || *envs[0].ComputeResources.MaxvCpus != 4 {
+	if len(envs) != 1 || envs[0].Status != types.CEStatusValid || envs[0].State != types.CEStateEnabled || *envs[0].ComputeResources.MaxvCpus != 4 {
 		t.Fatalf("environments %+v", envs)
 	}
 	must(c.CreateJobQueue(ctx, &batch.CreateJobQueueInput{JobQueueName: aws.String("q"), Priority: aws.Int32(5),
@@ -277,5 +277,70 @@ func TestJobsInDocker(t *testing.T) {
 	}
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestServiceEnvironmentQuotaShareAndServiceJob(t *testing.T) {
+	svc, c, _ := setup(t, false)
+	se := must(c.CreateServiceEnvironment(ctx, &batch.CreateServiceEnvironmentInput{ServiceEnvironmentName: aws.String("se"),
+		ServiceEnvironmentType: types.ServiceEnvironmentTypeSagemakerTraining,
+		CapacityLimits:         []types.CapacityLimit{{MaxCapacity: aws.Int32(2), CapacityUnit: aws.String("ml.m5.large")}}}))
+	_, err := c.CreateServiceEnvironment(ctx, &batch.CreateServiceEnvironmentInput{ServiceEnvironmentName: aws.String("se"),
+		ServiceEnvironmentType: types.ServiceEnvironmentTypeSagemakerTraining,
+		CapacityLimits:         []types.CapacityLimit{{MaxCapacity: aws.Int32(2), CapacityUnit: aws.String("ml.m5.large")}}})
+	clientErr(t, err)
+	_, err = c.DeleteServiceEnvironment(ctx, &batch.DeleteServiceEnvironmentInput{ServiceEnvironment: se.ServiceEnvironmentArn})
+	if err == nil || !strings.Contains(err.Error(), "Cannot delete an enabled service environment, set the state to DISABLED first.") {
+		t.Fatalf("delete of an enabled environment: %v", err)
+	}
+	policy := must(c.CreateSchedulingPolicy(ctx, &batch.CreateSchedulingPolicyInput{Name: aws.String("qp"),
+		QuotaSharePolicy: &types.QuotaSharePolicy{IdleResourceAssignmentStrategy: types.QuotaShareIdleResourceAssignmentStrategyFifo}}))
+	must(c.CreateJobQueue(ctx, &batch.CreateJobQueueInput{JobQueueName: aws.String("sq"), Priority: aws.Int32(1), JobQueueType: types.JobQueueTypeSagemakerTraining,
+		SchedulingPolicyArn:     policy.Arn,
+		ServiceEnvironmentOrder: []types.ServiceEnvironmentOrder{{Order: aws.Int32(1), ServiceEnvironment: se.ServiceEnvironmentArn}}}))
+	svc.Tick(time.Now())
+	qs := must(c.CreateQuotaShare(ctx, &batch.CreateQuotaShareInput{QuotaShareName: aws.String("share"), JobQueue: aws.String("sq"),
+		CapacityLimits:               []types.QuotaShareCapacityLimit{{MaxCapacity: aws.Int32(1), CapacityUnit: aws.String("ml.m5.large")}},
+		ResourceSharingConfiguration: &types.QuotaShareResourceSharingConfiguration{Strategy: types.QuotaShareResourceSharingStrategyReserve},
+		PreemptionConfiguration:      &types.QuotaSharePreemptionConfiguration{InSharePreemption: types.QuotaShareInSharePreemptionStateDisabled}}))
+	_, err = c.DeleteQuotaShare(ctx, &batch.DeleteQuotaShareInput{QuotaShareArn: qs.QuotaShareArn})
+	if err == nil || !strings.Contains(err.Error(), "Quota Share must be DISABLED before deleting.") {
+		t.Fatalf("delete of an enabled quota share: %v", err)
+	}
+	// a quota queue needs the share name; with it the job waits in RUNNABLE
+	_, err = c.SubmitServiceJob(ctx, &batch.SubmitServiceJobInput{JobName: aws.String("j"), JobQueue: aws.String("sq"),
+		ServiceJobType: types.ServiceJobTypeSagemakerTraining, ServiceRequestPayload: aws.String("{}")})
+	clientErr(t, err)
+	job := must(c.SubmitServiceJob(ctx, &batch.SubmitServiceJobInput{JobName: aws.String("j"), JobQueue: aws.String("sq"), QuotaShareName: aws.String("share"),
+		ServiceJobType: types.ServiceJobTypeSagemakerTraining, ServiceRequestPayload: aws.String("{}")}))
+	svc.Tick(time.Now())
+	svc.Tick(time.Now())
+	snap := must(c.GetJobQueueSnapshot(ctx, &batch.GetJobQueueSnapshotInput{JobQueue: aws.String("sq")}))
+	if len(snap.FrontOfQueue.Jobs) != 1 || *snap.FrontOfQueue.Jobs[0].JobArn != *job.JobArn {
+		t.Fatalf("snapshot: %+v", snap.FrontOfQueue)
+	}
+	must(c.TerminateServiceJob(ctx, &batch.TerminateServiceJobInput{JobId: job.JobId, Reason: aws.String("done")}))
+	d := must(c.DescribeServiceJob(ctx, &batch.DescribeServiceJobInput{JobId: job.JobId}))
+	if d.Status != types.ServiceJobStatusFailed || !*d.IsTerminated {
+		t.Fatalf("terminated job: %s", d.Status)
+	}
+	_, err = c.UpdateServiceJob(ctx, &batch.UpdateServiceJobInput{JobId: job.JobId, SchedulingPriority: aws.Int32(3)})
+	if err == nil || !strings.Contains(err.Error(), "cannot be called on a service job which is completed") {
+		t.Fatalf("update of a finished job: %v", err)
+	}
+}
+
+func TestConsumableResourceAndBulkCancel(t *testing.T) {
+	_, c, _ := setup(t, false)
+	cr := must(c.CreateConsumableResource(ctx, &batch.CreateConsumableResourceInput{ConsumableResourceName: aws.String("cr"), TotalQuantity: aws.Int64(10), ResourceType: aws.String("REPLENISHABLE")}))
+	u := must(c.UpdateConsumableResource(ctx, &batch.UpdateConsumableResourceInput{ConsumableResource: cr.ConsumableResourceArn, Operation: aws.String("ADD"), Quantity: aws.Int64(5)}))
+	if *u.TotalQuantity != 15 {
+		t.Fatalf("total %d", *u.TotalQuantity)
+	}
+	_, err := c.UpdateConsumableResource(ctx, &batch.UpdateConsumableResourceInput{ConsumableResource: cr.ConsumableResourceArn, Operation: aws.String("MUL"), Quantity: aws.Int64(1)})
+	clientErr(t, err)
+	r := must(c.CancelJobs(ctx, &batch.CancelJobsInput{Jobs: []string{"no-such-job", "bad id!!"}, Reason: aws.String("x")}))
+	if len(r.Successful) != 1 || len(r.Errors) != 1 || *r.Errors[0].Code != "ValidationException" {
+		t.Fatalf("CancelJobs: %+v", r)
 	}
 }

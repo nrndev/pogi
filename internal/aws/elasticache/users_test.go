@@ -104,7 +104,7 @@ func TestUsersAndUserGroups(t *testing.T) {
 	}
 	ok(t, base, &r, "Action", "ModifyUserGroup", "UserGroupId", "team", "UserIdsToAdd.member.1", "robot")
 	ok(t, base, &r, "Action", "DescribeUserGroups", "UserGroupId", "team")
-	if g := r.R.UserGroups; len(g) != 1 || !slices.Equal(g[0].UserIds, []string{"app", "default", "robot"}) || !slices.Equal(g[0].ReplicationGroups, []string{"rg"}) {
+	if g := r.R.UserGroups; len(g) != 1 || !slices.Equal(g[0].UserIds, []string{"default", "app", "robot"}) || !slices.Equal(g[0].ReplicationGroups, []string{"rg"}) {
 		t.Fatalf("user groups %+v", g)
 	}
 	fails(t, base, 400, "DefaultUserRequired", "Action", "ModifyUserGroup", "UserGroupId", "team", "UserIdsToRemove.member.1", "default")

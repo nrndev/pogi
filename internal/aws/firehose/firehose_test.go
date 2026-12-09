@@ -19,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/firehose/types"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 	firehosesvc "github.com/nrndev/pogi/internal/aws/firehose"
 	kinesissvc "github.com/nrndev/pogi/internal/aws/kinesis"
 	s3svc "github.com/nrndev/pogi/internal/aws/s3"
@@ -315,8 +316,9 @@ func TestBufferSurvivesFailureAndSnapshot(t *testing.T) {
 func TestPrefixExpressionsAndBackupMode(t *testing.T) {
 	e := setup(t)
 	must(e.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("expr")}))
-	must(e.fh.CreateDeliveryStream(ctx, &firehose.CreateDeliveryStreamInput{DeliveryStreamName: aws.String("dyn"),
-		ExtendedS3DestinationConfiguration: s3Dest("expr", "d/!{timestamp:yyyy/MM/dd}/!{firehose:random-string}/")}))
+	dyn := s3Dest("expr", "d/!{timestamp:yyyy/MM/dd}/!{firehose:random-string}/")
+	dyn.ErrorOutputPrefix = aws.String("err/!{firehose:error-output-type}/")
+	must(e.fh.CreateDeliveryStream(ctx, &firehose.CreateDeliveryStreamInput{DeliveryStreamName: aws.String("dyn"), ExtendedS3DestinationConfiguration: dyn}))
 	must(e.fh.PutRecord(ctx, &firehose.PutRecordInput{DeliveryStreamName: aws.String("dyn"), Record: &types.Record{Data: []byte("a\n")}}))
 	e.flush()
 	re := regexp.MustCompile(`^d/\d{4}/\d{2}/\d{2}/[A-Za-z0-9]{11}/dyn-1-`)
@@ -332,5 +334,103 @@ func TestPrefixExpressionsAndBackupMode(t *testing.T) {
 	d := must(e.fh.DescribeDeliveryStream(ctx, &firehose.DescribeDeliveryStreamInput{DeliveryStreamName: aws.String("dyn")}))
 	if x := d.DeliveryStreamDescription.Destinations[0].ExtendedS3DestinationDescription; x == nil || x.S3BackupMode != types.S3BackupModeDisabled {
 		t.Fatalf("S3BackupMode = %+v", x)
+	}
+}
+
+func apiCode(err error) (code, msg string) {
+	var ae smithy.APIError
+	if errors.As(err, &ae) {
+		return ae.ErrorCode(), ae.ErrorMessage()
+	}
+	return "", ""
+}
+
+// TestValidation checks AWS's error codes and wording for bad requests.
+func TestValidation(t *testing.T) {
+	e := setup(t)
+	must(e.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("logs")}))
+	create := func(name string, d *types.ExtendedS3DestinationConfiguration) error {
+		_, err := e.fh.CreateDeliveryStream(ctx, &firehose.CreateDeliveryStreamInput{DeliveryStreamName: aws.String(name), ExtendedS3DestinationConfiguration: d})
+		return err
+	}
+	bad := func(d func(*types.ExtendedS3DestinationConfiguration)) *types.ExtendedS3DestinationConfiguration {
+		x := s3Dest("logs", "")
+		d(x)
+		return x
+	}
+	for _, tc := range []struct {
+		name, code, msg string
+		dest            *types.ExtendedS3DestinationConfiguration
+	}{
+		{"big", "ValidationException", "1 validation error detected: Value at 'extendedS3DestinationConfiguration.bufferingHints.sizeInMBs' failed to satisfy constraint: Member must have value less than or equal to 128",
+			bad(func(d *types.ExtendedS3DestinationConfiguration) {
+				d.BufferingHints = &types.BufferingHints{SizeInMBs: aws.Int32(129)}
+			})},
+		{"role", "InvalidParameterValueException", "Invalid role ARN.", bad(func(d *types.ExtendedS3DestinationConfiguration) { d.RoleARN = aws.String("nope") })},
+		{"prefix", "InvalidArgumentException", "The supplied prefix(es) do not satisfy the following constraint: ErrorOutputPrefix cannot be null or empty when Prefix contains expressions",
+			bad(func(d *types.ExtendedS3DestinationConfiguration) { d.Prefix = aws.String("a/!{timestamp:yyyy}/") })},
+		{"gz", "InvalidArgumentException", "The S3 destination's compression format must be set to UNCOMPRESSED when data format conversion is enabled. To enable compression within the converted output format, set the appropriate serialization option in the output format configuration.",
+			bad(func(d *types.ExtendedS3DestinationConfiguration) {
+				d.CompressionFormat = types.CompressionFormatGzip
+				d.DataFormatConversionConfiguration = &types.DataFormatConversionConfiguration{Enabled: aws.Bool(true)}
+			})},
+	} {
+		if code, msg := apiCode(create(tc.name, tc.dest)); code != tc.code || msg != tc.msg {
+			t.Errorf("%s: got %s %q", tc.name, code, msg)
+		}
+		_, err := e.fh.DescribeDeliveryStream(ctx, &firehose.DescribeDeliveryStreamInput{DeliveryStreamName: aws.String(tc.name)})
+		if code, msg := apiCode(err); code != "ResourceNotFoundException" || msg != "Firehose under account 000000000000 not found." {
+			t.Errorf("%s: a refused create left a stream behind: %s %q", tc.name, code, msg)
+		}
+	}
+	must(e.fh.CreateDeliveryStream(ctx, &firehose.CreateDeliveryStreamInput{DeliveryStreamName: aws.String("ok"), ExtendedS3DestinationConfiguration: s3Dest("logs", "")}))
+	_, err := e.fh.PutRecord(ctx, &firehose.PutRecordInput{DeliveryStreamName: aws.String("nope"), Record: &types.Record{Data: []byte("x")}})
+	if code, msg := apiCode(err); code != "ResourceNotFoundException" || msg != "Firehose not found under account 000000000000." {
+		t.Errorf("put to a missing stream: %s %q", code, msg)
+	}
+	_, err = e.fh.PutRecord(ctx, &firehose.PutRecordInput{DeliveryStreamName: aws.String("ok"), Record: &types.Record{Data: make([]byte, 1024001)}})
+	if code, _ := apiCode(err); code != "ValidationException" {
+		t.Errorf("oversized record: %s", code)
+	}
+	_, err = e.fh.TagDeliveryStream(ctx, &firehose.TagDeliveryStreamInput{DeliveryStreamName: aws.String("ok"), Tags: []types.Tag{{Key: aws.String("bad key!")}}})
+	if code, _ := apiCode(err); code != "ValidationException" {
+		t.Errorf("tag key: %s", code)
+	}
+	d := must(e.fh.DescribeDeliveryStream(ctx, &firehose.DescribeDeliveryStreamInput{DeliveryStreamName: aws.String("ok")})).DeliveryStreamDescription
+	ext := d.Destinations[0].ExtendedS3DestinationDescription
+	if *d.Destinations[0].DestinationId != "destinationId-000000000001" || *ext.BufferingHints.SizeInMBs != 5 || ext.CloudWatchLoggingOptions == nil || ext.S3BackupMode != types.S3BackupModeDisabled {
+		t.Errorf("defaults not described: %+v", ext)
+	}
+	// A stale version id and an unknown destination id are refused with AWS's wording.
+	upd := func(version, dest string) error {
+		_, err := e.fh.UpdateDestination(ctx, &firehose.UpdateDestinationInput{DeliveryStreamName: aws.String("ok"), CurrentDeliveryStreamVersionId: aws.String(version), DestinationId: aws.String(dest),
+			ExtendedS3DestinationUpdate: &types.ExtendedS3DestinationUpdate{Prefix: aws.String("p/")}})
+		return err
+	}
+	if code, msg := apiCode(upd("7", "destinationId-000000000001")); code != "ConcurrentModificationException" || msg != "Cannot update firehose: ok since the current version id: 1 and specified version id: 7 do not match" {
+		t.Errorf("stale version: %s %q", code, msg)
+	}
+	if code, msg := apiCode(upd("1", "destinationId-000000000009")); code != "InvalidArgumentException" || msg != "Destination Id destinationId-000000000009 not found" {
+		t.Errorf("destination id: %s %q", code, msg)
+	}
+}
+
+// TestStreamStates checks that a new stream reads CREATING, and refuses a put, an update and a delete meanwhile.
+func TestStreamStates(t *testing.T) {
+	firehosesvc.SetWindows(time.Hour, time.Hour)
+	defer firehosesvc.SetWindows(0, 0)
+	e := setup(t)
+	must(e.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("logs")}))
+	must(e.fh.CreateDeliveryStream(ctx, &firehose.CreateDeliveryStreamInput{DeliveryStreamName: aws.String("s"), ExtendedS3DestinationConfiguration: s3Dest("logs", "")}))
+	if st := must(e.fh.DescribeDeliveryStream(ctx, &firehose.DescribeDeliveryStreamInput{DeliveryStreamName: aws.String("s")})).DeliveryStreamDescription.DeliveryStreamStatus; st != types.DeliveryStreamStatusCreating {
+		t.Fatalf("status = %s", st)
+	}
+	_, err := e.fh.PutRecord(ctx, &firehose.PutRecordInput{DeliveryStreamName: aws.String("s"), Record: &types.Record{Data: []byte("x")}})
+	if code, msg := apiCode(err); code != "ResourceNotFoundException" || msg != "Firehose s is not active in 000000000000 account." {
+		t.Errorf("put: %s %q", code, msg)
+	}
+	_, err = e.fh.DeleteDeliveryStream(ctx, &firehose.DeleteDeliveryStreamInput{DeliveryStreamName: aws.String("s")})
+	if code, msg := apiCode(err); code != "ResourceInUseException" || msg != "Firehose s under account 000000000000 cannot be deleted in CREATING state" {
+		t.Errorf("delete: %s %q", code, msg)
 	}
 }

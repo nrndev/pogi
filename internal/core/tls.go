@@ -23,8 +23,17 @@ import (
 // with a different list is reissued.
 // A wildcard covers one label, so every <name>.<service>.localhost address a service hands out over HTTPS
 // needs its own entry.
-var certNames = []string{"localhost", "*.localhost", "host.docker.internal", "*.lambda-url.us-east-1.localhost", "*.execute-api.localhost", "*.vault.localhost", "*.blob.localhost", "*.queue.localhost", "*.table.localhost", "*.file.localhost", "*.dfs.localhost",
-	"*.eventgrid.localhost", "*.azurewebsites.localhost", "*.scm.azurewebsites.localhost", "*.service.signalr.localhost", "*.azure-api.localhost", "*.communication.localhost"}
+var certNames = []string{"localhost", "*.localhost", "host.docker.internal", "*.lambda-url.us-east-1.localhost", "*.execute-api.localhost", "*.cloudfront.localhost", "*.cognito-idp.localhost", "*.vault.localhost", "*.blob.localhost", "*.queue.localhost", "*.table.localhost", "*.file.localhost", "*.dfs.localhost",
+	"*.eventgrid.localhost", "*.azurewebsites.localhost", "*.scm.azurewebsites.localhost", "*.service.signalr.localhost", "*.azure-api.localhost", "*.communication.localhost", "*.appsync-api.localhost", "*.appsync-realtime-api.localhost"}
+
+// OpenSearch domain endpoints are <name>-<id>.<region>.opensearch.localhost (and .es.localhost for the legacy API):
+// a wildcard covers one label, so each region needs its own entry.
+// ponytail: these regions only; add a region here when a domain is made in another.
+func init() {
+	for _, r := range []string{"us-east-1", "us-east-2", "us-west-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-southeast-1", "ap-northeast-1"} {
+		certNames = append(certNames, "*."+r+".opensearch.localhost", "*."+r+".es.localhost")
+	}
+}
 
 // CertPaths are the files of pogi's local certificate authority.
 func (h *Hub) CertPaths() (ca, cert, key string) {

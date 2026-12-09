@@ -515,7 +515,7 @@ func members(form url.Values) url.Values {
 	return out
 }
 
-// rename turns <List><member> into <List><Item> for the lists in items.
+// rename turns <List><member> into <List><Item> for the lists in items (see the "Parent>List" form below).
 func rename(body []byte, items map[string]string) []byte {
 	if !bytes.Contains(body, []byte("<member>")) {
 		return body
@@ -530,8 +530,11 @@ func rename(body []byte, items map[string]string) []byte {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			if n := len(open); n > 0 && t.Name.Local == "member" && items[open[n-1]] != "" {
-				t.Name.Local = items[open[n-1]]
+			if n := len(open); n > 0 && t.Name.Local == "member" {
+				// "Parent>List" names the item of a list that has the same name under a different parent.
+				if it := cmp.Or(items[open[max(n-2, 0)]+">"+open[n-1]], items[open[n-1]]); it != "" {
+					t.Name.Local = it
+				}
 			}
 			open = append(open, t.Name.Local)
 			tok = t
@@ -598,7 +601,7 @@ func Clone[T any](v *T) *T {
 // Tag is a resource tag.
 type Tag struct {
 	Key   string
-	Value string
+	Value string `query:",empty"` // an empty value is still written, as AWS does
 }
 
 // AddTags sets tags, replacing the values of existing keys.

@@ -538,7 +538,7 @@ func TestGroupsTagsAndCatalog(t *testing.T) {
 	}
 
 	for _, n := range []string{"c", "a", "b"} {
-		ok(t, base, nil, "Action", "CreateDBSubnetGroup", "DBSubnetGroupName", n, "DBSubnetGroupDescription", n, "SubnetIds.SubnetIdentifier.1", "s")
+		ok(t, base, nil, "Action", "CreateDBSubnetGroup", "DBSubnetGroupName", n, "DBSubnetGroupDescription", n, "SubnetIds.SubnetIdentifier.1", "s1", "SubnetIds.SubnetIdentifier.2", "s2")
 	}
 	ok(t, base, &r, "Action", "DescribeDBSubnetGroups", "MaxRecords", "2")
 	marker := r.R.Marker

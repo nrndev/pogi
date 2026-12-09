@@ -334,7 +334,7 @@ You'll make a custom topic with a subscription that delivers to a Storage queue,
 ## Limits
 
 - EventBridge: Pipes are a separate service (see the coverage page). A schedule with no input delivers `{}`, where AWS sends a default notification.
-- Step Functions: distributed Map and redrive are not supported yet. Every real wait, a Wait state or a retry backoff, ends after at most 60 seconds, so a Wait of an hour ends after one minute.
+- Step Functions: a distributed Map reads its items from `Items` or `ItemsPath` only (no `ItemReader` or `ResultWriter` yet). Every real wait, a Wait state or a retry backoff, ends after at most 60 seconds, so a Wait of an hour ends after one minute.
 - Cloud Tasks and Cloud Scheduler: App Engine tasks and targets, queue-level HTTP overrides and cron macros are not supported yet.
 - Workflows: `parallel` steps, connectors (`googleapis.*`), callbacks and most of the longer tail of standard library functions are not supported yet. A step pogi can't run fails the execution with an error that names it. `sys.log` output is dropped and doesn't reach Cloud Logging.
 - Event Grid: hybrid connections and input schema mapping are not supported yet.

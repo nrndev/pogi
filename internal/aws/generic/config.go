@@ -1,6 +1,7 @@
 package generic
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -24,9 +25,30 @@ func init() {
 		if others := c.List("ConfigurationRecorder"); len(others) > 0 && others[0].Name != name {
 			return nil, s2Err("MaxNumberOfConfigurationRecordersExceededException", "Failed to put configuration recorder '%s' because the maximum number of configuration recorders: 1 is reached.", name)
 		}
+		g := s2Map(rec["recordingGroup"])
 		if rec["recordingGroup"] == nil {
-			rec["recordingGroup"] = map[string]any{"allSupported": true, "includeGlobalResourceTypes": false, "resourceTypes": []any{}}
+			g = map[string]any{"allSupported": true, "includeGlobalResourceTypes": false}
 		}
+		// AWS fills in the rest of the group: how it records, and the lists that are empty.
+		strategy := "INCLUSION_BY_RESOURCE_TYPES"
+		if g["allSupported"] == true {
+			strategy = "ALL_SUPPORTED_RESOURCE_TYPES"
+		} else if len(s2Map(g["exclusionByResourceTypes"])) > 0 {
+			strategy = "EXCLUSION_BY_RESOURCE_TYPES"
+		}
+		if g["recordingStrategy"] == nil {
+			g["recordingStrategy"] = map[string]any{"useOnly": strategy}
+		}
+		if g["exclusionByResourceTypes"] == nil {
+			g["exclusionByResourceTypes"] = map[string]any{"resourceTypes": []any{}}
+		}
+		if g["resourceTypes"] == nil {
+			g["resourceTypes"] = []any{}
+		}
+		if g["includeGlobalResourceTypes"] == nil {
+			g["includeGlobalResourceTypes"] = false
+		}
+		rec["recordingGroup"], rec["recordingScope"] = g, "PAID"
 		if rec["recordingMode"] == nil {
 			rec["recordingMode"] = map[string]any{"recordingFrequency": "CONTINUOUS", "recordingModeOverrides": []any{}}
 		}
@@ -42,7 +64,7 @@ func init() {
 		return map[string]any{}, nil
 	})
 	Override("config", "DescribeConfigurationRecorders", func(c *Call) (map[string]any, error) {
-		rs, err := cfgPick(c, "ConfigurationRecorder", "ConfigurationRecorderNames", "NoSuchConfigurationRecorderException", "Cannot find configuration recorder with the specified name '%s'.")
+		rs, err := cfgPick(c, "ConfigurationRecorder", "ConfigurationRecorderNames", "NoSuchConfigurationRecorderException", "The name of the configuration recorder you entered cannot be found. Verify the configuration recorder name, and try again.")
 		if err != nil {
 			return nil, err
 		}
@@ -53,26 +75,105 @@ func init() {
 		return map[string]any{"ConfigurationRecorders": orEmpty(out)}, nil
 	})
 	Override("config", "ListConfigurationRecorders", func(c *Call) (map[string]any, error) {
+		scope := map[string]bool{}
+		for _, f := range asList(c.In["Filters"]) {
+			if str(s2Map(f)["filterName"]) == "recordingScope" {
+				for _, v := range s2Names(s2Map(f)["filterValue"]) {
+					scope[v] = true
+				}
+			}
+		}
 		var out []any
-		for _, r := range c.List("ConfigurationRecorder") {
-			out = append(out, map[string]any{"arn": r.ARN, "name": r.Name, "recordingScope": "INTERNAL"})
+		for _, r := range append(c.List("ConfigurationRecorder"), c.List("ServiceLinkedRecorder")...) {
+			if len(scope) == 0 || scope[str(r.Data["recordingScope"])] {
+				m := map[string]any{"arn": r.ARN, "name": r.Name, "recordingScope": r.Data["recordingScope"]}
+				if sp := r.Data["servicePrincipal"]; sp != nil {
+					m["servicePrincipal"] = sp
+				}
+				out = append(out, m)
+			}
 		}
 		return map[string]any{"ConfigurationRecorderSummaries": orEmpty(out)}, nil
 	})
+	// Resource types are added to, and taken from, a recorder that records chosen types.
+	for _, op := range []string{"AssociateResourceTypes", "DisassociateResourceTypes"} {
+		Override("config", op, func(c *Call) (map[string]any, error) {
+			var rec *Resource
+			for _, r := range c.List("ConfigurationRecorder") {
+				if r.ARN == str(c.In["ConfigurationRecorderArn"]) {
+					rec = r
+				}
+			}
+			if rec == nil {
+				return nil, s2Err("NoSuchConfigurationRecorderException", "The name of the configuration recorder you entered cannot be found. Verify the configuration recorder name, and try again.")
+			}
+			valid := map[string]bool{}
+			for _, t := range c.m.shapes["ResourceType"].Enum {
+				valid[t] = true
+			}
+			g := s2Map(rec.Data["recordingGroup"])
+			types := s2Names(g["resourceTypes"])
+			for _, t := range s2Names(c.In["ResourceTypes"]) {
+				if !valid[t] {
+					return nil, s2Err("ValidationException", "The resource type you specified is not supported by AWS Config. Verify the resource type, and try again.")
+				}
+				has := slices.Contains(types, t)
+				if op == "AssociateResourceTypes" && !has {
+					types = append(types, t)
+				} else if op == "DisassociateResourceTypes" {
+					types = slices.DeleteFunc(types, func(x string) bool { return x == t })
+				}
+			}
+			g["resourceTypes"] = orEmpty(cfgAny(types))
+			c.Put(rec)
+			return map[string]any{"ConfigurationRecorder": rec.Data}, nil
+		})
+	}
+	// Service-linked recorders belong to an AWS service. Only a few services have one.
+	slr := map[string]bool{"observabilityadmin.amazonaws.com": true, "telemetry-enablement.observabilityadmin.amazonaws.com": true}
+	noPrincipal := func() error {
+		return s2Err("ValidationException", "The service principal of the configuration recorder you entered cannot be found. Verify the configuration recorder service principal, and try again.")
+	}
+	Override("config", "PutServiceLinkedConfigurationRecorder", func(c *Call) (map[string]any, error) {
+		sp := str(c.In["ServicePrincipal"])
+		if !slr[sp] {
+			return nil, noPrincipal()
+		}
+		if c.Get("ServiceLinkedRecorder", sp) != nil {
+			return nil, c.Err("ConflictException", "A service-linked configuration recorder with the specified service principal already exists.")
+		}
+		name := "slcr-" + randHex(17)
+		arn := c.arnOf("service-linked-configuration-recorder/"+name, nil)
+		c.Res = s2Store(c, "ServiceLinkedRecorder", sp, name, arn, map[string]any{"arn": arn, "name": name, "servicePrincipal": sp, "recordingScope": "INTERNAL"})
+		s2Tags(c, c.Res)
+		return map[string]any{"Arn": arn, "Name": name}, nil
+	})
+	Override("config", "DeleteServiceLinkedConfigurationRecorder", func(c *Call) (map[string]any, error) {
+		sp := str(c.In["ServicePrincipal"])
+		if !slr[sp] {
+			return nil, noPrincipal()
+		}
+		r := c.Get("ServiceLinkedRecorder", sp)
+		if r == nil {
+			return nil, s2Err("NoSuchConfigurationRecorderException", "Configuration recorder (AccountId: %s, Service Principal: %s) cannot be found", c.Account, sp)
+		}
+		c.Svc.Delete(c.Account, c.Region, "ServiceLinkedRecorder", sp)
+		return map[string]any{"Arn": r.ARN, "Name": r.Name}, nil
+	})
 	Override("config", "DescribeConfigurationRecorderStatus", func(c *Call) (map[string]any, error) {
-		rs, err := cfgPick(c, "ConfigurationRecorder", "ConfigurationRecorderNames", "NoSuchConfigurationRecorderException", "Cannot find configuration recorder with the specified name '%s'.")
+		rs, err := cfgPick(c, "ConfigurationRecorder", "ConfigurationRecorderNames", "NoSuchConfigurationRecorderException", "The name of the configuration recorder you entered cannot be found. Verify the configuration recorder name, and try again.")
 		if err != nil {
 			return nil, err
 		}
 		var out []any
 		for _, r := range rs {
-			st := map[string]any{"arn": r.ARN, "name": r.Name, "recording": r.Data["_recording"] == true, "lastStatus": "Pending"}
+			st := map[string]any{"arn": r.ARN, "name": r.Name, "recording": r.Data["_recording"] == true}
 			for k, from := range map[string]string{"lastStartTime": "_start", "lastStopTime": "_stop", "lastStatusChangeTime": "_change"} {
 				if v := r.Data[from]; v != nil {
 					st[k] = v
 				}
 			}
-			if st["recording"] == true {
+			if r.Data["_start"] != nil {
 				st["lastStatus"] = "Success"
 			}
 			out = append(out, st)
@@ -84,7 +185,7 @@ func init() {
 			name := str(c.In["ConfigurationRecorderName"])
 			r := c.Get("ConfigurationRecorder", name)
 			if r == nil {
-				return nil, s2Err("NoSuchConfigurationRecorderException", "Cannot find configuration recorder with the specified name '%s'.", name)
+				return nil, s2Err("NoSuchConfigurationRecorderException", "The name of the configuration recorder you entered cannot be found. Verify the configuration recorder name, and try again.")
 			}
 			if on && len(c.List("DeliveryChannel")) == 0 {
 				return nil, s2Err("NoAvailableDeliveryChannelException", "Delivery channel is not available to start configuration recorder.")
@@ -103,7 +204,7 @@ func init() {
 	Override("config", "DeleteConfigurationRecorder", func(c *Call) (map[string]any, error) {
 		name := str(c.In["ConfigurationRecorderName"])
 		if !c.Svc.Delete(c.Account, c.Region, "ConfigurationRecorder", name) {
-			return nil, s2Err("NoSuchConfigurationRecorderException", "Cannot find configuration recorder with the specified name '%s'.", name)
+			return nil, s2Err("NoSuchConfigurationRecorderException", "The name of the configuration recorder you entered cannot be found. Verify the configuration recorder name, and try again.")
 		}
 		return map[string]any{}, nil
 	})
@@ -115,6 +216,15 @@ func init() {
 			name = "default"
 			ch["name"] = name
 		}
+		if !cfgChannelName.MatchString(name) {
+			return nil, s2Err("InvalidDeliveryChannelNameException", "The delivery channel name '%s' is not valid, only  lower case and upper case alphanumerics, underscores, and hyphens are allowed.", name)
+		}
+		if a := str(ch["snsTopicARN"]); a != "" && !strings.HasPrefix(a, "arn:") {
+			return nil, s2Err("InvalidSNSTopicARNException", "The sns topic arn '%s' is not valid.", a)
+		}
+		if a := str(ch["s3KmsKeyArn"]); a != "" && !cfgKmsArn.MatchString(a) {
+			return nil, s2Err("InvalidS3KmsKeyArnException", "The arn '%s' is not a valid kms key or alias arn.", a)
+		}
 		if others := c.List("DeliveryChannel"); len(others) > 0 && others[0].Name != name {
 			return nil, s2Err("MaxNumberOfDeliveryChannelsExceededException", "Failed to put delivery channel '%s' because the maximum number of delivery channels: 1 is reached.", name)
 		}
@@ -123,6 +233,13 @@ func init() {
 		}
 		if str(ch["s3BucketName"]) == "" {
 			return nil, s2Err("InvalidDeliveryChannelNameException", "The s3BucketName is required.")
+		}
+		if h := c.Hub(); h != nil && !costBucketExists(h, c.Account, c.Region, str(ch["s3BucketName"])) {
+			role := ""
+			if rs := c.List("ConfigurationRecorder"); len(rs) > 0 {
+				role = str(rs[0].Data["roleARN"])
+			}
+			return nil, s2Err("InsufficientDeliveryPolicyException", "Insufficient delivery policy to s3 bucket: %s, unable to assume role: %s.", str(ch["s3BucketName"]), role)
 		}
 		s2Store(c, "DeliveryChannel", name, name, "", ch)
 		return map[string]any{}, nil
@@ -175,7 +292,16 @@ func init() {
 		}
 		if owner := str(s2Map(rule["Source"])["Owner"]); owner == "AWS" && str(s2Map(rule["Source"])["SourceIdentifier"]) == "" {
 			return nil, s2Err("InvalidParameterValueException", "SourceIdentifier is required for an AWS managed rule.")
+		} else if owner == "AWS" && str(s2Map(rule["Source"])["SourceIdentifier"]) == cfgProcessCheck {
+			return nil, s2Err("InvalidParameterValueException", "The sourceIdentifier %s is invalid. Please refer to the documentation for a list of valid sourceIdentifiers that can be used when AWS is the Owner.", cfgProcessCheck)
 		}
+		if len(c.List("ConfigurationRecorder")) == 0 {
+			return nil, s2Err("NoAvailableConfigurationRecorderException", "You must create a configuration recorder before you can create or update a Config rule.")
+		}
+		if rule["EvaluationModes"] == nil {
+			rule["EvaluationModes"] = []any{map[string]any{"Mode": "DETECTIVE"}}
+		}
+		rule["RuleEvaluationVisibility"] = "EXTERNAL"
 		id, arn := "config-rule-"+randHex(6), ""
 		if old := c.Get("ConfigRule", name); old != nil {
 			id, arn = str(old.Data["ConfigRuleId"]), old.ARN
@@ -188,13 +314,17 @@ func init() {
 		return map[string]any{}, nil
 	})
 	Override("config", "DescribeConfigRules", func(c *Call) (map[string]any, error) {
-		rs, err := cfgPick(c, "ConfigRule", "ConfigRuleNames", "NoSuchConfigRuleException", "The ConfigRule '%s' provided in the request is invalid. Please check the configRule name")
+		rs, err := cfgPick(c, "ConfigRule", "ConfigRuleNames", "NoSuchConfigRuleException", "One or more ConfigRules provided in the request are invalid. Please check the configRule names.")
 		if err != nil {
 			return nil, err
 		}
 		var items []any
 		for _, r := range rs {
-			items = append(items, r.Data)
+			d := s2Clone(r.Data)
+			if cp := s2Map(s2Map(d["Source"])["CustomPolicyDetails"]); len(cp) > 0 {
+				cp["PolicyText"] = "" // Describe leaves the policy out; GetCustomRulePolicy has it
+			}
+			items = append(items, d)
 		}
 		page, next := s2Page(items, nil, str(c.In["NextToken"]))
 		out := map[string]any{"ConfigRules": orEmpty(page)}
@@ -205,8 +335,11 @@ func init() {
 	})
 	Override("config", "DeleteConfigRule", func(c *Call) (map[string]any, error) {
 		name := str(c.In["ConfigRuleName"])
+		if c.Get("RemediationConfiguration", name) != nil {
+			return nil, s2Err("ResourceInUseException", "The rule %s currently has a RemediationConfiguration. Please delete the RemediationConfiguration and try again.", name)
+		}
 		if !c.Svc.Delete(c.Account, c.Region, "ConfigRule", name) {
-			return nil, s2Err("NoSuchConfigRuleException", "The ConfigRule '%s' provided in the request is invalid. Please check the configRule name", name)
+			return nil, s2Err("NoSuchConfigRuleException", "The ConfigRule '%s' provided in the request is invalid. Please check the configRule name.", name)
 		}
 		for _, e := range c.List("Evaluation") { // its results go with it
 			if str(e.Data["ConfigRuleName"]) == name {
@@ -216,22 +349,32 @@ func init() {
 		return map[string]any{}, nil
 	})
 	Override("config", "StartConfigRulesEvaluation", func(c *Call) (map[string]any, error) {
-		for _, n := range s2Names(c.In["ConfigRuleNames"]) {
+		names := s2Names(c.In["ConfigRuleNames"])
+		for _, n := range names {
 			if c.Get("ConfigRule", n) == nil {
-				return nil, s2Err("NoSuchConfigRuleException", "The ConfigRule '%s' provided in the request is invalid. Please check the configRule name", n)
+				return nil, s2Err("NoSuchConfigRuleException", "The ConfigRule '%s' provided in the request is invalid. Please check the configRule name.", n)
 			}
+		}
+		for _, n := range names {
+			r := c.Get("ConfigRule", n)
+			r.Data["_eval"] = true
+			c.Put(r)
 		}
 		return map[string]any{}, nil
 	})
 	Override("config", "DescribeConfigRuleEvaluationStatus", func(c *Call) (map[string]any, error) {
-		rs, err := cfgPick(c, "ConfigRule", "ConfigRuleNames", "NoSuchConfigRuleException", "The ConfigRule '%s' provided in the request is invalid. Please check the configRule name")
+		rs, err := cfgPick(c, "ConfigRule", "ConfigRuleNames", "NoSuchConfigRuleException", "One or more ConfigRules provided in the request are invalid. Please check the configRule names.")
 		if err != nil {
 			return nil, err
 		}
 		var out []any
 		for _, r := range rs {
-			out = append(out, map[string]any{"ConfigRuleName": r.Name, "ConfigRuleArn": r.ARN, "ConfigRuleId": r.Data["ConfigRuleId"],
-				"FirstActivatedTime": s2Time(r.Created), "FirstEvaluationStarted": true, "LastSuccessfulEvaluationTime": s2Time(r.Updated)})
+			st := map[string]any{"ConfigRuleName": r.Name, "ConfigRuleArn": r.ARN, "ConfigRuleId": r.Data["ConfigRuleId"],
+				"FirstActivatedTime": s2Time(r.Created), "FirstEvaluationStarted": r.Data["_eval"] == true}
+			if r.Data["_eval"] == true {
+				st["LastSuccessfulEvaluationTime"], st["LastSuccessfulInvocationTime"] = s2Time(r.Updated), s2Time(r.Updated)
+			}
+			out = append(out, st)
 		}
 		return map[string]any{"ConfigRulesEvaluationStatus": orEmpty(out)}, nil
 	})
@@ -245,7 +388,7 @@ func init() {
 			}
 		}
 		if rule == nil {
-			return nil, s2Err("InvalidResultTokenException", "The resultToken provided is invalid")
+			return nil, s2Err("InvalidResultTokenException", "Result Token provided is invalid")
 		}
 		failed := []any{}
 		for _, e := range asList(c.In["Evaluations"]) {
@@ -262,7 +405,10 @@ func init() {
 	Override("config", "PutExternalEvaluation", func(c *Call) (map[string]any, error) {
 		name := str(c.In["ConfigRuleName"])
 		if c.Get("ConfigRule", name) == nil {
-			return nil, s2Err("NoSuchConfigRuleException", "The ConfigRule '%s' provided in the request is invalid. Please check the configRule name", name)
+			return nil, s2Err("NoSuchConfigRuleException", "The ConfigRule '%s' provided in the request is invalid. Please check the configRule name.", name)
+		}
+		if str(s2Map(c.Get("ConfigRule", name).Data["Source"])["SourceIdentifier"]) != cfgProcessCheck {
+			return nil, s2Err("InvalidParameterValueException", "This API can only be applied to rules with sourceIdentifier as %s.", cfgProcessCheck)
 		}
 		cfgEvaluate(c, name, s2Map(c.In["ExternalEvaluation"]), "")
 		return map[string]any{}, nil
@@ -270,7 +416,7 @@ func init() {
 	Override("config", "GetComplianceDetailsByConfigRule", func(c *Call) (map[string]any, error) {
 		name := str(c.In["ConfigRuleName"])
 		if c.Get("ConfigRule", name) == nil {
-			return nil, s2Err("NoSuchConfigRuleException", "The ConfigRule '%s' provided in the request is invalid. Please check the configRule name", name)
+			return nil, s2Err("NoSuchConfigRuleException", "The ConfigRule '%s' provided in the request is invalid. Please check the configRule name.", name)
 		}
 		want := s2Names(c.In["ComplianceTypes"])
 		var items []any
@@ -292,7 +438,7 @@ func init() {
 		return out, nil
 	})
 	Override("config", "DescribeComplianceByConfigRule", func(c *Call) (map[string]any, error) {
-		rs, err := cfgPick(c, "ConfigRule", "ConfigRuleNames", "NoSuchConfigRuleException", "The ConfigRule '%s' provided in the request is invalid. Please check the configRule name")
+		rs, err := cfgPick(c, "ConfigRule", "ConfigRuleNames", "NoSuchConfigRuleException", "One or more ConfigRules provided in the request are invalid. Please check the configRule names.")
 		if err != nil {
 			return nil, err
 		}
@@ -321,36 +467,14 @@ func init() {
 		}
 		return map[string]any{"ComplianceByConfigRules": orEmpty(out)}, nil
 	})
-
-	// A conformance pack has an id, and an ARN that ends in it.
-	Override("config", "PutConformancePack", func(c *Call) (map[string]any, error) {
-		out, err := c.Default()
-		if err != nil {
-			return nil, err
-		}
-		r := c.Res
-		id := str(r.Data["ConformancePackId"])
-		if id == "" {
-			id = "conformance-pack-" + randHex(9)
-			r.ARN = c.arnOf("conformance-pack/"+r.Name+"/"+id, nil)
-		}
-		s2Set(c, out, map[string]any{"ConformancePackId": id, "ConformancePackArn": r.ARN})
-		return out, nil
-	})
-	Override("config", "DescribeConformancePackStatus", func(c *Call) (map[string]any, error) {
-		rs, err := cfgPick(c, "ConformancePack", "ConformancePackNames", "NoSuchConformancePackException", "Conformance pack %s not found")
-		if err != nil {
-			return nil, err
-		}
-		var out []any
-		for _, r := range rs {
-			out = append(out, map[string]any{"ConformancePackName": r.Name, "ConformancePackId": r.Data["ConformancePackId"], "ConformancePackArn": r.ARN,
-				"ConformancePackState": "CREATE_COMPLETE", "StackArn": c.arnOf("stack/awsconfigconforms-"+r.Name+"/"+randHex(8), nil),
-				"LastUpdateRequestedTime": s2Time(r.Updated), "LastUpdateCompletedTime": s2Time(r.Updated)})
-		}
-		return map[string]any{"ConformancePackStatusDetails": orEmpty(out)}, nil
-	})
 }
+
+var (
+	cfgChannelName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	cfgKmsArn      = regexp.MustCompile(`^arn:[a-z-]+:kms:[a-z0-9-]+:\d{12}:(key|alias)/.+$`)
+)
+
+const cfgProcessCheck = "AWS_CONFIG_PROCESS_CHECK"
 
 // cfgPick returns the resources of a type, or those named by a list member of the request;
 // a name that does not exist is the type's NoSuch exception.
@@ -381,10 +505,27 @@ func cfgEvaluate(c *Call, rule string, ev map[string]any, token string) {
 	s2Store(c, "Evaluation", key, key, "", ev)
 }
 
+// cfgAny turns a list of strings into a list of values.
+func cfgAny(l []string) []any {
+	out := make([]any, len(l))
+	for i, v := range l {
+		out[i] = v
+	}
+	return out
+}
+
 // orEmpty is a list that encodes as [] rather than being left out.
 func orEmpty(l []any) []any {
 	if l == nil {
 		return []any{}
 	}
 	return l
+}
+
+func init() {
+	modelPatches["config"] = func(m *model) {
+		m.addMember("ConformancePackDetail", "Type", "String")
+		m.addMember("ConformancePackStatusDetail", "Type", "String")
+		m.addMember("ConfigRule", "RuleEvaluationVisibility", "String")
+	}
 }

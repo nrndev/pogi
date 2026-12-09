@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nrndev/pogi/internal/aws/generic"
 	"github.com/nrndev/pogi/internal/aws/rds"
 	"github.com/nrndev/pogi/internal/core"
 )
@@ -30,12 +31,23 @@ type Service struct {
 	hub *core.Hub
 	mux *http.ServeMux
 	box *rds.Box
+	gen *generic.Service // answers the operations that have no code here, from the OpenSearch model
 	mu  sync.Mutex
 	st  state
 }
 
 type state struct {
-	Domains map[string]*Domain `json:"domains"` // account/region/name
+	Domains    map[string]*Domain      `json:"domains"`              // account/region/name
+	Apps       map[string]*App         `json:"apps,omitempty"`       // account/region/id
+	Default    map[string]string       `json:"default,omitempty"`    // account -> default application ARN
+	Reserved   map[string]*Reservation `json:"reserved,omitempty"`   // account/region/id
+	Endpoints  map[string]*VpcEndpoint `json:"endpoints,omitempty"`  // account/region/id
+	Migrations map[string]*Migration   `json:"migrations,omitempty"` // account/region/id
+	Gen        json.RawMessage         `json:"gen,omitempty"`        // what the model engine holds
+}
+
+func newState() state {
+	return state{Domains: map[string]*Domain{}, Apps: map[string]*App{}, Default: map[string]string{}, Reserved: map[string]*Reservation{}, Endpoints: map[string]*VpcEndpoint{}, Migrations: map[string]*Migration{}}
 }
 
 // Domain is a domain: its configuration as the API members in OpenSearch
@@ -63,6 +75,10 @@ const elastic = "docker.elastic.co/elasticsearch/elasticsearch:7.10.2"
 // opensearch.opensearch and opensearch.elasticsearch in pogi.yaml override them.
 // ponytail: no Elasticsearch 6.x or older; add a row with an image when asked.
 var versions = []struct{ name, image string }{
+	// ponytail: 3.3, 3.5 and 3.7 run the 3.1 image, the newest pogi has been tried with.
+	{"OpenSearch_3.7", "opensearchproject/opensearch:3.1.0"},
+	{"OpenSearch_3.5", "opensearchproject/opensearch:3.1.0"},
+	{"OpenSearch_3.3", "opensearchproject/opensearch:3.1.0"},
 	{"OpenSearch_3.1", "opensearchproject/opensearch:3.1.0"},
 	{"OpenSearch_2.19", "opensearchproject/opensearch:2.19.6"},
 	{"OpenSearch_2.17", "opensearchproject/opensearch:2.17.1"},
@@ -95,7 +111,7 @@ const health = "GET /_cluster/health?wait_for_status=yellow&timeout=60s HTTP/1.0
 
 // New creates the OpenSearch service.
 func New(hub *core.Hub) *Service {
-	s := &Service{hub: hub, mux: http.NewServeMux(), st: state{Domains: map[string]*Domain{}}}
+	s := &Service{hub: hub, gen: generic.New(hub, "opensearch"), mux: http.NewServeMux(), st: newState()}
 	s.box = rds.NewBox(hub, "opensearch", "failed", &s.mu, s.owns)
 	s.routes()
 	return s
@@ -121,6 +137,9 @@ func (s *Service) route(pattern, op string, es bool, h handler) {
 		c.Op = op
 		var out any
 		err := c.Intercept()
+		if err == nil && es && r.PathValue("name") != "" {
+			err = checkName(r.PathValue("name")) // the legacy API is not in the limits model
+		}
 		if err == nil {
 			out, err = h(c, r, es)
 		}
@@ -160,9 +179,44 @@ func (s *Service) routes() {
 			s.route(r.pattern, r.op, es, r.h)
 		}
 	}
-	s.route("/", "Unknown", false, func(_ *core.Ctx, r *http.Request, _ bool) (any, error) {
-		return nil, core.Errorf(501, "NotImplemented", "pogi does not implement OpenSearch %s %s", r.Method, r.URL.Path)
-	})
+	const v = "/2021-01-01/opensearch"
+	for _, r := range []struct {
+		pattern, op string
+		h           handler
+	}{
+		{"POST " + v + "/application", "CreateApplication", s.createApp},
+		{"GET " + v + "/application/{id}", "GetApplication", s.getApp},
+		{"PUT " + v + "/application/{id}", "UpdateApplication", s.updateApp},
+		{"DELETE " + v + "/application/{id}", "DeleteApplication", s.deleteApp},
+		{"GET " + v + "/list-applications", "ListApplications", s.listApps},
+		{"GET " + v + "/defaultApplicationSetting", "GetDefaultApplicationSetting", s.getDefault},
+		{"PUT " + v + "/defaultApplicationSetting", "PutDefaultApplicationSetting", s.putDefault},
+		{"POST " + v + "/application/{ApplicationId}/capability/register", "RegisterCapability", s.registerCap},
+		{"GET " + v + "/application/{ApplicationId}/capability/{CapabilityName}", "GetCapability", s.getCap},
+		{"DELETE " + v + "/application/{ApplicationId}/capability/deregister/{CapabilityName}", "DeregisterCapability", s.deregisterCap},
+		{"POST " + v + "/vpcEndpoints", "CreateVpcEndpoint", s.createVpcEndpoint},
+		{"GET " + v + "/vpcEndpoints", "ListVpcEndpoints", s.listVpcEndpoints},
+		{"GET " + v + "/domain/{name}/vpcEndpoints", "ListVpcEndpointsForDomain", s.listVpcEndpointsForDomain},
+		{"POST " + v + "/vpcEndpoints/describe", "DescribeVpcEndpoints", s.describeVpcEndpoints},
+		{"POST " + v + "/vpcEndpoints/update", "UpdateVpcEndpoint", s.updateVpcEndpoint},
+		{"DELETE " + v + "/vpcEndpoints/{VpcEndpointId}", "DeleteVpcEndpoint", s.deleteVpcEndpoint},
+		{"POST " + v + "/application/{id}/attachDataSource", "AttachDataSource", s.attachSource},
+		{"POST " + v + "/application/{id}/detachDataSource", "DetachDataSource", s.detachSource},
+		{"POST " + v + "/application/{id}/describeDataSourceAttachment", "DescribeDataSourceAttachment", s.describeAttachment},
+		{"POST " + v + "/application/{id}/listDataSourceAttachments", "ListDataSourceAttachments", s.listAttachments},
+		{"POST " + v + "/app-migrations", "StartMigration", s.startMigration},
+		{"GET " + v + "/app-migrations/{migrationId}", "GetMigration", s.getMigration},
+		{"GET " + v + "/app-migrations", "ListMigrations", s.listMigrations},
+		{"GET " + v + "/reservedInstanceOfferings", "DescribeReservedInstanceOfferings", s.describeOfferings},
+		{"POST " + v + "/purchaseReservedInstanceOffering", "PurchaseReservedInstanceOffering", s.purchase},
+		{"GET " + v + "/reservedInstances", "DescribeReservedInstances", s.describeReserved},
+		{"POST " + v + "/insights", "ListInsights", s.listInsights},
+		{"POST " + v + "/insight-details", "DescribeInsightDetails", s.describeInsight},
+		{"POST " + v + "/insight-feedback", "InsightFeedback", s.insightFeedback},
+	} {
+		s.route(r.pattern, r.op, false, r.h)
+	}
+	s.mux.HandleFunc("/", s.fallback) // every other operation: the model engine
 }
 
 // ---- helpers ----
@@ -174,7 +228,7 @@ func invalid(format string, a ...any) error {
 }
 
 func notFound(name string) error {
-	return core.Errorf(409, "ResourceNotFoundException", "Domain not found: %s", name)
+	return core.Errorf(404, "ResourceNotFoundException", "Domain not found: %s", name)
 }
 
 // decode reads the request body into each of vs.
@@ -316,7 +370,13 @@ func (d *Domain) options(es bool) map[string]any {
 	o := map[string]any{
 		"ClusterConfig": map[string]any{"InstanceType": instance, "InstanceCount": 1, "DedicatedMasterEnabled": false,
 			"ZoneAwarenessEnabled": false, "WarmEnabled": false, "ColdStorageOptions": map[string]any{"Enabled": false}, "MultiAZWithStandbyEnabled": false},
-		"EBSOptions":                  map[string]any{"EBSEnabled": true, "VolumeType": "gp2", "VolumeSize": 10},
+		"EBSOptions": map[string]any{"EBSEnabled": true, "VolumeType": "gp2", "VolumeSize": 10},
+		"AIMLOptions": map[string]any{"NaturalLanguageQueryGenerationOptions": map[string]any{"CurrentState": "NOT_ENABLED", "DesiredState": "DISABLED"},
+			"S3VectorsEngine": map[string]any{"Enabled": false}, "ServerlessVectorAcceleration": map[string]any{"Enabled": false}},
+		"DeploymentStrategyOptions": map[string]any{"DeploymentStrategy": "CapacityOptimized"},
+		"SnapshotOptions":           map[string]any{"AutomatedSnapshotStartHour": 0},
+		"IdentityCenterOptions": map[string]any{"EnabledAPIAccess": nil, "IdentityCenterApplicationARN": nil, "IdentityCenterInstanceARN": nil,
+			"IdentityCenterInstanceRegion": nil, "IdentityStoreId": nil, "RolesKey": nil, "SubjectKey": nil},
 		"AccessPolicies":              "",
 		"IPAddressType":               "ipv4",
 		"CognitoOptions":              map[string]any{"Enabled": false},
@@ -327,10 +387,20 @@ func (d *Domain) options(es bool) map[string]any {
 		"DomainEndpointOptions":       map[string]any{"EnforceHTTPS": false, "TLSSecurityPolicy": "Policy-Min-TLS-1-2-2019-07", "CustomEndpointEnabled": false},
 		"AdvancedSecurityOptions":     map[string]any{"Enabled": false, "InternalUserDatabaseEnabled": false, "AnonymousAuthEnabled": false},
 		"AutoTuneOptions":             map[string]any{"DesiredState": "DISABLED", "RollbackOnDisable": "NO_ROLLBACK", "UseOffPeakWindow": false},
-		"OffPeakWindowOptions":        map[string]any{"Enabled": true, "OffPeakWindow": map[string]any{"WindowStartTime": map[string]any{"Hours": 22, "Minutes": 0}}},
-		"SoftwareUpdateOptions":       map[string]any{"AutoSoftwareUpdateEnabled": false},
+		"OffPeakWindowOptions":        map[string]any{"Enabled": true, "OffPeakWindow": map[string]any{"WindowStartTime": map[string]any{"Hours": 5, "Minutes": 0}}},
+		"SoftwareUpdateOptions":       map[string]any{"AutoSoftwareUpdateEnabled": false, "UseLatestServiceSoftwareForBlueGreen": true},
 	}
 	merge(o, d.Config)
+	if ebs, _ := o["EBSOptions"].(map[string]any); ebs["VolumeType"] == "gp3" { // AWS fills in gp3's baseline
+		ebs = maps.Clone(ebs)
+		if ebs["Iops"] == nil {
+			ebs["Iops"] = 3000
+		}
+		if ebs["Throughput"] == nil {
+			ebs["Throughput"] = 125
+		}
+		o["EBSOptions"] = ebs
+	}
 	if es {
 		o["ElasticsearchVersion"], o["ElasticsearchClusterConfig"] = apiVersion(d.version(), es), o["ClusterConfig"]
 		delete(o, "EngineVersion")
@@ -356,9 +426,23 @@ func (d *Domain) status(host string, es bool, phase string) map[string]any {
 	at, _ := o["AutoTuneOptions"].(map[string]any)
 	o["AutoTuneOptions"] = map[string]any{"State": at["DesiredState"], "UseOffPeakWindow": at["UseOffPeakWindow"]}
 	processing := phase == "Creating" || phase == "Deleting"
+	if lp, _ := o["LogPublishingOptions"].(map[string]any); len(lp) == 0 {
+		o["LogPublishingOptions"] = nil
+	}
+	change := map[string]any{"ChangeId": d.Change, "ConfigChangeStatus": "Completed", "InitiatedBy": "CUSTOMER", "Message": nil,
+		"StartTime": core.Time(d.Updated), "LastUpdatedTime": core.Time(d.Updated)}
+	modifying := []any{}
+	switch phase {
+	case "Creating":
+		change["ConfigChangeStatus"], modifying = "Pending", d.modifying(o)
+	case "Deleting":
+		change["ConfigChangeStatus"] = "ApplyingChanges"
+	}
+	maps.Copy(o, map[string]any{"EngineMode": "GENERAL", "UseCase": "MIXED",
+		"AutomatedSnapshotPauseOptions": map[string]any{"Enabled": false, "State": "Disabled"}})
 	maps.Copy(o, map[string]any{"DomainId": d.Account + "/" + d.Name, "DomainName": d.Name, "ARN": d.arn(), "Created": true,
 		"Deleted": phase == "Deleting", "Processing": processing, "UpgradeProcessing": false, "DomainProcessingStatus": phase,
-		"ServiceSoftwareOptions": software, "ChangeProgressDetails": map[string]any{"ChangeId": d.Change}, "ModifyingProperties": []any{}})
+		"ServiceSoftwareOptions": software, "ChangeProgressDetails": change, "ModifyingProperties": modifying})
 	if !processing {
 		ep := d.host()
 		if _, port, err := net.SplitHostPort(host); err == nil {
@@ -416,12 +500,18 @@ func (s *Service) create(c *core.Ctx, r *http.Request, es bool) (any, error) {
 	if v, _ := cfg["EngineVersion"].(string); image(v) == "" {
 		return nil, invalid("The engine version %v is not supported. ListVersions shows the supported versions.", cfg["EngineVersion"])
 	}
+	if err := validate(cfg); err != nil {
+		return nil, err
+	}
 	docker := s.box.Available()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := key(c.Account, c.Region, in.DomainName)
-	if s.st.Domains[k] != nil {
-		return nil, core.Errorf(409, "ResourceAlreadyExistsException", "Domain %s already exists.", in.DomainName)
+	if d := s.st.Domains[k]; d != nil { // once the domain is made, AWS answers a second create with it, and applies nothing
+		if d.Pogi.State == "creating" {
+			return nil, core.Errorf(409, "ResourceAlreadyExistsException", "Domain %s already exists.", in.DomainName)
+		}
+		return map[string]any{"DomainStatus": d.status(c.Host, es, "")}, nil
 	}
 	now := time.Now().UTC()
 	d := &Domain{Name: in.DomainName, Account: c.Account, Region: c.Region, ID: core.RandHex(5), Legacy: es, Config: cfg,
@@ -442,14 +532,20 @@ func (s *Service) describe(c *core.Ctx, r *http.Request, es bool) (any, error) {
 }
 
 func (s *Service) describeMany(c *core.Ctx, r *http.Request, es bool) (any, error) {
-	var in struct{ DomainNames []string }
+	var in struct{ DomainNames *[]string }
 	if err := decode(r, &in); err != nil {
 		return nil, err
+	}
+	if in.DomainNames == nil {
+		return nil, invalid("1 validation error detected: Value null at 'domainNames' failed to satisfy constraint: Member must not be null")
+	}
+	if len(*in.DomainNames) > 5 {
+		return nil, invalid("Please provide a maximum of 5 %sdomain names to describe.", map[bool]string{true: "Elasticsearch "}[es])
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	list := []any{}
-	for _, n := range in.DomainNames {
+	for _, n := range *in.DomainNames {
 		if d := s.st.Domains[key(c.Account, c.Region, n)]; d != nil {
 			list = append(list, d.status(c.Host, es, ""))
 		}
@@ -499,6 +595,11 @@ func (s *Service) updateConfig(c *core.Ctx, r *http.Request, es bool) (any, erro
 	if err != nil {
 		return nil, err
 	}
+	merged := maps.Clone(d.Config)
+	merge(merged, cfg)
+	if err := validate(merged); err != nil {
+		return nil, err
+	}
 	if len(cfg) > 0 && !in.DryRun {
 		adv, replace := cfg["AdvancedOptions"]
 		merge(d.Config, cfg)
@@ -519,7 +620,7 @@ func (s *Service) progress(c *core.Ctx, r *http.Request, es bool) (any, error) {
 	defer s.mu.Unlock()
 	d, err := s.domain(c, r.PathValue("name"))
 	if err != nil {
-		return nil, err
+		return nil, core.Errorf(400, "BaseException", "No progress information found")
 	}
 	status := "COMPLETED"
 	if d.Pogi.State == "creating" {
@@ -547,8 +648,8 @@ func (s *Service) listNames(c *core.Ctx, r *http.Request, es bool) (any, error) 
 
 func (s *Service) listVersions(c *core.Ctx, r *http.Request, es bool) (any, error) {
 	list := []string{}
-	for _, v := range versions {
-		list = append(list, apiVersion(v.name, es))
+	for _, v := range catalog {
+		list = append(list, apiVersion(v, es))
 	}
 	if es {
 		return map[string]any{"ElasticsearchVersions": list}, nil
@@ -557,7 +658,6 @@ func (s *Service) listVersions(c *core.Ctx, r *http.Request, es bool) (any, erro
 }
 
 // compatible lists the versions each version (or a domain's) upgrades to.
-// ponytail: every newer version; AWS allows one major version at a time.
 func (s *Service) compatible(c *core.Ctx, r *http.Request, es bool) (any, error) {
 	from := ""
 	if name := r.URL.Query().Get("domainName"); name != "" {
@@ -572,15 +672,17 @@ func (s *Service) compatible(c *core.Ctx, r *http.Request, es bool) (any, error)
 		}
 	}
 	list := []any{}
-	for i, v := range versions {
-		if from != "" && v.name != from || from == "" && i == 0 {
+	for _, v := range catalog {
+		if from != "" && v != from {
 			continue
 		}
-		to := []string{}
-		for _, t := range slices.Backward(versions[:i]) {
-			to = append(to, apiVersion(t.name, es))
+		if to := upgrades(v); len(to) > 0 || from != "" {
+			t := []string{}
+			for _, x := range to {
+				t = append(t, apiVersion(x, es))
+			}
+			list = append(list, map[string]any{"SourceVersion": apiVersion(v, es), "TargetVersions": t})
 		}
-		list = append(list, map[string]any{"SourceVersion": apiVersion(v.name, es), "TargetVersions": to})
 	}
 	if es {
 		return map[string]any{"CompatibleElasticsearchVersions": list}, nil
@@ -599,12 +701,12 @@ func (s *Service) tagged(arn string) (*Domain, error) {
 	svc, region, account, res, ok := core.ParseARN(arn)
 	name, isDomain := strings.CutPrefix(res, "domain/")
 	if !ok || svc != "es" || !isDomain {
-		return nil, invalid("Invalid ARN: %s", arn)
+		return nil, invalid("Invalid ARN format.")
 	}
 	if d := s.st.Domains[key(account, region, name)]; d != nil {
 		return d, nil
 	}
-	return nil, notFound(name)
+	return nil, invalid("Invalid ARN. Domain not found.")
 }
 
 func (s *Service) addTags(c *core.Ctx, r *http.Request, es bool) (any, error) {
@@ -621,7 +723,11 @@ func (s *Service) addTags(c *core.Ctx, r *http.Request, es bool) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	d.Tags = rds.AddTags(d.Tags, in.TagList)
+	tags := rds.AddTags(slices.Clone(d.Tags), in.TagList)
+	if len(tags) > 50 {
+		return nil, core.Errorf(409, "LimitExceededException", "You have exceeded the maximum number of tags allowed for this resource")
+	}
+	d.Tags = tags
 	return nil, nil
 }
 
@@ -740,20 +846,47 @@ func (st state) containers() map[string]bool {
 }
 
 func (s *Service) Save() ([]byte, error) {
+	gen, err := s.gen.Save()
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return json.Marshal(s.st)
+	st := s.st
+	st.Gen = gen
+	return json.Marshal(st)
 }
 
 // Load restores state and reconnects to the containers by name (--persist
 // leaves them behind on shutdown); containers of dropped domains go.
 func (s *Service) Load(b []byte) error {
-	st := state{Domains: map[string]*Domain{}}
+	st := newState()
 	if err := json.Unmarshal(b, &st); err != nil {
 		return err
 	}
 	if st.Domains == nil {
 		st.Domains = map[string]*Domain{}
+	}
+	if st.Apps == nil {
+		st.Apps = map[string]*App{}
+	}
+	if st.Default == nil {
+		st.Default = map[string]string{}
+	}
+	if st.Reserved == nil {
+		st.Reserved = map[string]*Reservation{}
+	}
+	if st.Endpoints == nil {
+		st.Endpoints = map[string]*VpcEndpoint{}
+	}
+	if st.Migrations == nil {
+		st.Migrations = map[string]*Migration{}
+	}
+	s.gen.Reset()
+	if len(st.Gen) > 0 {
+		if err := s.gen.Load(st.Gen); err != nil {
+			return err
+		}
 	}
 	keep := st.containers()
 	docker := len(keep) > 0 && s.box.Available()
@@ -780,7 +913,7 @@ func (s *Service) Close() error {
 	keep := s.st.containers()
 	s.mu.Unlock()
 	s.box.Close(keep)
-	return nil
+	return s.gen.Close()
 }
 
 // Resources lists the domains.
@@ -807,4 +940,87 @@ func (s *Service) Inspect(table, id string) any {
 		}
 	}
 	return nil
+}
+
+// ---- ModifyingProperties ----
+
+// principalRoot is the account root ARN AWS shortens to the account id in an access policy.
+var principalRoot = regexp.MustCompile(`arn:aws:iam::(\d+):root`)
+
+// modifying lists what a create is still applying, as AWS words it: the
+// first options one property per member, the rest as one JSON text each.
+// o is the options as shown; the answer to a create is the only place it is used.
+func (d *Domain) modifying(o map[string]any) []any {
+	var out []any
+	add := func(name string, v any, stringified bool) {
+		kind, pending := "PLAIN_TEXT", ""
+		switch x := v.(type) {
+		case nil:
+		case string:
+			pending = x
+		default:
+			b, _ := json.Marshal(x)
+			pending = string(b)
+			if !stringified {
+				pending = strings.Trim(pending, `"`)
+			}
+		}
+		if stringified {
+			kind = "STRINGIFIED_JSON"
+		}
+		out = append(out, map[string]any{"ActiveValue": "", "Name": name, "PendingValue": pending, "ValueType": kind})
+	}
+	members := func(opt string, names ...string) {
+		m, _ := o[opt].(map[string]any)
+		for _, n := range names {
+			v := m[n]
+			switch v.(type) {
+			case map[string]any, []any:
+				add(opt+"."+n, v, true)
+			default:
+				if v == nil && opt == "AdvancedSecurityOptions" {
+					v = false // AWS shows an unset member of this option as false
+				}
+				add(opt+"."+n, v, false)
+			}
+		}
+	}
+	members("AIMLOptions", "NaturalLanguageQueryGenerationOptions", "S3VectorsEngine", "ServerlessVectorAcceleration")
+	if p, _ := o["AccessPolicies"].(string); p != "" {
+		var raw json.RawMessage
+		var buf bytes.Buffer
+		if json.Unmarshal([]byte(p), &raw) == nil && json.Compact(&buf, raw) == nil {
+			add("AccessPolicies", principalRoot.ReplaceAllString(buf.String(), "$1"), true)
+		}
+	}
+	add("AdvancedOptions", o["AdvancedOptions"], true)
+	members("AdvancedSecurityOptions", "AnonymousAuthDisableDate", "AnonymousAuthEnabled", "IAMFederationOptions", "InternalUserDatabaseEnabled",
+		"JWTOptions", "MasterUserOptions", "SAMLOptions")
+	members("ClusterConfig", "ColdStorageOptions", "DedicatedMasterCount", "DedicatedMasterEnabled", "DedicatedMasterType", "InstanceCount",
+		"InstanceType", "MultiAZWithStandbyEnabled", "WarmCount", "WarmEnabled", "WarmStorage", "WarmType", "ZoneAwarenessEnabled")
+	add("EngineVersion", o["EngineVersion"], false)
+	add("IPAddressType", o["IPAddressType"], false)
+	tags := map[string]string{}
+	for _, t := range d.Tags {
+		tags[t.Key] = t.Value
+	}
+	if len(tags) == 0 {
+		add("TAGS", "", false)
+	} else {
+		add("TAGS", tags, true)
+	}
+	rest := map[string]bool{"AutomatedSnapshotPauseOptions": true, "DeploymentStrategyOptions": true, "DomainEndpointOptions": true, "EBSOptions": true,
+		"EncryptionAtRestOptions": true, "NodeToNodeEncryptionOptions": true, "OffPeakWindowOptions": true, "SnapshotOptions": true, "SoftwareUpdateOptions": true}
+	for k := range d.Config { // options the caller set that are not in the fixed list
+		switch k {
+		case "VPCOptions", "CognitoOptions", "LogPublishingOptions", "AutoTuneOptions":
+			rest[k] = true
+		}
+	}
+	o = maps.Clone(o)
+	o["AutomatedSnapshotPauseOptions"] = map[string]any{"Enabled": false}
+	for _, k := range slices.Sorted(maps.Keys(rest)) {
+		add(k, o[k], true)
+	}
+	return out
 }

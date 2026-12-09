@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/emr"
 	"github.com/aws/aws-sdk-go-v2/service/emr/types"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
 
 	"github.com/nrndev/pogi"
 	"github.com/nrndev/pogi/internal/awstest"
@@ -20,6 +21,13 @@ func TestEMR(t *testing.T) {
 	ctx := context.Background()
 	c := emr.NewFromConfig(awstest.Config(t, s.URL))
 	lifecycle(t, time.Hour)
+	// EMR checks the EC2 instance profile of a cluster, as AWS does
+	im := iam.NewFromConfig(awstest.Config(t, s.URL))
+	if _, err := im.CreateRole(ctx, &iam.CreateRoleInput{RoleName: aws.String("EMR_EC2_DefaultRole"), AssumeRolePolicyDocument: aws.String(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}`)}); err != nil {
+		t.Fatal(err)
+	}
+	im.CreateInstanceProfile(ctx, &iam.CreateInstanceProfileInput{InstanceProfileName: aws.String("EMR_EC2_DefaultRole")})
+	im.AddRoleToInstanceProfile(ctx, &iam.AddRoleToInstanceProfileInput{InstanceProfileName: aws.String("EMR_EC2_DefaultRole"), RoleName: aws.String("EMR_EC2_DefaultRole")})
 
 	step := func(name string) types.StepConfig {
 		return types.StepConfig{Name: aws.String(name), ActionOnFailure: types.ActionOnFailureContinue,
@@ -113,7 +121,7 @@ func TestEMR(t *testing.T) {
 		t.Fatalf("terminated cluster still waiting: %+v", lc)
 	}
 	// a cluster that does not stay alive ends when its steps are done
-	r2, _ := c.RunJobFlow(ctx, &emr.RunJobFlowInput{Name: aws.String("batch"), ReleaseLabel: aws.String("emr-7.1.0"), Steps: []types.StepConfig{step("only")},
+	r2, _ := c.RunJobFlow(ctx, &emr.RunJobFlowInput{Name: aws.String("batch"), ReleaseLabel: aws.String("emr-7.1.0"), ServiceRole: aws.String("EMR_DefaultRole"), JobFlowRole: aws.String("EMR_EC2_DefaultRole"), Steps: []types.StepConfig{step("only")},
 		Instances: &types.JobFlowInstancesConfig{KeepJobFlowAliveWhenNoSteps: aws.Bool(false), MasterInstanceType: aws.String("m5.xlarge")}})
 	if d, _ := c.DescribeCluster(ctx, &emr.DescribeClusterInput{ClusterId: r2.JobFlowId}); d.Cluster.Status.State != types.ClusterStateTerminated || d.Cluster.Status.StateChangeReason.Code != types.ClusterStateChangeReasonCodeAllStepsCompleted {
 		t.Fatalf("transient cluster: %+v", d.Cluster.Status)
@@ -141,5 +149,57 @@ func TestEMR(t *testing.T) {
 	}
 	if _, err := c.DescribeSecurityConfiguration(ctx, &emr.DescribeSecurityConfigurationInput{Name: aws.String("sc1")}); !errors.As(err, &ire) {
 		t.Fatalf("deleted sc: %v", err)
+	}
+}
+
+// TestEMRChecks: EMR words its errors as AWS does: an ErrorCode beside the message, and the checks of
+// RunJobFlow, ListClusters, studios and block public access.
+func TestEMRChecks(t *testing.T) {
+	s := pogi.Start(t)
+	ctx := context.Background()
+	c := emr.NewFromConfig(awstest.Config(t, s.URL))
+	code := func(err error) (string, string) {
+		var ire *types.InvalidRequestException
+		if errors.As(err, &ire) {
+			return string(ire.ErrorCode()) + "/" + aws.ToString(ire.ErrorCode_), aws.ToString(ire.Message)
+		}
+		var ae interface{ ErrorCode() string }
+		if errors.As(err, &ae) {
+			return ae.ErrorCode(), err.Error()
+		}
+		return "", ""
+	}
+	_, err := c.DescribeCluster(ctx, &emr.DescribeClusterInput{ClusterId: aws.String("j-NOPE")})
+	if cd, msg := code(err); !strings.HasPrefix(cd, "InvalidRequestException/MalformedClusterId") || !strings.Contains(msg, "Cluster id 'j-NOPE' is not valid.") {
+		t.Fatalf("describe unknown: %q %q %v", cd, msg, err)
+	}
+	_, err = c.ListClusters(ctx, &emr.ListClustersInput{ClusterStates: []types.ClusterState{"waiting"}})
+	if cd, msg := code(err); !strings.HasSuffix(cd, "/InvalidClusterStates") || !strings.Contains(msg, "Cluster states [waiting] are not valid.") {
+		t.Fatalf("bad state: %q %q", cd, msg)
+	}
+	_, err = c.AddJobFlowSteps(ctx, &emr.AddJobFlowStepsInput{JobFlowId: aws.String("j-NOPE"), Steps: []types.StepConfig{{Name: aws.String("s"), HadoopJarStep: &types.HadoopJarStepConfig{Jar: aws.String("j.jar")}}}})
+	if err == nil || !strings.Contains(err.Error(), "ValidationException: Specified job flow ID not valid.") {
+		t.Fatalf("add steps unknown: %v", err)
+	}
+	// a profile that does not exist
+	_, err = c.RunJobFlow(ctx, &emr.RunJobFlowInput{Name: aws.String("x"), ReleaseLabel: aws.String("emr-0.0.0"), JobFlowRole: aws.String("ghost"), ServiceRole: aws.String("r"),
+		Instances: &types.JobFlowInstancesConfig{MasterInstanceType: aws.String("m5.xlarge")}})
+	if err == nil || !strings.Contains(err.Error(), "Invalid InstanceProfile: ghost.") {
+		t.Fatalf("ghost profile: %v", err)
+	}
+	// block public access: replace, and the port range check
+	if _, err := c.PutBlockPublicAccessConfiguration(ctx, &emr.PutBlockPublicAccessConfigurationInput{BlockPublicAccessConfiguration: &types.BlockPublicAccessConfiguration{
+		BlockPublicSecurityGroupRules: aws.Bool(true), PermittedPublicSecurityGroupRuleRanges: []types.PortRange{{MinRange: aws.Int32(9000), MaxRange: aws.Int32(8000)}}}}); err == nil ||
+		!strings.Contains(err.Error(), "Min Range must be less than or equal to Max Range.") {
+		t.Fatalf("bad range: %v", err)
+	}
+	b, err := c.GetBlockPublicAccessConfiguration(ctx, &emr.GetBlockPublicAccessConfigurationInput{})
+	if err != nil || len(b.BlockPublicAccessConfiguration.PermittedPublicSecurityGroupRuleRanges) != 1 {
+		t.Fatalf("default bpa: %v %+v", err, b)
+	}
+	// a studio that does not exist
+	_, err = c.DescribeStudio(ctx, &emr.DescribeStudioInput{StudioId: aws.String("es-NOPE")})
+	if cd, msg := code(err); !strings.HasPrefix(cd, "InvalidRequestException") || !strings.Contains(msg, "Studio does not exist. (Service: AWSEditors;") {
+		t.Fatalf("studio: %q %q", cd, msg)
 	}
 }

@@ -25,7 +25,8 @@ type K3s struct {
 	Service  string   // pogi.service label
 	Resource string   // pogi.resource label
 	Token    string   // k3s server token
-	Webhook  string   // URL of a TokenReview webhook that authenticates bearer tokens; empty: none
+	Webhook  string   // path on pogi (port Port) of a TokenReview webhook that authenticates bearer tokens; empty: none
+	Port     string   // pogi's port, for Webhook
 	Args     []string // more k3s server flags
 
 	// Watch and OnExit, when both are set, report a container that stops on its own after Run succeeded: OnExit gets
@@ -60,7 +61,11 @@ func (k *K3s) Run(ctx context.Context, d *docker.Client, restart bool) (endpoint
 		}
 	}
 	if k.Webhook != "" { // on every start: pogi's port may have changed since
-		if err := d.CopyTo(ctx, k.Name, "/etc", webhookConfig(k.Webhook)); err != nil {
+		addr, err := d.Callback(ctx, k.Port) // where the container reaches pogi (see Callback)
+		if err != nil {
+			return "", nil, fmt.Errorf("opening a way for the cluster to call pogi: %w", err)
+		}
+		if err := d.CopyTo(ctx, k.Name, "/etc", webhookConfig("http://"+addr+k.Webhook)); err != nil {
 			return "", nil, err
 		}
 	}
@@ -74,6 +79,33 @@ func (k *K3s) Run(ctx context.Context, d *docker.Client, restart bool) (endpoint
 	end := time.Now().Add(5 * time.Minute)
 	tr := d.Track(k.Service, k.Resource, "start", k.Image) // until the API server answers
 	defer func() { tr.End(err) }()
+	info, err := d.Inspect(ctx, k.Name)
+	if err != nil {
+		return "", nil, err
+	}
+	endpoint = "https://127.0.0.1:" + strconv.Itoa(info.HostPort(6443)) // what clients on the host use
+	probe := "https://" + d.Addr(info.HostPort(6443))                   // where pogi reaches it (differs when pogi runs in a container)
+	// As PID 1, k3s first moves itself out of the container's root cgroup, then turns the cgroup
+	// controllers on there. A docker exec process lands in that root cgroup, and one there at that
+	// moment makes the step fail: the kubelet then stops with "missing controllers: cpu, cpuset, ...".
+	// So nothing is exec'd until the API server listens, long after that step. This probe can't
+	// check the certificate (its CA is read by exec below) and sends nothing but GET /readyz.
+	listening := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	defer listening.CloseIdleConnections()
+	err = k.wait(ctx, end, func() (bool, error) {
+		resp, err := listening.Get(probe + "/readyz")
+		if err == nil {
+			resp.Body.Close()
+			return true, nil
+		}
+		if why := d.Why(ctx, k.Name); why != "" { // the container stopped
+			return false, errors.New(why)
+		}
+		return false, nil
+	})
+	if err != nil {
+		return "", nil, err
+	}
 	err = k.wait(ctx, end, func() (bool, error) {
 		out, code, err := d.Exec(ctx, k.Name, "kubectl", "get", "nodes", "-o", `jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}`)
 		if err != nil { // the container stopped: say why ("stopped: exit 1 — <its last log line>")
@@ -93,15 +125,9 @@ func (k *K3s) Run(ctx context.Context, d *docker.Client, restart bool) (endpoint
 	if err != nil {
 		return "", nil, err
 	}
-	info, err := d.Inspect(ctx, k.Name)
-	if err != nil {
-		return "", nil, err
-	}
 	if k.Watch != nil && k.OnExit != nil {
 		d.Watch(k.Watch, k.Name, k.OnExit)
 	}
-	endpoint = "https://127.0.0.1:" + strconv.Itoa(info.HostPort(6443)) // what clients on the host use
-	probe := "https://" + d.Addr(info.HostPort(6443))                   // where pogi reaches it (differs when pogi runs in a container)
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(ca)
 	hc := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "127.0.0.1"}}}

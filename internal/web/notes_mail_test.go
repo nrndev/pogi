@@ -35,6 +35,7 @@ func TestNotesPollNewestMail(t *testing.T) {
 		t.Fatal("empty inbox should report no mail")
 	}
 	c := sesv2.NewFromConfig(awstest.Config(t, srv.URL))
+	leaveSandbox(t, srv, c)
 	if _, err := c.SendEmail(context.Background(), &sesv2.SendEmailInput{FromEmailAddress: aws.String("ann@example.com"),
 		Destination: &types.Destination{ToAddresses: []string{"alice@x.com"}},
 		Content: &types.EmailContent{Simple: &types.Message{Subject: &types.Content{Data: aws.String("Hello")},

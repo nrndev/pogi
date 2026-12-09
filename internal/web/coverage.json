@@ -33,8 +33,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "RAM sharing with auto-accept in an organization, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (AWS's real default quotas for 283 services, taken from recorded AWS answers, with paging, AWS's errors, increase requests with history, tags on applied quotas, Automatic Management and utilization reports)",
+   "not_yet": "no findings, no request filtering; Service Quotas has no quota lists for services AWS had none recorded for (EC2 has six, from its documentation page), an applied quota is always the default, no request is ever approved, and the utilization report lists no quotas"
   },
   "accesscontextmanager": {
    "title": "VPC Service Controls",
@@ -51,8 +51,8 @@
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "RAM sharing with auto-accept in an organization, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (AWS's real default quotas for 283 services, taken from recorded AWS answers, with paging, AWS's errors, increase requests with history, tags on applied quotas, Automatic Management and utilization reports)",
+   "not_yet": "no findings, no request filtering; Service Quotas has no quota lists for services AWS had none recorded for (EC2 has six, from its documentation page), an applied quota is always the default, no request is ever approved, and the utilization report lists no quotas"
   },
   "acm": {
    "title": "ACM, Route 53, EC2 network, Tagging",
@@ -114,8 +114,8 @@
    "category": "Integration \u0026 workflow",
    "depth": "Deep",
    "docker": false,
-   "covered": "REST and HTTP APIs, Lambda proxy (payload 1.0/2.0), HTTP proxy, mock, `AWS` integrations to Lambda and to other services (SQS, SNS, DynamoDB, Kinesis, Step Functions, S3 and more, with path and action URIs, request parameters and `selectionPattern` by status code), mapping templates in VTL (`#set`, `#if`, `#foreach`, `$input`, `$util`, `$context`, `$stageVariables`), custom domain names and base path mappings (REST, and HTTP with API mappings) reached by Host header or `*.localhost`, stage method settings (`~1` and `~0` paths), Lambda/JWT/Cognito authorizers, API keys and usage plans, CORS, OpenAPI import (API key security, warnings, `failonwarnings`)",
-   "not_yet": "WebSocket invoke, VTL `#macro`, the role of an `AWS` integration (`credentials`) is not assumed, custom domain certificates are not checked and domains answer over HTTP only; `AWS_IAM` routes need a SigV4-signed request but the signature and the caller's permissions are not checked; a RestApi resource policy is enforced for `Deny` statements only (no implicit deny)"
+   "covered": "REST and HTTP APIs, Lambda proxy (payload 1.0/2.0), HTTP proxy, mock, `AWS` integrations to Lambda and to other services (SQS, SNS, DynamoDB, Kinesis, Step Functions, S3 and more, with path and action URIs, request parameters and `selectionPattern` by status code), mapping templates in VTL (`#set`, `#if`, `#foreach`, `$input`, `$util`, `$context`, `$stageVariables`), custom domain names and base path mappings (REST, and HTTP with API mappings) reached by Host header or `*.localhost`, stage method settings (`~1` and `~0` paths), Lambda/JWT/Cognito authorizers, API keys and usage plans (with throttle and quota at the stage), stage caching and `FlushStageCache`, `TestInvokeMethod` and `TestInvokeAuthorizer`, documentation parts and versions, client certificates, CORS, OpenAPI import (API key security, warnings, `failonwarnings`, `basepath`), `GetExport` (paths and response codes only)",
+   "not_yet": "WebSocket invoke, VTL `#macro`, the role of an `AWS` integration (`credentials`) is not assumed, custom domain certificates are not checked and domains answer over HTTP only; `AWS_IAM` routes need a SigV4-signed request but the signature and the caller's permissions are not checked; a RestApi resource policy is enforced for `Deny` statements only (no implicit deny); `GetSdk` returns a zip with a README, not client code; no authorizer result cache; domain name access associations can be rejected but are not stored; VPC links are `AVAILABLE` at once"
   },
   "apigee": {
    "title": "Apigee",
@@ -159,8 +159,8 @@
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": false,
-   "covered": "applications, environments, profiles, hosted versions with JSON Schema validators, deployments and strategies, the data plane (`StartConfigurationSession` and `GetLatestConfiguration`, as Ion text when `Accept` asks for it), feature flags, extensions",
-   "not_yet": "growth is not simulated"
+   "covered": "applications, environments, profiles, hosted versions with JSON Schema validators, deployments and strategies, the data plane (`StartConfigurationSession` and `GetLatestConfiguration`, as Ion text when `Accept` asks for it), feature flags (validated, with timestamps added), extensions and associations (AWS's own extensions, versions, parameters), account settings, experiments, rollout steps with bake time, reusable poll tokens with a poll interval",
+   "not_yet": "extension actions that call other services, deletion protection, monitors that roll back on their own"
   },
   "appengine": {
    "title": "App Engine",
@@ -204,7 +204,7 @@
    "category": "Compute \u0026 containers",
    "depth": "Core",
    "docker": true,
-   "covered": "groups that keep their capacity, simple/step/target-tracking policies driven by CloudWatch alarms, scheduled actions, target-group registration; scalable targets for ECS, DynamoDB and Lambda",
+   "covered": "groups that keep their capacity, with AWS-shaped validation and errors, paging and the catalog calls; simple/step/target-tracking and predictive policies (the forecast is flat: capacity equals desired); scheduled actions, including batch put and delete; notification configurations; traffic sources and target-group registration; standby; instance refresh (instances are replaced one tick later, preferences stored only); `LaunchInstances`; mixed-instances policies checked against launch template contents; scalable targets for ECS, DynamoDB and Lambda. Instances are metadata only: with Docker they come from EC2, and no real VM runs",
    "not_yet": "lifecycle hooks pause nothing, cooldowns"
   },
   "appstream": {
@@ -222,8 +222,8 @@
    "category": "Integration \u0026 workflow",
    "depth": "Deep",
    "docker": false,
-   "covered": "GraphQL APIs with API key, Cognito, IAM, OIDC and Lambda auth; Lambda, DynamoDB, HTTP, NONE and RDS data sources; VTL and APPSYNC_JS resolvers, pipelines; subscriptions over the real-time WebSocket protocol with argument filters; introspection",
-   "not_yet": "sibling fields resolve serially, no caching, enhanced filters"
+   "covered": "GraphQL APIs with API key, Cognito, IAM, OIDC and Lambda auth; Lambda, DynamoDB, HTTP, NONE and RDS data sources; VTL and APPSYNC_JS resolvers, pipelines; subscriptions over the real-time WebSocket protocol with argument filters; introspection; Event APIs with channel namespaces and API keys; Merged APIs with source API associations; type, API cache and environment variable calls",
+   "not_yet": "sibling fields resolve serially, resolvers do not use the API cache, enhanced filters, publishing and subscribing on Event APIs, merged schemas are not combined, domain names, data source introspection of a real database"
   },
   "arm": {
    "title": "Resource Manager, Entra ID, Managed Identity, Graph",
@@ -258,8 +258,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": true,
-   "covered": "Data Catalog databases, tables, partitions, crawlers (CSV/JSON schema inference), the Schema Registry (registries, schemas, versions that ignore custom Avro attributes, version metadata); Athena workgroups, named queries, prepared statements, DDL into Glue, and SELECTs run on DuckDB over the tables' S3 data, with results written to S3",
-   "not_yet": "data is copied per query, no CTAS/INSERT/views, Parquet crawling"
+   "covered": "Data Catalog databases, tables (with versions and partition indexes), partitions, connections, functions, triggers, crawlers (CSV/JSON schema inference), job definitions and their runs as records, data quality rulesets and their runs, batch gets, resource policies, the rest of the Glue API stored and read back from its model, the Schema Registry (registries, schemas, versions that ignore custom Avro attributes, version metadata); Athena workgroups, named queries, prepared statements (with batch gets), capacity reservations (create, update, cancel, delete, workgroup assignments; they settle after two seconds), engine versions, DDL into Glue, and SELECTs run on DuckDB over the tables' S3 data, with results written to S3",
+   "not_yet": "Glue job runs don't execute Spark; TestConnection and the entity calls don't reach real data sources; Athena copies data per query, no CTAS/INSERT/views, no Parquet crawling"
   },
   "autoscaling": {
    "title": "Auto Scaling + Application Auto Scaling",
@@ -267,7 +267,7 @@
    "category": "Compute \u0026 containers",
    "depth": "Core",
    "docker": true,
-   "covered": "groups that keep their capacity, simple/step/target-tracking policies driven by CloudWatch alarms, scheduled actions, target-group registration; scalable targets for ECS, DynamoDB and Lambda",
+   "covered": "groups that keep their capacity, with AWS-shaped validation and errors, paging and the catalog calls; simple/step/target-tracking and predictive policies (the forecast is flat: capacity equals desired); scheduled actions, including batch put and delete; notification configurations; traffic sources and target-group registration; standby; instance refresh (instances are replaced one tick later, preferences stored only); `LaunchInstances`; mixed-instances policies checked against launch template contents; scalable targets for ECS, DynamoDB and Lambda. Instances are metadata only: with Docker they come from EC2, and no real VM runs",
    "not_yet": "lifecycle hooks pause nothing, cooldowns"
   },
   "azaci": {
@@ -1095,8 +1095,8 @@
    "category": "Storage",
    "depth": "Core",
    "docker": false,
-   "covered": "vaults, plans, selections, tags; backup jobs that run to COMPLETED and make recovery points (in any account, resumed after a restart), vault notifications to SNS",
-   "not_yet": "scheduled plan runs, restore jobs, cross-account copy"
+   "covered": "vaults (standard and logically air-gapped), vault locks, access policies, notifications to SNS and EventBridge, plans with versions, selections and templates, backup, copy and restore jobs that run to COMPLETED as records and make recovery points (in any account, resumed after a restart), protected resources, legal holds that block deletion, audit frameworks, report plans and report jobs (the report is a small object in the plan's S3 bucket), restore testing plans and selections, tiering configurations, scan jobs, account settings; errors carry AWS Backup's own codes and wording",
+   "not_yet": "no data is copied: a restore job makes no table, volume or file, and a scan finds nothing; scheduled plan runs; IAM permission checks on the caller; CloudFormation types for report plans, frameworks, tiering, restore testing and air-gapped vaults"
   },
   "backupdr": {
    "title": "Backup and DR Service",
@@ -1113,8 +1113,8 @@
    "category": "Compute \u0026 containers",
    "depth": "Core",
    "docker": true,
-   "covered": "compute environments, queues, job definitions, jobs as containers with retries, timeouts, arrays and dependencies, logs to CloudWatch",
-   "not_yet": "multi-node and EKS jobs"
+   "covered": "compute environments, queues, scheduling policies (fair share and quota share), job definitions, jobs as containers with retries, timeouts, arrays and dependencies, logs to CloudWatch, consumable resources, bulk cancel and terminate, job queue snapshots, service environments, quota shares and service jobs (SageMaker training), tags",
+   "not_yet": "multi-node and EKS jobs; service jobs wait in RUNNABLE (no SageMaker runs them); queue snapshots show no capacity use; consumable resource use is counted from running jobs only"
   },
   "bcm-data-exports": {
    "title": "Cost services",
@@ -1140,8 +1140,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "bedrock-agent": {
    "title": "Bedrock and the AI services",
@@ -1149,8 +1149,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "bedrock-agent-runtime": {
    "title": "Bedrock and the AI services",
@@ -1158,8 +1158,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "bedrock-agentcore": {
    "title": "Bedrock and the AI services",
@@ -1167,8 +1167,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "bedrock-agentcore-control": {
    "title": "Bedrock and the AI services",
@@ -1176,8 +1176,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "bedrock-runtime": {
    "title": "Bedrock and the AI services",
@@ -1185,8 +1185,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "beyondcorp": {
    "title": "Chrome Enterprise Premium",
@@ -1347,8 +1347,8 @@
    "category": "Management \u0026 governance",
    "depth": "Deep",
    "docker": false,
-   "covered": "create, read, update (JSON Patch) and delete through CloudFormation's own resource handlers, or the generated engine's",
-   "not_yet": "ListResources finds resources made outside Cloud Control only for queues and log groups; other types list what Cloud Control made"
+   "covered": "create, read, update (JSON Patch) and delete through CloudFormation's own resource handlers, or the generated engine's; requests with status, cancel (a canceled create is taken back), ClientToken retries and conflicts, and overlapping-request refusal; AWS's handler wording for a missing resource; schema checks of DesiredState and patches for queues, parameters, log groups, roles, alarms and topics",
+   "not_yet": "GetResource, UpdateResource and DeleteResource find resources made outside Cloud Control only for queues, parameters and log groups, and ListResources lists them for queues, parameters and log groups; other types see only what Cloud Control made. Other types' DesiredState is not checked against a schema. ListTypes and DescribeType are not there"
   },
   "clouddeploy": {
    "title": "Cloud Deploy",
@@ -1374,8 +1374,8 @@
    "category": "Networking",
    "depth": "Core",
    "docker": false,
-   "covered": "distributions served at `\u003cid\u003e.cloudfront.localhost` with behaviors, S3 and custom origins, cache and origin-request policies, functions (cloudfront-js), invalidations, OAC",
-   "not_yet": "signed URLs, viewer protocol policy"
+   "covered": "distributions served at `\u003cid\u003e.cloudfront.localhost` with behaviors, S3 and custom origins, cache and origin-request policies, functions (cloudfront-js), invalidations, OAC, field-level encryption, key value stores, connection groups and functions, distribution tenants, VPC origins, real-time log configs, trust stores, resource policies, CopyDistribution",
+   "not_yet": "signed URLs and cookies at the edge, web ACL blocking at the edge, viewer protocol policy, distribution events to EventBridge"
   },
   "cloudfunctions": {
    "title": "Cloud Functions",
@@ -1392,8 +1392,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "RAM sharing with auto-accept in an organization, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (AWS's real default quotas for 283 services, taken from recorded AWS answers, with paging, AWS's errors, increase requests with history, tags on applied quotas, Automatic Management and utilization reports)",
+   "not_yet": "no findings, no request filtering; Service Quotas has no quota lists for services AWS had none recorded for (EC2 has six, from its documentation page), an applied quota is always the default, no request is ever approved, and the utilization report lists no quotas"
   },
   "cloudidentity": {
    "title": "Cloud Identity",
@@ -1455,8 +1455,8 @@
    "category": "Observability",
    "depth": "Core",
    "docker": false,
-   "covered": "LookupEvents over every API call pogi serves, trails delivering gzipped logs to S3 and CloudWatch Logs, event selectors",
-   "not_yet": "events kept in memory only"
+   "covered": "LookupEvents over every API call pogi serves, trails (checked bucket, SNS topic, KMS key and log group) delivering gzipped logs to S3 and CloudWatch Logs, event and advanced event selectors, Insights selectors, tags, resource policies, event configuration, channels, digest public keys, CloudTrail Data `PutAuditEvents`, AWS's error names and wording",
+   "not_yet": "events kept in memory only; no Insights events are detected; `PutAuditEvents` events are not stored"
   },
   "cloudwatch": {
    "title": "CloudWatch Metrics",
@@ -1464,8 +1464,8 @@
    "category": "Observability",
    "depth": "Core",
    "docker": false,
-   "covered": "metric data, statistics, metric math (basic), alarms with SNS/Lambda actions, CBOR/JSON/Query",
-   "not_yet": "composite alarm evaluation"
+   "covered": "metric data, statistics, metric math (basic), alarms with SNS/Lambda actions, composite alarms (rules are evaluated), alarm mute rules, metric streams, Contributor Insights rules, anomaly detectors, dashboards, tags, CBOR/JSON/Query",
+   "not_yet": "log alarms, resource metrics configurations, metric widget images, anomaly-band and PromQL alarm evaluation, metric stream delivery to Firehose"
   },
   "codeartifact": {
    "title": "CodeArtifact",
@@ -1482,8 +1482,8 @@
    "category": "Developer tools",
    "depth": "Core",
    "docker": true,
-   "covered": "projects and builds that run real buildspecs in containers (phases, env from SSM and Secrets Manager, S3 sources, artifacts to S3, logs to CloudWatch)",
-   "not_yet": "privileged mode, caches, secondary sources, batch builds"
+   "covered": "projects and builds that run real buildspecs in containers (phases, env from SSM and Secrets Manager, S3 sources, artifacts to S3, logs to CloudWatch); build batches (one build for each `build-list` or `build-graph` entry, with stop, retry and delete); sandboxes with command executions that run in a container; fleets; resource policies; source credentials; report group reads; webhooks; the curated image list; AWS's error codes, words and paging",
+   "not_yet": "privileged mode, caches, secondary sources, build matrices and fan-out in batches, test and coverage reports from builds, fleet capacity (fleets are records only), account suspension"
   },
   "codecommit": {
    "title": "CodeCommit",
@@ -1495,22 +1495,22 @@
    "not_yet": "there is no git server, so the clone URLs do not work; only repositories are tested: branches, commits, files and pull requests are not"
   },
   "codedeploy": {
-   "title": "CodeDeploy + CodePipeline",
+   "title": "CodeDeploy",
    "cloud": "aws",
    "category": "Developer tools",
    "depth": "Core",
    "docker": false,
-   "covered": "Lambda deployments with linear/canary traffic shifting, hooks and rollback; ECS blue/green deployments (a replacement task set behind the group's second target group, test traffic, then the production listener's weights move per the config, the original task set ends after its wait; a failed hook, an alarm or a stop with rollback puts traffic back); pipelines with S3 sources (a source with `PollForSourceChanges` set to `true` starts a run when the object changes), CodeBuild, CloudFormation, Lambda and approvals",
+   "covered": "Lambda deployments with linear/canary traffic shifting, hooks and rollback; ECS blue/green deployments (a replacement task set behind the group's second target group, test traffic, then the production listener's weights move per the config, the original task set ends after its wait; a failed hook, an alarm or a stop with rollback puts traffic back)",
    "not_yet": "change-set modes, holding an ECS deployment for ContinueDeployment (deploymentReadyOption waits are accepted but not held)"
   },
   "codepipeline": {
-   "title": "CodeDeploy + CodePipeline",
+   "title": "CodePipeline",
    "cloud": "aws",
    "category": "Developer tools",
    "depth": "Core",
    "docker": false,
-   "covered": "Lambda deployments with linear/canary traffic shifting, hooks and rollback; ECS blue/green deployments (a replacement task set behind the group's second target group, test traffic, then the production listener's weights move per the config, the original task set ends after its wait; a failed hook, an alarm or a stop with rollback puts traffic back); pipelines with S3 sources (a source with `PollForSourceChanges` set to `true` starts a run when the object changes), CodeBuild, CloudFormation, Lambda and approvals",
-   "not_yet": "change-set modes, holding an ECS deployment for ContinueDeployment (deploymentReadyOption waits are accepted but not held)"
+   "covered": "V1 and V2 pipelines checked as AWS checks them (role, action types, artifact flow, V2-only fields), one execution started on create, executions that run S3 and ECR sources (a source with `PollForSourceChanges` set to `true` starts a run when the object changes; a revision can be pinned), CodeBuild, CloudFormation, S3, CodeDeploy, ECS, Lambda and Step Functions actions, manual approvals with AWS's token rules, custom actions with the job worker API (`PollForJobs`, `AcknowledgeJob`, `PutJobSuccessResult` and `PutJobFailureResult`), disabled stage transitions that hold a run, stop, retry, roll back, action revisions, webhooks, tags, and AWS's catalogs of action and rule types",
+   "not_yet": "stage conditions and rules, superseded and queued execution modes (runs go side by side), third-party jobs, triggers that start runs from events"
   },
   "codestar-connections": {
    "title": "CodeStar Connections",
@@ -1527,8 +1527,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "GetId, credentials for authenticated (user pools, OIDC, developer) and unauthenticated identities, role mappings, GetOpenIdToken",
-   "not_yet": "SAML and social tokens trusted unverified"
+   "covered": "GetId, credentials for authenticated (user pools, OIDC, developer) and unauthenticated identities, role mappings, GetOpenIdToken, developer identities (lookup, merge, unlink), UnlinkIdentity, principal tag maps",
+   "not_yet": "SAML and social tokens trusted unverified; OpenID tokens are RS256 and STS does not check their signature"
   },
   "cognito-idp": {
    "title": "Cognito user pools",
@@ -1554,8 +1554,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "compute": {
    "title": "Compute Engine",
@@ -1576,22 +1576,22 @@
    "not_yet": "there are no recommendations, summaries or export jobs: no usage is measured"
   },
   "config": {
-   "title": "Config, Managed Prometheus, RUM, OAM",
+   "title": "AWS Config",
    "cloud": "aws",
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": false,
-   "covered": "Config recorders, rules and evaluations; Prometheus remote write with a PromQL subset (selectors, rate, sum by)",
-   "not_yet": "binary operators, custom Config rules"
+   "covered": "configuration recorders (start, stop, status, resource types), delivery channels (the S3 bucket must exist), rules with custom policies, evaluations from `PutEvaluations` and `PutExternalEvaluation` and the compliance reads that roll them up, conformance packs (a short create workflow, then the pack's rules exist and show their results), stored queries, retention, proactive resource evaluations (with idempotency tokens), tags, and AWS's error codes and wording",
+   "not_yet": "connectors are always refused (pogi has no Azure AD to check a tenant), a custom rule is never run and a rule is never evaluated on its own, no resource is discovered (so queries and lookups find none), organization packs and rules"
   },
   "connect": {
-   "title": "Beanstalk, EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
+   "title": "EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
    "cloud": "aws",
    "category": "Integration \u0026 workflow",
    "depth": "Core",
    "docker": false,
-   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
-   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing"
+   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), EMR clusters with real state (steps, instance groups and fleets, auto scaling, managed scaling and auto-termination policies, tags, block public access, security configurations, studios and session mappings, notebook executions, sessions) and RunJobFlow, ListClusters and id checks worded as AWS words them (an instance profile that exists, the release label, the instance setup, placement groups and step concurrency), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
+   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing; EMR runs no Hadoop or Spark, so a step only changes state and writes no output, and a studio session mapping does not look the identity up in IAM Identity Center"
   },
   "connectors": {
    "title": "Integration Connectors",
@@ -1635,8 +1635,8 @@
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "RAM sharing with auto-accept in an organization, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (AWS's real default quotas for 283 services, taken from recorded AWS answers, with paging, AWS's errors, increase requests with history, tags on applied quotas, Automatic Management and utilization reports)",
+   "not_yet": "no findings, no request filtering; Service Quotas has no quota lists for services AWS had none recorded for (EC2 has six, from its documentation page), an applied quota is always the default, no request is ever approved, and the utilization report lists no quotas"
   },
   "cosmos": {
    "title": "Cosmos DB (NoSQL)",
@@ -1747,13 +1747,13 @@
    "not_yet": "nothing is connected: the source and destination are not contacted, and a stream never moves data. Discover and the other custom actions answer UNIMPLEMENTED"
   },
   "datasync": {
-   "title": "Transfer Family, DataSync, S3 Tables",
+   "title": "DataSync",
    "cloud": "aws",
    "category": "Storage",
    "depth": "Deep",
    "docker": false,
-   "covered": "a real SFTP server (port 2222) on S3 with key auth and home-directory mappings; DataSync tasks that copy between S3 locations with filters; Iceberg table buckets with real metadata files and version tokens",
-   "not_yet": "FTPS, NFS/SMB transfers, the Iceberg REST catalog"
+   "covered": "DataSync tasks that copy between S3 locations with filters",
+   "not_yet": "NFS/SMB transfers"
   },
   "datazone": {
    "title": "DataZone",
@@ -1779,8 +1779,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "RAM sharing with auto-accept in an organization, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (AWS's real default quotas for 283 services, taken from recorded AWS answers, with paging, AWS's errors, increase requests with history, tags on applied quotas, Automatic Management and utilization reports)",
+   "not_yet": "no findings, no request filtering; Service Quotas has no quota lists for services AWS had none recorded for (EC2 has six, from its documentation page), an applied quota is always the default, no request is ever approved, and the utilization report lists no quotas"
   },
   "developerconnect": {
    "title": "Developer Connect",
@@ -1828,13 +1828,13 @@
    "not_yet": "nothing is inspected: `content:inspect`, `deidentify`, `reidentify` and `redact` and discovery or inspection jobs are not run, and a template's detectors are not checked"
   },
   "dms": {
-   "title": "Beanstalk, EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
+   "title": "EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
    "cloud": "aws",
    "category": "Databases",
    "depth": "Core",
    "docker": false,
-   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
-   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing"
+   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), EMR clusters with real state (steps, instance groups and fleets, auto scaling, managed scaling and auto-termination policies, tags, block public access, security configurations, studios and session mappings, notebook executions, sessions) and RunJobFlow, ListClusters and id checks worded as AWS words them (an instance profile that exists, the release label, the instance setup, placement groups and step concurrency), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
+   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing; EMR runs no Hadoop or Spark, so a step only changes state and writes no output, and a studio session mapping does not look the identity up in IAM Identity Center"
   },
   "dns": {
    "title": "Cloud DNS",
@@ -1887,8 +1887,8 @@
    "category": "Databases",
    "depth": "Deep",
    "docker": false,
-   "covered": "every expression type, global and local secondary indexes (global index keys with up to four HASH and four RANGE attributes), Query/Scan with paging, PartiQL (`ExecuteStatement`, `BatchExecuteStatement`, `ExecuteTransaction`: SELECT, INSERT, UPDATE, DELETE, parameters, `NextToken` paging, `RETURNING`), transactions, batches, TTL, streams with Lambda triggers, exact numbers, on-demand backups and restore (also to a point in time, from the current items), global table replicas that copy writes between regions",
-   "not_yet": "import/export; PartiQL has no aggregate functions, joins or aliases, and `IS NULL` also matches a missing attribute (as in the PartiQL standard); redundant parentheses in an expression are accepted (AWS refuses some)"
+   "covered": "every expression type, global and local secondary indexes (global index keys with up to four HASH and four RANGE attributes), Query/Scan with paging, PartiQL (`ExecuteStatement`, `BatchExecuteStatement`, `ExecuteTransaction`: SELECT, INSERT, UPDATE, DELETE, parameters, `NextToken` paging, `RETURNING`), transactions, batches, TTL, streams with Lambda triggers, exact numbers, on-demand backups and restore (also to a point in time, from the current items), global table replicas that copy writes between regions, resource policies, Kinesis streaming destinations, export to S3 and import from S3, Contributor Insights settings",
+   "not_yet": "bulk operations and vector indexes; PartiQL has no aggregate functions, joins or aliases, and `IS NULL` also matches a missing attribute (as in the PartiQL standard); redundant parentheses in an expression are accepted (AWS refuses some)"
   },
   "ec2": {
    "title": "EC2 transit gateways, flow logs, hosts and images",
@@ -1896,8 +1896,8 @@
    "category": "Compute \u0026 containers",
    "depth": "Core",
    "docker": true,
-   "covered": "transit gateways with VPC and peering attachments (peerings wait for accept) and the default route table links Terraform reads, flow logs with their `LogFormat`, dedicated hosts, EBS encryption by default (applied to new and root volumes), `CreateImage` (a docker commit of the instance container) and `DeregisterImage`, IAM instance profile associations, `AssociateVpcCidrBlock` (extra blocks take subnets), `DescribeInstanceTypeOfferings`",
-   "not_yet": "flow logs write no records, instances do not run on dedicated hosts, transit gateway route tables and routes, created images keep no snapshots (pogi has no EBS snapshots), IPv6 CIDR blocks on VPCs"
+   "covered": "transit gateways with VPC and peering attachments (peerings wait for accept) and the default route table links Terraform reads, flow logs with their `LogFormat`, dedicated hosts, EBS encryption by default (applied to new and root volumes), `CreateImage` (a docker commit of the instance container) and `DeregisterImage`, IAM instance profile associations, `AssociateVpcCidrBlock` (extra blocks take subnets), `DescribeInstanceTypeOfferings`, network interfaces (create, attach, detach, extra addresses), security group rules by id, EBS snapshots (create, copy, share, locks, and volumes made from them), `RegisterImage` and AMI settings (launch permissions, deprecation, deregistration protection), VPC peering within one account, VPC endpoint services from a fixed catalog",
+   "not_yet": "flow logs write no records, instances do not run on dedicated hosts, transit gateway route tables and routes, `CreateImage` makes no snapshots, IPv6 CIDR blocks on VPCs, VPC peering across accounts, IPAM, route servers, capacity reservations, VPN and customer gateways"
   },
   "ecr": {
    "title": "ECR",
@@ -1905,8 +1905,8 @@
    "category": "Developer tools",
    "depth": "Deep",
    "docker": true,
-   "covered": "repositories and the image APIs on a real OCI registry: `docker login`/`push`/`pull` at `localhost:4510` (a forwarding container on Docker Desktop, OrbStack and Colima), layer-upload APIs, lifecycle policies, canned scans; `\u003caccount\u003e.dkr.ecr.\u003cregion\u003e.amazonaws.com/…` images pull from it",
-   "not_yet": "one registry host for all accounts, blob garbage collection"
+   "covered": "repositories and the image APIs on a real OCI registry: `docker login`/`push`/`pull` at `localhost:4510` (a forwarding container on Docker Desktop, OrbStack and Colima), layer-upload APIs, lifecycle policies and their previews, canned scans, repository and registry policies, signing configuration, pull-time-update exclusions, registry scanning and replication settings, pull-through cache rules, repository creation templates, account settings, ECR-style input errors; `\u003caccount\u003e.dkr.ecr.\u003cregion\u003e.amazonaws.com/…` images pull from it",
+   "not_yet": "one registry host for all accounts, blob garbage collection, pull-through caches and replication only store rules (nothing is copied)"
   },
   "ecs": {
    "title": "ECS",
@@ -1914,8 +1914,8 @@
    "category": "Compute \u0026 containers",
    "depth": "Deep",
    "docker": true,
-   "covered": "clusters, capacity providers, task definitions, tasks as containers (awsvpc via a shared network namespace, secrets from SSM/Secrets Manager, task-role credentials and metadata endpoints, awslogs to CloudWatch Logs, task volumes: host paths, shared Docker volumes and volumesFrom), services that keep their desired count, rolling deployments with `aws.ecs` events on the default bus, task sets for services on the CODE_DEPLOY controller (a PRIMARY one from the start; create, describe, scale, switch the primary, delete), the deployment circuit breaker (a deployment whose tasks keep failing to start FAILS, with optional rollback), ALB registration",
-   "not_yet": "CPU shares, task sets for the EXTERNAL controller, ECS Exec, EFS and FSx volumes"
+   "covered": "clusters, capacity providers, task definitions, tasks as containers (awsvpc via a shared network namespace, secrets from SSM/Secrets Manager, task-role credentials and metadata endpoints, awslogs to CloudWatch Logs, task volumes: host paths, shared Docker volumes and volumesFrom), services that keep their desired count, rolling deployments with `aws.ecs` events on the default bus, task sets for services on the CODE_DEPLOY controller (a PRIMARY one from the start; create, describe, scale, switch the primary, delete), the deployment circuit breaker (a deployment whose tasks keep failing to start FAILS, with optional rollback), ALB registration; task protection, container instance attributes, daemons and service revisions as records, with AWS's error codes and wording for bad input",
+   "not_yet": "CPU shares, ECS Exec, EFS and FSx volumes, Express Gateway services and gateways (refused with an error), stopping or continuing a service deployment (nothing ever waits), an EC2 task needs no container instance"
   },
   "edgecontainer": {
    "title": "Google Distributed Cloud",
@@ -1941,8 +1941,8 @@
    "category": "Compute \u0026 containers",
    "depth": "Core",
    "docker": true,
-   "covered": "clusters as k3s containers: `aws eks update-kubeconfig` and `kubectl` work, with EKS-style token authentication and access entries; node groups, Fargate profiles, add-ons and pod identity as metadata",
-   "not_yet": "node groups add no nodes, version upgrades, a cluster endpoint other machines can reach (it is always `https://127.0.0.1:\u003cport\u003e`; pogi publishes container ports on loopback only)"
+   "covered": "clusters as k3s containers: `aws eks update-kubeconfig` and `kubectl` work, with EKS-style token authentication and access entries; node groups, Fargate profiles, add-ons (from the AWS catalog, with configuration checks) and pod identity as metadata; connected clusters (`RegisterCluster`), certificate authority rotation, capabilities, insights, EKS Anywhere subscriptions, version catalog, update history and cancelling a rollback, with EKS's error codes and wording",
+   "not_yet": "node groups add no nodes, version upgrades that change the running k3s, a cluster endpoint other machines can reach (it is always `https://127.0.0.1:\u003cport\u003e`; pogi publishes container ports on loopback only)"
   },
   "elasticache": {
    "title": "RDS / ElastiCache",
@@ -1950,17 +1950,17 @@
    "category": "Databases",
    "depth": "Core",
    "docker": true,
-   "covered": "instances, clusters, subnet and parameter groups; real Postgres, MySQL, MariaDB, Redis, Valkey and Memcached containers with Docker",
-   "not_yet": "snapshot restore, read replicas, parameters applied to engines"
+   "covered": "instances, clusters, subnet and parameter groups; real Postgres, MySQL, MariaDB, Redis, Valkey and Memcached containers with Docker; option groups, DB security groups, event subscriptions and events, IAM roles on instances and clusters, custom cluster endpoints, global clusters, cluster failover, start and stop, read replicas (an empty separate server, not a follower), RDS Proxy control plane (proxies, target groups, targets, endpoints), snapshot exports to S3 (the two summary files only), parameter group and cluster snapshot copies, and RDS's own checks before it accepts a call; ElastiCache control plane: clusters, replication groups (replica counts, shards, test failover), serverless caches, snapshots, parameter groups with the engine defaults, subnet groups, engine versions, reserved nodes, service updates, global datastores (primary only) and tags, with AWS's own checks and wording",
+   "not_yet": "snapshot restore, parameters applied to engines, export data files (Parquet), replicas that follow their source, DB log files, automated backups, blue/green deployments, shard groups, tenant databases, integrations, capacity reservations, ElastiCache events, snapshot data, secondary regions of global datastores"
   },
   "elasticbeanstalk": {
-   "title": "Beanstalk, EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
+   "title": "Elastic Beanstalk",
    "cloud": "aws",
    "category": "Compute \u0026 containers",
    "depth": "Core",
    "docker": false,
-   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
-   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing"
+   "covered": "applications (with their lifecycle rules, tags and events), versions (UNPROCESSED, or processed from the S3 bundle: PROCESSED, or FAILED for a bad zip or bad .ebextensions YAML), configuration templates and option settings checked against an option catalog (types, ranges, allowed values, MinSize against MaxSize), the platform catalog (branches, versions, solution stacks, filters and paging), custom platform versions from an S3 bundle (quota of 50, tags), environments that go Launching to Ready (inheriting a template, refused while Launching, updates merge option settings), operations roles, managed actions (scheduled, applied, in the history), CNAME swaps, the account's storage bucket and quotas, and AWS's error codes and wording",
+   "not_yet": "nothing runs: no application, instance, load balancer or log is created, so environment info is always empty, instance health is empty and health stays Green (a launch that needs a container engine is not tried); the option catalog is that of an Amazon Linux 2023 Python platform for every platform; ComposeEnvironments creates nothing (AWS withdrew it); IAM PassRole is not enforced; calls AWS answers with members the bundled model lacks (OptionSettingDetails, TemplateUrl, Alerts) are answered without them"
   },
   "elb": {
    "title": "Elastic Load Balancing",
@@ -1977,26 +1977,26 @@
    "category": "Networking",
    "depth": "Deep",
    "docker": true,
-   "covered": "ALB/NLB/GWLB control plane; ALBs answer at `http://\u003cdns-name\u003e:7644` (and on their listener port when free) with every rule condition, weighted and sticky forwards, redirects, fixed responses, Lambda targets and health checks; NLBs proxy TCP",
-   "not_yet": "`authenticate-*` actions, UDP, TLS termination on NLBs"
+   "covered": "ALB/NLB/GWLB control plane; ALBs answer at `http://\u003cdns-name\u003e:7644` (and on their listener port when free) with every rule condition, weighted and sticky forwards, redirects, fixed responses, Lambda targets and health checks; NLBs proxy TCP; trust stores with CA bundles and revocation lists read from S3",
+   "not_yet": "`authenticate-*` actions, UDP, TLS termination on NLBs, checking client certificates against a trust store, IPAM pools (`ModifyIpPools` refuses every pool)"
   },
   "emr": {
-   "title": "Beanstalk, EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
+   "title": "EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
    "cloud": "aws",
    "category": "Analytics \u0026 AI",
    "depth": "Core",
    "docker": false,
-   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
-   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing"
+   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), EMR clusters with real state (steps, instance groups and fleets, auto scaling, managed scaling and auto-termination policies, tags, block public access, security configurations, studios and session mappings, notebook executions, sessions) and RunJobFlow, ListClusters and id checks worded as AWS words them (an instance profile that exists, the release label, the instance setup, placement groups and step concurrency), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
+   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing; EMR runs no Hadoop or Spark, so a step only changes state and writes no output, and a studio session mapping does not look the identity up in IAM Identity Center"
   },
   "emr-serverless": {
-   "title": "Beanstalk, EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
+   "title": "EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
    "cloud": "aws",
    "category": "Analytics \u0026 AI",
    "depth": "Core",
    "docker": false,
-   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
-   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing"
+   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), EMR clusters with real state (steps, instance groups and fleets, auto scaling, managed scaling and auto-termination policies, tags, block public access, security configurations, studios and session mappings, notebook executions, sessions) and RunJobFlow, ListClusters and id checks worded as AWS words them (an instance profile that exists, the release label, the instance setup, placement groups and step concurrency), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
+   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing; EMR runs no Hadoop or Spark, so a step only changes state and writes no output, and a studio session mapping does not look the identity up in IAM Identity Center"
   },
   "entra": {
    "title": "Resource Manager, Entra ID, Managed Identity, Graph",
@@ -2050,7 +2050,7 @@
    "depth": "Deep",
    "docker": false,
    "covered": "buses, the full pattern syntax, targets, input transformers, archives and replay, connections and API destinations, schedules (at/rate/cron), Scheduler universal targets (`aws-sdk:\u003cservice\u003e:\u003caction\u003e`)",
-   "not_yet": "EventBridge Pipes; a schedule with no Input delivers `{}` (AWS sends a default notification)"
+   "not_yet": "EventBridge Pipes; partner event sources (creating one is refused, as for an account that is not a partner) and global endpoints (a health check is never found, so CreateEndpoint is always refused); replays finish at once and are cancelled only before they are first read; a schedule with no Input delivers `{}` (AWS sends a default notification)"
   },
   "file": {
    "title": "Filestore",
@@ -2103,8 +2103,8 @@
    "category": "Messaging \u0026 events",
    "depth": "Core",
    "docker": false,
-   "covered": "streams, shards, records, iterators, legacy CBOR, consumers with SubscribeToShard event streams (enhanced fan-out); Firehose buffering into S3",
-   "not_yet": ""
+   "covered": "streams (provisioned and on-demand, with record size, distribution strategy and warm throughput settings), shards (split, merge, UpdateShardCount, parent and child shards), records, iterators, per-shard write and read limits on provisioned streams, retention, encryption (the key is checked against KMS), tags, resource policies, legacy CBOR, consumers with SubscribeToShard event streams (enhanced fan-out, one subscription per consumer and shard), channels (configuration only), account settings; Firehose delivery streams (Direct PUT and Kinesis sources) with buffering into S3 or an HTTP endpoint, the CREATING and DELETING states, validation and AWS's error wording, role trust checks, version ids on UpdateDestination, tags, encryption, defaults in DescribeDeliveryStream",
+   "not_yet": "Kinesis channels keep their configuration but deliver nothing to S3 or S3 Tables, and CreateChannel does not check the role's trust policy or the KMS key policy; streams are ACTIVE at once after CreateStream (AWS shows CREATING first); IAM permissions on SubscribeToShard are not checked; Firehose delivers only to S3 and HTTP endpoints (Redshift, OpenSearch, Splunk, Snowflake and Iceberg are stored and described, and their records are dropped), does not run Lambda transforms, record format conversion or dynamic partitioning, and a plain http:// endpoint is accepted when it is on this machine"
   },
   "firestore": {
    "title": "Firestore (Native)",
@@ -2229,8 +2229,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": true,
-   "covered": "Data Catalog databases, tables, partitions, crawlers (CSV/JSON schema inference), the Schema Registry (registries, schemas, versions that ignore custom Avro attributes, version metadata); Athena workgroups, named queries, prepared statements, DDL into Glue, and SELECTs run on DuckDB over the tables' S3 data, with results written to S3",
-   "not_yet": "data is copied per query, no CTAS/INSERT/views, Parquet crawling"
+   "covered": "Data Catalog databases, tables (with versions and partition indexes), partitions, connections, functions, triggers, crawlers (CSV/JSON schema inference), job definitions and their runs as records, data quality rulesets and their runs, batch gets, resource policies, the rest of the Glue API stored and read back from its model, the Schema Registry (registries, schemas, versions that ignore custom Avro attributes, version metadata); Athena workgroups, named queries, prepared statements (with batch gets), capacity reservations (create, update, cancel, delete, workgroup assignments; they settle after two seconds), engine versions, DDL into Glue, and SELECTs run on DuckDB over the tables' S3 data, with results written to S3",
+   "not_yet": "Glue job runs don't execute Spark; TestConnection and the entity calls don't reach real data sources; Athena copies data per query, no CTAS/INSERT/views, no Parquet crawling"
   },
   "grafana": {
    "title": "Amazon Managed Grafana",
@@ -2283,7 +2283,7 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "users, groups, roles, managed and inline policies, keys, instance profiles, OIDC/SAML providers, policy simulation, SSH public keys, service last-accessed reports, and **enforcement** (`--iam soft/strict`) of identity policies, permissions boundaries, session policies, role trust policies, service control policies (a member account's root too), and the resource policies of S3, SQS, SNS, KMS, Lambda and Secrets Manager, with both sides needed across accounts",
+   "covered": "users, groups, roles, managed and inline policies, keys, instance profiles, OIDC/SAML providers, policy simulation, SSH public keys, virtual MFA devices (the QR image is a placeholder, not scannable; use the base32 seed), service-specific credentials, signing certificates, account properties, credential reports, service last-accessed reports, and **enforcement** (`--iam soft/strict`) of identity policies, permissions boundaries, session policies, role trust policies, service control policies (a member account's root too), and the resource policies of S3, SQS, SNS, KMS, Lambda and Secrets Manager, with both sides needed across accounts",
    "not_yet": "resource-based policies of other services (EventBridge buses, ECR and the like) are not checked and cross-account calls to them are not refused, credential reports"
   },
   "iamcredentials": {
@@ -2337,8 +2337,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "RAM sharing with auto-accept in an organization, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (AWS's real default quotas for 283 services, taken from recorded AWS answers, with paging, AWS's errors, increase requests with history, tags on applied quotas, Automatic Management and utilization reports)",
+   "not_yet": "no findings, no request filtering; Service Quotas has no quota lists for services AWS had none recorded for (EC2 has six, from its documentation page), an applied quota is always the default, no request is ever approved, and the utilization report lists no quotas"
   },
   "integrations": {
    "title": "Application Integration",
@@ -2355,8 +2355,8 @@
    "category": "Messaging \u0026 events",
    "depth": "Core",
    "docker": false,
-   "covered": "things, groups, certificates, policies; an MQTT broker (TCP 1883 and WebSocket `/mqtt`), device shadows (classic and named), rules (SQL subset) to SQS, SNS, Lambda, DynamoDB, Kinesis, S3 and republish; the iotdata API",
-   "not_yet": "TLS client certificates, other rule actions"
+   "covered": "things, groups, certificates, policies; an MQTT broker (TCP 1883 and WebSocket `/mqtt`), device shadows (classic and named), rules (SQL subset) to SQS, SNS, Lambda, DynamoDB, Kinesis, S3 and republish; certificate transfer and CA certificates; audit, mitigation, authorizer, billing group, role alias, package, stream, domain configuration, fleet indexing and fleet metric records; the iotdata API",
+   "not_yet": "TLS client certificates, other rule actions, jobs, commands, provisioning templates, thing registration tasks, search and statistics"
   },
   "iotdata": {
    "title": "IoT Core",
@@ -2364,8 +2364,8 @@
    "category": "Messaging \u0026 events",
    "depth": "Core",
    "docker": false,
-   "covered": "things, groups, certificates, policies; an MQTT broker (TCP 1883 and WebSocket `/mqtt`), device shadows (classic and named), rules (SQL subset) to SQS, SNS, Lambda, DynamoDB, Kinesis, S3 and republish; the iotdata API",
-   "not_yet": "TLS client certificates, other rule actions"
+   "covered": "things, groups, certificates, policies; an MQTT broker (TCP 1883 and WebSocket `/mqtt`), device shadows (classic and named), rules (SQL subset) to SQS, SNS, Lambda, DynamoDB, Kinesis, S3 and republish; certificate transfer and CA certificates; audit, mitigation, authorizer, billing group, role alias, package, stream, domain configuration, fleet indexing and fleet metric records; the iotdata API",
+   "not_yet": "TLS client certificates, other rule actions, jobs, commands, provisioning templates, thing registration tasks, search and statistics"
   },
   "ivs": {
    "title": "IVS",
@@ -2382,8 +2382,8 @@
    "category": "Messaging \u0026 events",
    "depth": "Core",
    "docker": true,
-   "covered": "provisioned and serverless clusters on Redpanda, bootstrap brokers for host and container clients, configurations and revisions, cluster operations",
-   "not_yet": "updates change metadata only, TLS/SCRAM/IAM listeners point at the plaintext one"
+   "covered": "provisioned and serverless clusters on Redpanda (CREATING, then ACTIVE), bootstrap brokers for host and container clients, configurations and revisions, cluster operations (V1 and V2), updates of storage, broker count and type, connectivity, monitoring, security and rebalancing, broker reboot, cluster policies, SCRAM secret association, client VPC connections, replicators, Kafka versions and AWS's error codes and wording",
+   "not_yet": "updates change metadata only, TLS/SCRAM/IAM listeners point at the plaintext one; topics and channels are not built; replicators do not copy data; cluster policies are stored but not enforced"
   },
   "keyspaces": {
    "title": "Keyspaces",
@@ -2409,17 +2409,17 @@
    "category": "Messaging \u0026 events",
    "depth": "Core",
    "docker": false,
-   "covered": "streams, shards, records, iterators, legacy CBOR, consumers with SubscribeToShard event streams (enhanced fan-out); Firehose buffering into S3",
-   "not_yet": ""
+   "covered": "streams (provisioned and on-demand, with record size, distribution strategy and warm throughput settings), shards (split, merge, UpdateShardCount, parent and child shards), records, iterators, per-shard write and read limits on provisioned streams, retention, encryption (the key is checked against KMS), tags, resource policies, legacy CBOR, consumers with SubscribeToShard event streams (enhanced fan-out, one subscription per consumer and shard), channels (configuration only), account settings; Firehose delivery streams (Direct PUT and Kinesis sources) with buffering into S3 or an HTTP endpoint, the CREATING and DELETING states, validation and AWS's error wording, role trust checks, version ids on UpdateDestination, tags, encryption, defaults in DescribeDeliveryStream",
+   "not_yet": "Kinesis channels keep their configuration but deliver nothing to S3 or S3 Tables, and CreateChannel does not check the role's trust policy or the KMS key policy; streams are ACTIVE at once after CreateStream (AWS shows CREATING first); IAM permissions on SubscribeToShard are not checked; Firehose delivers only to S3 and HTTP endpoints (Redshift, OpenSearch, Splunk, Snowflake and Iceberg are stored and described, and their records are dropped), does not run Lambda transforms, record format conversion or dynamic partitioning, and a plain http:// endpoint is accepted when it is on this machine"
   },
   "kinesisanalyticsv2": {
-   "title": "Beanstalk, EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
+   "title": "EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
    "cloud": "aws",
    "category": "Analytics \u0026 AI",
    "depth": "Core",
    "docker": false,
-   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
-   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing"
+   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), EMR clusters with real state (steps, instance groups and fleets, auto scaling, managed scaling and auto-termination policies, tags, block public access, security configurations, studios and session mappings, notebook executions, sessions) and RunJobFlow, ListClusters and id checks worded as AWS words them (an instance profile that exists, the release label, the instance setup, placement groups and step concurrency), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
+   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing; EMR runs no Hadoop or Spark, so a step only changes state and writes no output, and a studio session mapping does not look the identity up in IAM Identity Center"
   },
   "kinesisvideo": {
    "title": "Kinesis Video Streams",
@@ -2436,17 +2436,17 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "symmetric, RSA, ECC (including secp256k1 and Ed25519), ML-DSA and HMAC keys, aliases, encrypt/decrypt with context, data keys, sign/verify, MAC, rotation",
-   "not_yet": "grants, imported key material, multi-region keys"
+   "covered": "symmetric, RSA, ECC (including secp256k1 and Ed25519), ML-DSA, ML-KEM (768 and 1024) and HMAC keys, aliases, encrypt/decrypt with context, data keys, sign/verify, MAC, ECDH key agreement, encapsulate/decapsulate, imported key material (RSA-wrapped, real unwrapping), grants (create, list, retire, revoke; stored and listed, not yet enforced), DryRun, key last usage, rotation, multi-Region keys (ReplicateKey and UpdatePrimaryRegion; replicas share the key ID and key material)",
+   "not_yet": "enforcing grants as permissions, custom key stores, ML-KEM-512"
   },
   "lakeformation": {
-   "title": "Beanstalk, EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
+   "title": "EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
    "cloud": "aws",
    "category": "Analytics \u0026 AI",
    "depth": "Core",
    "docker": false,
-   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
-   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing"
+   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), EMR clusters with real state (steps, instance groups and fleets, auto scaling, managed scaling and auto-termination policies, tags, block public access, security configurations, studios and session mappings, notebook executions, sessions) and RunJobFlow, ListClusters and id checks worded as AWS words them (an instance profile that exists, the release label, the instance setup, placement groups and step concurrency), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
+   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing; EMR runs no Hadoop or Spark, so a step only changes state and writes no output, and a studio session mapping does not look the identity up in IAM Identity Center"
   },
   "lambda": {
    "title": "Lambda",
@@ -2485,13 +2485,13 @@
    "not_yet": "nothing is billed or counted: instances, products, usage queries and the activation calls are not served"
   },
   "lightsail": {
-   "title": "Beanstalk, EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
+   "title": "EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
    "cloud": "aws",
    "category": "Compute \u0026 containers",
    "depth": "Core",
    "docker": false,
-   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
-   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing"
+   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), EMR clusters with real state (steps, instance groups and fleets, auto scaling, managed scaling and auto-termination policies, tags, block public access, security configurations, studios and session mappings, notebook executions, sessions) and RunJobFlow, ListClusters and id checks worded as AWS words them (an instance profile that exists, the release label, the instance setup, placement groups and step concurrency), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
+   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing; EMR runs no Hadoop or Spark, so a step only changes state and writes no output, and a studio session mapping does not look the identity up in IAM Identity Center"
   },
   "location": {
    "title": "Location",
@@ -2517,8 +2517,8 @@
    "category": "Observability",
    "depth": "Core",
    "docker": false,
-   "covered": "groups, streams, events, filter patterns, subscriptions, metric filters that publish to CloudWatch (a numeric or JSON `$.field` value, `defaultValue`, dimensions, unit; alarms on them fire), retention, Lambda logs, Insights (`fields/filter/sort/limit`)",
-   "not_yet": "Insights `stats/parse`; metric filters read JSON fields only (not space-delimited `$name`), and `defaultValue` is published per batch of ingested events, not per minute"
+   "covered": "groups, streams, events, filter patterns, subscriptions, metric filters that publish to CloudWatch (a numeric or JSON `$.field` value, `defaultValue`, dimensions, unit; alarms on them fire), retention, Lambda logs, Insights (`fields/filter/sort/limit/dedup/display/parse/stats/unnest/lookup`)",
+   "not_yet": "Insights `pattern`, `anomaly`, SQL and PPL; metric filters read JSON fields only (not space-delimited `$name`), and `defaultValue` is published per batch of ingested events, not per minute"
   },
   "looker": {
    "title": "Looker",
@@ -2544,8 +2544,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "RAM sharing with auto-accept in an organization, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (AWS's real default quotas for 283 services, taken from recorded AWS answers, with paging, AWS's errors, increase requests with history, tags on applied quotas, Automatic Management and utilization reports)",
+   "not_yet": "no findings, no request filtering; Service Quotas has no quota lists for services AWS had none recorded for (EC2 has six, from its documentation page), an applied quota is always the default, no request is ever approved, and the utilization report lists no quotas"
   },
   "managedidentities": {
    "title": "Managed Microsoft AD",
@@ -2625,7 +2625,7 @@
    "category": "Databases",
    "depth": "Core",
    "docker": true,
-   "covered": "users, user groups and ACLs applied to Redis/Valkey with `ACL SETUSER`; IAM authentication tokens through a RESP proxy; MemoryDB clusters on Valkey",
+   "covered": "users, user groups and ACLs applied to Redis/Valkey with `ACL SETUSER`; IAM authentication tokens through a RESP proxy; ElastiCache users and user groups with AWS's checks and error wording; MemoryDB clusters on Valkey",
    "not_yet": "MemoryDB IAM sign-in, TLS"
   },
   "memorystore": {
@@ -2683,13 +2683,13 @@
    "not_yet": "configuration data is not applied, no TLS endpoints"
   },
   "mwaa": {
-   "title": "Beanstalk, EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
+   "title": "EMR, MWAA, Flink, Lightsail, DMS, Lake Formation, Connect",
    "cloud": "aws",
    "category": "Integration \u0026 workflow",
    "depth": "Core",
    "docker": false,
-   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
-   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing"
+   "covered": "lifecycles that settle (Launching → Ready, STARTING → WAITING, ...), EMR clusters with real state (steps, instance groups and fleets, auto scaling, managed scaling and auto-termination policies, tags, block public access, security configurations, studios and session mappings, notebook executions, sessions) and RunJobFlow, ListClusters and id checks worded as AWS words them (an instance profile that exists, the release label, the instance setup, placement groups and step concurrency), Lake Formation permissions and LF-tags; with Docker, MWAA runs the official apache/airflow image (standalone, DAGs synced from the S3 path, configuration options, requirements.txt, plugins zip and startup script applied, UpdateEnvironment runs it again with the new settings) behind the web server host and the Airflow CLI endpoint, and Managed Flink runs the application's JAR from S3 on a real apache/flink cluster with the runtime properties, AWS credentials and the pogi endpoint (the application is READY again when its job ends by itself); with saved state, Flink applications that were RUNNING and MWAA environments that were up start again after a pogi restart",
+   "not_yet": "without Docker nothing runs (statuses only; the CLI endpoint says so); older Flink versions run under emulation on Apple Silicon (only 1.20 has an arm64 image); the Airflow web UI has no login; installing requirements needs internet access in the container; the requirements.txt object version is not used (the latest object is read); the other services here run nothing; EMR runs no Hadoop or Spark, so a step only changes state and writes no output, and a studio session mapping does not look the identity up in IAM Identity Center"
   },
   "netapp": {
    "title": "NetApp Volumes",
@@ -2706,8 +2706,8 @@
    "category": "Networking",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "RAM sharing with auto-accept in an organization, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (AWS's real default quotas for 283 services, taken from recorded AWS answers, with paging, AWS's errors, increase requests with history, tags on applied quotas, Automatic Management and utilization reports)",
+   "not_yet": "no findings, no request filtering; Service Quotas has no quota lists for services AWS had none recorded for (EC2 has six, from its documentation page), an applied quota is always the default, no request is ever approved, and the utilization report lists no quotas"
   },
   "networkconnectivity": {
    "title": "Network Connectivity Center",
@@ -2787,8 +2787,8 @@
    "category": "Databases",
    "depth": "Core",
    "docker": true,
-   "covered": "OpenSearch and legacy Elasticsearch domains in containers, reached at `\u003cdomain\u003e.\u003cregion\u003e.opensearch.localhost:7644` with SigV4 stripped; config, versions, tags",
-   "not_yet": "upgrades, access policies, multi-node clusters"
+   "covered": "OpenSearch and legacy Elasticsearch domains in containers, reached at `\u003cdomain\u003e.\u003cregion\u003e.opensearch.localhost:7644` with SigV4 stripped; config, versions and upgrade paths, tags, create checks for volumes, IOPS, throughput and zones; applications with their default setting and capabilities; reserved instance offerings (a small catalog of pogi's own) and purchases; VPC endpoints on EC2 subnets; application migrations (recorded, not run); every other operation in the model answers with stored state",
+   "not_yet": "upgrades, access policies, multi-node clusters, insights (always none), packages, instance type limits and details, AWS's real reserved instance catalog"
   },
   "operations": {
    "title": "Long-running operations",
@@ -2949,8 +2949,8 @@
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "RAM sharing with auto-accept in an organization, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (AWS's real default quotas for 283 services, taken from recorded AWS answers, with paging, AWS's errors, increase requests with history, tags on applied quotas, Automatic Management and utilization reports)",
+   "not_yet": "no findings, no request filtering; Service Quotas has no quota lists for services AWS had none recorded for (EC2 has six, from its documentation page), an applied quota is always the default, no request is ever approved, and the utilization report lists no quotas"
   },
   "rds": {
    "title": "RDS / ElastiCache",
@@ -2958,8 +2958,8 @@
    "category": "Databases",
    "depth": "Core",
    "docker": true,
-   "covered": "instances, clusters, subnet and parameter groups; real Postgres, MySQL, MariaDB, Redis, Valkey and Memcached containers with Docker",
-   "not_yet": "snapshot restore, read replicas, parameters applied to engines"
+   "covered": "instances, clusters, subnet and parameter groups; real Postgres, MySQL, MariaDB, Redis, Valkey and Memcached containers with Docker; option groups, DB security groups, event subscriptions and events, IAM roles on instances and clusters, custom cluster endpoints, global clusters, cluster failover, start and stop, read replicas (an empty separate server, not a follower), RDS Proxy control plane (proxies, target groups, targets, endpoints), snapshot exports to S3 (the two summary files only), parameter group and cluster snapshot copies, and RDS's own checks before it accepts a call; ElastiCache control plane: clusters, replication groups (replica counts, shards, test failover), serverless caches, snapshots, parameter groups with the engine defaults, subnet groups, engine versions, reserved nodes, service updates, global datastores (primary only) and tags, with AWS's own checks and wording",
+   "not_yet": "snapshot restore, parameters applied to engines, export data files (Parquet), replicas that follow their source, DB log files, automated backups, blue/green deployments, shard groups, tenant databases, integrations, capacity reservations, ElastiCache events, snapshot data, secondary regions of global datastores"
   },
   "rds-data": {
    "title": "RDS extras",
@@ -2994,8 +2994,8 @@
    "category": "Databases",
    "depth": "Core",
    "docker": true,
-   "covered": "clusters and serverless workgroups on Postgres, the Data API (asynchronous statements, typed results, batches, catalog listing) with Redshift DDL clauses rewritten, temporary credentials that really log in; snapshot copy settings, copy grants and snapshot schedules as settings (nothing is copied or taken on a schedule)",
-   "not_yet": "parameters not applied, snapshots as metadata"
+   "covered": "clusters and serverless workgroups on Postgres, the Data API (asynchronous statements, typed results, batches, catalog listing) with Redshift DDL clauses rewritten, temporary credentials that really log in; snapshot copy settings, copy grants and snapshot schedules as settings (nothing is copied or taken on a schedule); Redshift API errors and wording as AWS gives them, and the catalogs (orderable options, versions, tracks, event categories, default parameters, reserved node offerings); usage limits, scheduled actions, event subscriptions, endpoint access, partners, resource policies, HSM objects and authentication profiles as settings",
+   "not_yet": "parameters not applied, snapshots as metadata, restoring a single table, data shares, zero-ETL integrations and IAM Identity Center applications (they answer with the AWS error for a missing resource)"
   },
   "redshift-data": {
    "title": "Redshift + Data API + Serverless",
@@ -3003,8 +3003,8 @@
    "category": "Databases",
    "depth": "Core",
    "docker": true,
-   "covered": "clusters and serverless workgroups on Postgres, the Data API (asynchronous statements, typed results, batches, catalog listing) with Redshift DDL clauses rewritten, temporary credentials that really log in; snapshot copy settings, copy grants and snapshot schedules as settings (nothing is copied or taken on a schedule)",
-   "not_yet": "parameters not applied, snapshots as metadata"
+   "covered": "clusters and serverless workgroups on Postgres, the Data API (asynchronous statements, typed results, batches, catalog listing) with Redshift DDL clauses rewritten, temporary credentials that really log in; snapshot copy settings, copy grants and snapshot schedules as settings (nothing is copied or taken on a schedule); Redshift API errors and wording as AWS gives them, and the catalogs (orderable options, versions, tracks, event categories, default parameters, reserved node offerings); usage limits, scheduled actions, event subscriptions, endpoint access, partners, resource policies, HSM objects and authentication profiles as settings",
+   "not_yet": "parameters not applied, snapshots as metadata, restoring a single table, data shares, zero-ETL integrations and IAM Identity Center applications (they answer with the AWS error for a missing resource)"
   },
   "redshift-serverless": {
    "title": "Redshift + Data API + Serverless",
@@ -3012,8 +3012,8 @@
    "category": "Databases",
    "depth": "Core",
    "docker": true,
-   "covered": "clusters and serverless workgroups on Postgres, the Data API (asynchronous statements, typed results, batches, catalog listing) with Redshift DDL clauses rewritten, temporary credentials that really log in; snapshot copy settings, copy grants and snapshot schedules as settings (nothing is copied or taken on a schedule)",
-   "not_yet": "parameters not applied, snapshots as metadata"
+   "covered": "clusters and serverless workgroups on Postgres, the Data API (asynchronous statements, typed results, batches, catalog listing) with Redshift DDL clauses rewritten, temporary credentials that really log in; snapshot copy settings, copy grants and snapshot schedules as settings (nothing is copied or taken on a schedule); Redshift API errors and wording as AWS gives them, and the catalogs (orderable options, versions, tracks, event categories, default parameters, reserved node offerings); usage limits, scheduled actions, event subscriptions, endpoint access, partners, resource policies, HSM objects and authentication profiles as settings",
+   "not_yet": "parameters not applied, snapshots as metadata, restoring a single table, data shares, zero-ETL integrations and IAM Identity Center applications (they answer with the AWS error for a missing resource)"
   },
   "rekognition": {
    "title": "Bedrock and the AI services",
@@ -3021,8 +3021,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "resiliencehub": {
    "title": "Resilience Hub",
@@ -3120,17 +3120,17 @@
    "category": "Storage",
    "depth": "Deep",
    "docker": false,
-   "covered": "buckets, objects, versioning, multipart, copy, tagging, ranges, conditional writes, presigned URLs and POST uploads, CORS, every Terraform `GetBucket*`, checksums (CRC32, CRC32C, CRC64NVME, SHA) and aws-chunked uploads, notifications to SQS, SNS, Lambda and EventBridge, bucket policies in enforcement (Allow and Deny, same and cross account, copy sources) and for anonymous callers, lifecycle rules applied by a sweep (current and noncurrent expiry, expired delete markers, aborted uploads, `x-amz-expiration`), Object Lock retention, legal hold and default retention enforced on delete and overwrite, static website hosting on `\u003cbucket\u003e.s3-website.localhost` (index and error documents)",
-   "not_yet": "stored replication settings are not acted on; lifecycle transitions are ignored; website routing rules are not applied; S3 Select; uploads over 10 MiB are refused unless `--max-upload-mb` is raised, because object bodies are held in memory (also in persistent mode)"
+   "covered": "buckets, objects, versioning, multipart, copy, tagging, ranges, conditional writes, presigned URLs and POST uploads, CORS, every Terraform `GetBucket*`, checksums (CRC32, CRC32C, CRC64NVME, SHA) and aws-chunked uploads, notifications to SQS, SNS, Lambda and EventBridge, bucket policies in enforcement (Allow and Deny, same and cross account, copy sources) and for anonymous callers, lifecycle rules applied by a sweep (current and noncurrent expiry, expired delete markers, aborted uploads, `x-amz-expiration`), Object Lock retention, legal hold and default retention enforced on delete and overwrite, static website hosting on `\u003cbucket\u003e.s3-website.localhost` (index and error documents), default encryption (new objects are SSE-S3, or take the bucket's SSE-KMS default, as on AWS), directory buckets with `CreateSession` keys (one bucket, read-only or read-write, 5 minutes) and `ListDirectoryBuckets`, bucket metadata configuration, object annotations, ABAC, bucket policy status, analytics, inventory, metrics and intelligent-tiering configurations by id, and the error codes and messages S3 gives for bad configuration documents",
+   "not_yet": "stored replication settings are not acted on; lifecycle transitions are ignored; website routing rules are not applied; S3 Select; SSE-C keys are accepted but not checked; uploads over 10 MiB are refused unless `--max-upload-mb` is raised, because object bodies are held in memory (also in persistent mode)"
   },
   "s3tables": {
-   "title": "Transfer Family, DataSync, S3 Tables",
+   "title": "S3 Tables",
    "cloud": "aws",
    "category": "Storage",
    "depth": "Deep",
    "docker": false,
-   "covered": "a real SFTP server (port 2222) on S3 with key auth and home-directory mappings; DataSync tasks that copy between S3 locations with filters; Iceberg table buckets with real metadata files and version tokens",
-   "not_yet": "FTPS, NFS/SMB transfers, the Iceberg REST catalog"
+   "covered": "table buckets, namespaces and Iceberg tables with real metadata files in S3 and version tokens that guard updates, renames and deletes; Iceberg REST catalog (config, listings, load, sort-order commits); maintenance configurations and job status; bucket and table encryption, storage class, metrics, replication (a table is copied to the destination bucket), policies (an explicit Deny is enforced) and tags; AWS's error codes and wording; CloudFormation and Cloud Control types",
+   "not_yet": "querying table data (needs a query engine); other Iceberg REST updates; permission checks on the caller's role; record expiration (AWS-managed tables only: customer tables are refused)"
   },
   "s3vectors": {
    "title": "S3 Vectors",
@@ -3147,8 +3147,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "sagemaker-runtime": {
    "title": "Bedrock and the AI services",
@@ -3156,8 +3156,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "scheduler": {
    "title": "EventBridge + Scheduler",
@@ -3166,7 +3166,7 @@
    "depth": "Deep",
    "docker": false,
    "covered": "buses, the full pattern syntax, targets, input transformers, archives and replay, connections and API destinations, schedules (at/rate/cron), Scheduler universal targets (`aws-sdk:\u003cservice\u003e:\u003caction\u003e`)",
-   "not_yet": "EventBridge Pipes; a schedule with no Input delivers `{}` (AWS sends a default notification)"
+   "not_yet": "EventBridge Pipes; partner event sources (creating one is refused, as for an account that is not a partner) and global endpoints (a health check is never found, so CreateEndpoint is always refused); replays finish at once and are cancelled only before they are first read; a schedule with no Input delivers `{}` (AWS sends a default notification)"
   },
   "secretmanager": {
    "title": "Secret Manager",
@@ -3183,8 +3183,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "versions and stages, rotation through Lambda, random passwords, batch get",
-   "not_yet": "replication (metadata only)"
+   "covered": "versions and stages (oldest first, with AWS's 20-label cap), rotation through Lambda (RotateSecret answers at once, the function runs after it; schedules with rate() and cron() and their next date, AWS's rules for rotation rules and the Lambda permission), random passwords, batch get, filters (with negation), replication to other Regions as real replica secrets that follow the primary (and StopReplicationToReplica), resource policies with validation and BlockPublicPolicy, KMS key checks (missing, disabled or pending-deletion keys), tags with AWS's limits, and AWS's error codes and wording for bad input",
+   "not_yet": "rotation that AWS runs without a Lambda (managed rotation), IAM condition keys of Secrets Manager, replica status Failed for other causes than a name clash or a missing key"
   },
   "securesourcemanager": {
    "title": "Secure Source Manager",
@@ -3210,8 +3210,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "RAM sharing with auto-accept in an organization, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (AWS's real default quotas for 283 services, taken from recorded AWS answers, with paging, AWS's errors, increase requests with history, tags on applied quotas, Automatic Management and utilization reports)",
+   "not_yet": "no findings, no request filtering; Service Quotas has no quota lists for services AWS had none recorded for (EC2 has six, from its documentation page), an applied quota is always the default, no request is ever approved, and the utilization report lists no quotas"
   },
   "securitylake": {
    "title": "Security Lake",
@@ -3237,8 +3237,8 @@
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "RAM sharing with auto-accept in an organization, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (AWS's real default quotas for 283 services, taken from recorded AWS answers, with paging, AWS's errors, increase requests with history, tags on applied quotas, Automatic Management and utilization reports)",
+   "not_yet": "no findings, no request filtering; Service Quotas has no quota lists for services AWS had none recorded for (EC2 has six, from its documentation page), an applied quota is always the default, no request is ever approved, and the utilization report lists no quotas"
   },
   "servicebus": {
    "title": "Service Bus",
@@ -3300,8 +3300,8 @@
    "category": "Messaging \u0026 events",
    "depth": "Core",
    "docker": false,
-   "covered": "simple, raw and templated email, identities, outbox at `/_aws/ses` and in the console, configuration sets (v1 and v2) with event destinations to SNS, EventBridge (default bus) and CloudWatch (`AWS/SES`) that get Send, Delivery, Bounce and Complaint events, using the mailbox simulator addresses",
-   "not_yet": "Open, Click and Reject events; Firehose and Pinpoint destinations are stored but get nothing; the sandbox rule that a sender must be verified (any sender is accepted, on purpose)"
+   "covered": "simple, raw, templated and bulk email with the sandbox rules (a new identity is Pending, the sender and every recipient must be verified until PutAccountDetails turns on production access, send quotas, paused sending, recipient and tag limits), identities (v1 and v2) with DKIM, MAIL FROM, feedback forwarding, policies and tags, receipt rule sets, rules and IP filters, custom verification templates, template rendering with TestRenderTemplate, tracking options, outbox at `/_aws/ses` and in the console, configuration sets (v1 and v2) with event destinations to SNS, EventBridge (default bus) and CloudWatch (`AWS/SES`) that get Send, Delivery, Bounce and Complaint events, using the mailbox simulator addresses. pogi verifies identities by itself: an email address is verified by opening the link in its verification message in the outbox (GET or POST `/_aws/ses/verify?identity=`), and a domain, its DKIM and its MAIL FROM domain are verified when pogi's Route 53 holds the TXT, CNAME or MX records AWS asks for",
+   "not_yet": "Open, Click and Reject events; Firehose and Pinpoint destinations are stored but get nothing; receipt rule actions are stored and checked but never run (no inbound mail); grants that a receipt rule needs on its S3 bucket, Lambda function, KMS key or SNS topic are not checked; the IAM `ses:FromAddress` condition key; identity inheritance of configuration sets"
   },
   "shield": {
    "title": "Shield",
@@ -3336,7 +3336,7 @@
    "category": "Messaging \u0026 events",
    "depth": "Deep",
    "docker": false,
-   "covered": "standard and FIFO topics; SQS, Lambda, HTTP, email and SMS (outbox) subscriptions; filter policies; raw delivery; platform applications",
+   "covered": "standard and FIFO topics; SQS, Lambda, HTTP, email and SMS (outbox) subscriptions; filter policies; raw delivery; platform applications; SMS sandbox; archive and replay policy checks; AWS error wording for ARNs, tags, permissions and attributes",
    "not_yet": ""
   },
   "spanner": {
@@ -3363,8 +3363,8 @@
    "category": "Messaging \u0026 events",
    "depth": "Deep",
    "docker": false,
-   "covered": "standard and FIFO, JSON and Query protocols, visibility, long polling, delays, dead-letter queues and redrive (including message move tasks), batches, tags, attribute MD5s",
-   "not_yet": ""
+   "covered": "standard and FIFO, JSON and Query protocols, visibility, long polling, delays, dead-letter queues and redrive (message move tasks run in the background at the set pace, can be listed and cancelled), receipt handles that name their queue and message (stale, foreign and deleted-queue handles are refused as SQS refuses them), batches with per-entry and whole-batch rules, tags, attribute MD5s, queue and attribute validation with AWS wording, SSE-KMS and SSE-SQS exclusivity, RedriveAllowPolicy, queue policy limits, FIFO ReceiveRequestAttemptId retries, PurgeQueue 60-second lock, paging tokens",
+   "not_yet": "queue and identity policies are stored and validated but not enforced on calls, the 60-second wait before a deleted queue name can be reused, KMS permission checks"
   },
   "ssm": {
    "title": "Systems Manager (SSM)",
@@ -3372,8 +3372,8 @@
    "category": "Management \u0026 governance",
    "depth": "Core",
    "docker": true,
-   "covered": "Parameter Store (String, StringList and SecureString types, paths, history, labels, public AMI parameters, `/aws/reference/secretsmanager/\u003cid\u003e`), documents with versions, permissions and tags, associations, service settings, and Run Command (`SendCommand` runs shell documents with `docker exec` in the containers of running pogi EC2 instances, with statuses and `GetCommandInvocation`)",
-   "not_yet": "parameter policies; associations run once when made, not on their schedule; Run Command targets InstanceIds only (no tag targets), has one output stream, and runs `aws:runShellScript` steps only; Automation, Session Manager, Inventory and Patch Manager"
+   "covered": "Parameter Store (String, StringList and SecureString types, paths, history, labels, public AMI parameters, `/aws/reference/secretsmanager/\u003cid\u003e`), documents with versions, permissions and tags, associations, service settings, and Run Command (`SendCommand` runs shell documents with `docker exec` in the containers of running pogi EC2 instances, with statuses and `GetCommandInvocation`), maintenance windows with targets and tasks, OpsItems and OpsMetadata, Automation runs (`aws:sleep` and `aws:pause` steps), inventory (AWS and custom types), compliance items, parameter resource policies, and resource data sync settings",
+   "not_yet": "parameter policies; associations run once when made, not on their schedule; Run Command targets InstanceIds only (no tag targets), has one output stream, and runs `aws:runShellScript` steps only; maintenance windows never open; Automation runs no other step actions; inventory and compliance data come only from `PutInventory` and `PutComplianceItems` for a pogi EC2 instance; resource data sync copies no data; Session Manager and Patch Manager"
   },
   "sso": {
    "title": "IAM Identity Center",
@@ -3408,8 +3408,8 @@
    "category": "Integration \u0026 workflow",
    "depth": "Deep",
    "docker": false,
-   "covered": "all state types, Retry/Catch, Map and Parallel, intrinsics, integrations with Lambda, SQS, SNS, DynamoDB, EventBridge and `aws-sdk:*`, callbacks, activities, `.sync` child executions, history, JSONata (`Arguments`, `Output`, `Assign`, `Condition`, `$states`, the built-in functions and the Step Functions ones, parsed at create) and state variables, JSONPath filters and `..`, state machine versions and aliases",
-   "not_yet": "distributed Map, redrive; Map `ToleratedFailure*` fields are checked at create but not applied (one failed item fails the Map); JSONata: `$eval`, `$formatInteger`, `$parseInteger`, the `%`, `@` and `#` operators, and picture strings in `$toMillis`; by design, every real sleep (a Wait state or a Retry backoff) is cut to at most 60 seconds so local runs stay fast, so a Wait of an hour ends after one minute"
+   "covered": "all state types, Retry/Catch, Map and Parallel, intrinsics, integrations with Lambda, SQS, SNS, DynamoDB, EventBridge and `aws-sdk:*`, callbacks, activities, `.sync` child executions, history, JSONata (`Arguments`, `Output`, `Assign`, `Condition`, `$states`, the built-in functions and the Step Functions ones, parsed at create) and state variables, JSONPath filters and `..`, state machine versions and aliases, distributed Map as a Map Run (`DescribeMapRun`, `ListMapRuns`, `UpdateMapRun`, tolerated failures, child executions), `RedriveExecution`, and `TestState` with mocks",
+   "not_yet": "Map `ItemReader` and `ResultWriter` (a distributed Map takes its items from `Items` or `ItemsPath` only); inline Map ignores `ToleratedFailure*` (one failed item fails the Map); JSONata: `$eval`, `$formatInteger`, `$parseInteger`, the `%`, `@` and `#` operators, and picture strings in `$toMillis`; by design, every real sleep (a Wait state or a Retry backoff) is cut to at most 60 seconds so local runs stay fast, so a Wait of an hour ends after one minute"
   },
   "storagegateway": {
    "title": "Storage Gateway",
@@ -3435,8 +3435,8 @@
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "GetCallerIdentity, AssumeRole (multi-account; the role's trust policy, `ExternalId` and `MaxSessionDuration` are checked, and `Policy` and `PolicyArns` limit the session), web identity and SAML (the trust policy must name the provider; an expired token is refused), session and federation tokens (DurationSeconds 900 or more; `GetFederationToken` takes a session policy; with signature checking on, expired credentials are refused)",
-   "not_yet": "web identity tokens and SAML assertions are not verified (the signature is not checked), temporary credentials do not survive a restart"
+   "covered": "GetCallerIdentity, GetAccessKeyInfo, DecodeAuthorizationMessage, AssumeRole (multi-account; AWS's input checks and error wording, the role's trust policy with `ExternalId`, `sts:SourceIdentity`, `sts:TagSession` and `sts:SetSourceIdentity`, `MaxSessionDuration`, the one hour cap of role chaining, session tags, transitive tags and the source identity that follow a chain, and `Policy` and `PolicyArns` that limit the session), web identity and SAML (the trust policy must name the provider; an expired token or assertion, an unknown provider and a Role claim for another role are refused), session and federation tokens (the 12 hour default, `GetFederationToken` takes a session policy and tags, and neither can be called with session credentials), the token size fields, `GetWebIdentityToken` (RS256 and ES384, after IAM `EnableOutboundWebIdentityFederation`), and `AssumeRoot` and `GetDelegatedAccessToken` input checks; with signature checking on, expired credentials are refused",
+   "not_yet": "web identity tokens and SAML assertions are not verified (the signature is not checked), `AssumeRoot` and `GetDelegatedAccessToken` always refuse, the issuer of `GetWebIdentityToken` publishes no key set, temporary credentials do not survive a restart. While `--iam` is off, any role can be assumed: the trust policy counts in soft and strict mode"
   },
   "swf": {
    "title": "Amazon Simple Workflow Service",
@@ -3453,8 +3453,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "timestream-influxdb": {
    "title": "Timestream for InfluxDB",
@@ -3480,17 +3480,17 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "transfer": {
-   "title": "Transfer Family, DataSync, S3 Tables",
+   "title": "Transfer Family",
    "cloud": "aws",
    "category": "Storage",
    "depth": "Deep",
    "docker": false,
-   "covered": "a real SFTP server (port 2222) on S3 with key auth and home-directory mappings; DataSync tasks that copy between S3 locations with filters; Iceberg table buckets with real metadata files and version tokens",
-   "not_yet": "FTPS, NFS/SMB transfers, the Iceberg REST catalog"
+   "covered": "servers with their states (STARTING before ONLINE), defaults and AWS's checks and error wording; a real SFTP server (port 2222) on S3 with key auth, PATH and LOGICAL home directories; users and SSH keys; host keys; accesses; AS2 profiles, certificates, agreements and connectors; SFTP connectors (TestConnection really connects); workflows; web apps and their customization; the security policy catalog; tags",
+   "not_yet": "FTP and FTPS; AS2 messages; connector file transfers (a started transfer is recorded as failed); workflow executions; imported host keys are listed but the SFTP server presents its own; user policies and roles are not enforced; the web app has no login page"
   },
   "translate": {
    "title": "Bedrock and the AI services",
@@ -3498,8 +3498,8 @@
    "category": "Analytics \u0026 AI",
    "depth": "Deep",
    "docker": false,
-   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; SageMaker endpoints; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results",
-   "not_yet": "guardrails are not evaluated, agents don't call action groups"
+   "covered": "a local model gateway (any OpenAI-compatible endpoint, else stable canned answers): Bedrock InvokeModel in every common body format, Converse and both streaming APIs, embeddings, agents and knowledge bases; Bedrock guardrails checked in ApplyGuardrail, Converse and InvokeModel (word filters, denied topics, sensitive information and a simple violence filter); SageMaker endpoints, models, model packages and groups (with versions and resource policies), lineage (artifacts, actions, contexts and associations), Search, images, apps and pipelines, whose Condition and Fail steps run; creates check that the role exists and trusts sagemaker.amazonaws.com, as AWS does; Comprehend and Translate through the model; Textract, Transcribe and Rekognition with deterministic results; AgentCore: runtimes, endpoints, gateways (CREATING, then READY; targets, rules and deletes wait for READY), memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles (with versions), all with AWS's ids, states, conflicts and error wording; browser and code interpreter sessions are kept as records, and data-plane calls check that their memory, payment manager, browser or interpreter exists",
+   "not_yet": "guardrails match by text and regular expressions, not with a model, and don't check contextual grounding; agents don't call action groups; Bedrock refuses model IDs it doesn't list, as AWS refuses unknown IDs, so a model released after your pogi needs a pogi update; AgentCore: the gateway URL and the OAuth callback URL are returned but nothing serves them yet; InvokeAgentRuntime, the code interpreter and browser tool calls, and Evaluate don't run anything; SageMaker training, processing, transform, optimization and cluster nodes are records only (no container runs), and pipeline steps other than Condition and Fail are marked Succeeded without running"
   },
   "verifiedpermissions": {
    "title": "Organizations + SCPs, Verified Permissions, Resource Explorer",
@@ -3538,13 +3538,13 @@
    "not_yet": "a connector joins no network: nothing is checked about the network or the IP range, and no traffic is routed"
   },
   "wafv2": {
-   "title": "Security services",
+   "title": "AWS WAF",
    "cloud": "aws",
    "category": "Security \u0026 identity",
    "depth": "Core",
    "docker": false,
-   "covered": "RAM sharing with auto-accept in an organization, WAF v2 with lock tokens and capacity, Security Hub, Detective, Inspector, Macie, Access Analyzer, Network Firewall, CloudHSM, Control Tower, Account, Service Quotas (default and applied quotas for API Gateway, CloudFormation, DynamoDB, EC2, ECR, ECS, EventBridge, IAM, Lambda, CloudWatch Logs, RDS, S3 and Step Functions, each from an AWS documentation page, with paging; increase requests stay PENDING)",
-   "not_yet": "no findings, no request filtering; Service Quotas lists no quotas yet for other services (SQS, SNS, Kinesis, Secrets Manager and more; their AWS pages show no quota code or the value differs by Region), and an applied quota is always the default"
+   "covered": "web ACLs, rule groups, IP sets and regex pattern sets with lock tokens, AWS's rule checks and wording (duplicate names and priorities, rate-based statements, regular expressions, capacity in WCUs with its 5000 limit), managed rule group and product catalog, API keys, logging configurations, associations with API Gateway, AppSync, Cognito and load balancers, tags, permission policies",
+   "not_yet": "no request filtering, so sampled requests, traffic and revenue reports are always empty; no Mobile SDK or payment accounts; managed rule groups list no rules; the CAPTCHA SDK URL is not served; checks that send traffic through a protected API Gateway are not offered"
   },
   "workflows": {
    "title": "Workflows",
@@ -3588,8 +3588,8 @@
    "category": "Observability",
    "depth": "Core",
    "docker": false,
-   "covered": "`PutTraceSegments` checks each segment and reports bad ones in `UnprocessedTraceSegments`; traces are kept 30 days (at most 1,000 per account and region, oldest dropped first) and found again with `GetTraceSummaries` (time window, paging, errors, faults, HTTP details) and `BatchGetTraces`; sampling rules with the built-in Default rule, which can be changed but not deleted; `GetSamplingTargets`; groups, the encryption config and tags",
-   "not_yet": "no UDP daemon on port 2000, so send segments with the API or an OpenTelemetry collector's `awsxray` exporter; no service or trace graph; no insights; a `FilterExpression` is refused with a clear error rather than ignored"
+   "covered": "`PutTraceSegments` checks each segment and reports bad ones in `UnprocessedTraceSegments` with AWS's codes; traces are kept 30 days (at most 1,000 per account and region, oldest dropped first) and found again with `GetTraceSummaries` (time window rules, hourly paging, filter expressions with X-Ray's own error wording, root causes) and `BatchGetTraces`; the service graph, trace graph and time-series statistics are worked out from the segments pogi received; sampling rules with the built-in Default rule, `GetSamplingTargets` (the first report starts an allocation cycle, then one client holds the reservoir) and statistic summaries; groups (their filter expression scopes the graph and summaries), resource policies with revisions and the lockout check, the trace segment destination (switching to CloudWatch Logs needs a Logs resource policy for X-Ray), indexing rules, trace retrieval jobs (`StartTraceRetrieval`, `ListRetrievedTraces`, `GetRetrievedTracesGraph`, `CancelTraceRetrieval`), the encryption config and tags",
+   "not_yet": "no UDP daemon on port 2000, so send segments with the API or an OpenTelemetry collector's `awsxray` exporter; no insights (the lists are empty and an insight ID is never found); segments are not delivered to the `aws/spans` log group when the destination is CloudWatch Logs; a KMS key in the encryption config is not looked up"
   }
  }
 }

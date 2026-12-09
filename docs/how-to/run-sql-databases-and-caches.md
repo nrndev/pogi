@@ -316,7 +316,7 @@ You'll make a flexible server with `az` and run `select 1` on it. Sign `az` in t
 
 ## Limits
 
-- **RDS and ElastiCache:** snapshot restore, read replicas, and engine parameters are not supported. A parameter group is stored, but the engine does not use it.
+- **RDS and ElastiCache:** snapshot restore and engine parameters are not supported. A read replica is its own empty server, not a copy that follows the source. A parameter group is stored, but the engine does not use it.
 - **Cloud SQL:** the Auth Proxy, TLS, IAM database authentication, CSV and BAK import, replicas, backups and failover are not supported.
 - **Memorystore:** the container is always Redis 7, whatever `redisVersion` says. A `STANDARD_HA` instance and read replicas run as one server. TLS, persistence, import, export and failover are not supported.
 - **Azure Database for PostgreSQL:** server configurations are stored but not applied, and there is no TLS.

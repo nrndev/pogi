@@ -59,22 +59,25 @@ type state struct {
 // stays valid after it.
 type Pool struct {
 	poolShape
-	Account      string                  `json:"account"`
-	Roles        map[string]string       `json:"roles,omitempty"`
-	RoleMappings map[string]*RoleMapping `json:"roleMappings,omitempty"`
+	Account       string                    `json:"account"`
+	Created       time.Time                 `json:"created"`
+	Modified      time.Time                 `json:"modified"`
+	PrincipalTags map[string]*PrincipalTags `json:"principalTags,omitempty"` // by provider name
+	Roles         map[string]string         `json:"roles,omitempty"`
+	RoleMappings  map[string]*RoleMapping   `json:"roleMappings,omitempty"`
 }
 
 type poolShape struct {
 	IdentityPoolId                 string
 	IdentityPoolName               string
 	AllowUnauthenticatedIdentities bool
-	AllowClassicFlow               bool              `json:",omitempty"`
+	AllowClassicFlow               *bool             `json:",omitempty"`
 	SupportedLoginProviders        map[string]string `json:",omitempty"`
 	DeveloperProviderName          string            `json:",omitempty"`
 	OpenIdConnectProviderARNs      []string          `json:",omitempty"`
 	CognitoIdentityProviders       []Provider        `json:",omitempty"`
 	SamlProviderARNs               []string          `json:",omitempty"`
-	IdentityPoolTags               map[string]string `json:",omitempty"`
+	IdentityPoolTags               map[string]string
 }
 
 // Provider is a Cognito user pool app client a pool accepts (API shape).
@@ -100,6 +103,7 @@ type Identity struct {
 	Logins   []Login   `json:"logins,omitempty"`
 	Created  time.Time `json:"created"`
 	Modified time.Time `json:"modified"`
+	Disabled string    `json:"disabled,omitempty"` // "merged" into another identity, or "unlinked" from its last login
 }
 
 // Login is a provider's user linked to an identity: a token's subject, or a
@@ -134,6 +138,9 @@ func New(hub *core.Hub) *Service {
 		"TagResource":                        core.H(s.tagResource),
 		"UntagResource":                      core.H(s.untagResource),
 		"ListTagsForResource":                core.H(s.listTags),
+		"SetPrincipalTagAttributeMap":        core.H(s.setPrincipalTags),
+		"GetPrincipalTagAttributeMap":        core.H(s.getPrincipalTags),
+		"UnlinkIdentity":                     core.H(s.unlinkIdentity),
 	}}
 	if hub != nil {
 		hub.Mount("/_aws/cognito-identity/.well-known/", http.HandlerFunc(s.wellKnown))
@@ -183,11 +190,11 @@ func (s *Service) Load(b []byte) error {
 }
 
 func notFound(format string, a ...any) error {
-	return core.Errorf(404, "ResourceNotFoundException", format, a...)
+	return core.Errorf(400, "ResourceNotFoundException", format, a...)
 }
 
 func notAuthorized(format string, a ...any) error {
-	return core.Errorf(403, "NotAuthorizedException", format, a...)
+	return core.Errorf(400, "NotAuthorizedException", format, a...)
 }
 
 func invalid(format string, a ...any) error {
@@ -222,43 +229,76 @@ func (s *Service) snapshot(id string) (Pool, error) {
 
 var poolName = regexp.MustCompile(`^[\w\s+=,.@-]{1,128}$`)
 
-func (s *Service) createPool(c *core.Ctx, in *poolShape) (any, error) {
-	if !poolName.MatchString(in.IdentityPoolName) {
-		return nil, invalid("1 validation error detected: Value '%s' at 'identityPoolName' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\w\\s+=,.@-]+", in.IdentityPoolName)
+// poolOut is a pool as DescribeIdentityPool shows it.
+type poolOut struct {
+	poolShape
+	IdentityPoolArn  string     `json:",omitempty"`
+	CreationDate     *core.Time `json:",omitempty"`
+	LastModifiedDate *core.Time `json:",omitempty"`
+}
+
+// out copies a pool for a reply; tags are always there, as {} when empty.
+func (p Pool) out(full bool) poolOut {
+	o := poolOut{poolShape: p.poolShape}
+	if o.IdentityPoolTags == nil {
+		o.IdentityPoolTags = map[string]string{}
 	}
-	p := &Pool{poolShape: *in, Account: c.Account}
+	if full {
+		c, m := core.Time(p.Created), core.Time(p.Modified)
+		o.IdentityPoolArn = core.ARN("cognito-identity", region(p.IdentityPoolId), p.Account, "identitypool/"+p.IdentityPoolId)
+		o.CreationDate, o.LastModifiedDate = &c, &m
+	}
+	return o
+}
+
+func (s *Service) createPool(c *core.Ctx, in *poolShape) (any, error) {
+	if err := checkPoolInput(in); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	p := &Pool{poolShape: *in, Account: c.Account, Created: now, Modified: now}
 	p.IdentityPoolId = c.Region + ":" + core.UUID()
 	s.mu.Lock()
 	s.st.Pools[p.IdentityPoolId] = p
 	s.mu.Unlock()
-	return p.poolShape, nil
+	return p.out(false), nil
 }
 
 func (s *Service) describePool(c *core.Ctx, in *struct{ IdentityPoolId string }) (any, error) {
 	p, err := s.snapshot(in.IdentityPoolId)
-	return p.poolShape, err
+	return p.out(true), err
 }
 
 func (s *Service) listPools(c *core.Ctx, in *struct {
 	MaxResults int
-	NextToken  string
+	NextToken  *string
 }) (any, error) {
-	type short struct{ IdentityPoolId, IdentityPoolName string }
-	var all []short
+	var all []poolOut
 	s.mu.Lock()
 	for _, p := range s.st.Pools {
 		if p.Account == c.Account && region(p.IdentityPoolId) == c.Region {
-			all = append(all, short{p.IdentityPoolId, p.IdentityPoolName})
+			o := p.out(true)
+			o.poolShape = poolShape{IdentityPoolId: p.IdentityPoolId, IdentityPoolName: p.IdentityPoolName}
+			o.IdentityPoolTags = nil
+			all = append(all, o)
 		}
 	}
 	s.mu.Unlock()
-	items, next := page(all, func(p short) string { return p.IdentityPoolId }, in.NextToken, in.MaxResults)
-	return map[string]any{"IdentityPools": items, "NextToken": next}, nil
+	token := ""
+	if in.NextToken != nil {
+		token = *in.NextToken
+	}
+	items, next := page(all, func(p poolOut) string { return p.IdentityPoolId }, token, in.MaxResults)
+	out := map[string]any{"IdentityPools": items}
+	if next != "" {
+		out["NextToken"] = next
+	}
+	return out, nil
 }
 
 func (s *Service) updatePool(c *core.Ctx, in *poolShape) (any, error) {
-	if !poolName.MatchString(in.IdentityPoolName) {
-		return nil, invalid("Invalid identity pool name %q.", in.IdentityPoolName)
+	if err := checkPoolInput(in); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -266,12 +306,18 @@ func (s *Service) updatePool(c *core.Ctx, in *poolShape) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	tags := p.IdentityPoolTags
-	p.poolShape = *in
-	if in.IdentityPoolTags == nil {
-		p.IdentityPoolTags = tags
+	// The pool's developer provider name can't change once set.
+	if p.DeveloperProviderName != "" && in.DeveloperProviderName != "" && in.DeveloperProviderName != p.DeveloperProviderName {
+		in.DeveloperProviderName = p.DeveloperProviderName
+	} else if in.DeveloperProviderName == "" {
+		in.DeveloperProviderName = p.DeveloperProviderName
 	}
-	return p.poolShape, nil
+	tags := p.IdentityPoolTags
+	p.poolShape, p.Modified = *in, time.Now()
+	if in.IdentityPoolTags == nil {
+		p.IdentityPoolTags = tags // an update without tags keeps them
+	}
+	return p.out(false), nil
 }
 
 func (s *Service) deletePool(c *core.Ctx, in *struct{ IdentityPoolId string }) (any, error) {
@@ -280,8 +326,8 @@ func (s *Service) deletePool(c *core.Ctx, in *struct{ IdentityPoolId string }) (
 	if _, err := s.pool(in.IdentityPoolId); err != nil {
 		return nil, err
 	}
+	// ponytail: the pool's identities stay in the map, as AWS answers for an orphan by naming its dead pool.
 	delete(s.st.Pools, in.IdentityPoolId)
-	maps.DeleteFunc(s.st.Identities, func(_ string, x *Identity) bool { return x.Pool == in.IdentityPoolId })
 	return nil, nil
 }
 
@@ -291,20 +337,28 @@ type rolesShape struct {
 	RoleMappings   map[string]*RoleMapping `json:",omitempty"`
 }
 
-func (s *Service) setRoles(c *core.Ctx, in *rolesShape) (any, error) {
-	for k := range in.Roles {
-		if k != "authenticated" && k != "unauthenticated" {
-			return nil, invalid("Invalid role type %q: roles are authenticated or unauthenticated.", k)
-		}
+var roleKey = regexp.MustCompile(`^(un)?authenticated$`)
+
+// checkRole accepts the ARN of an IAM role of the pool's own account, as AWS does: the role need not exist.
+func checkRole(p *Pool, arn string) error {
+	_, _, account, res, ok := core.ParseARN(arn)
+	if !ok || !strings.HasPrefix(res, "role/") || account == "" {
+		return notAuthorized("Access to Role '%s' is forbidden.", arn)
 	}
-	for k, m := range in.RoleMappings {
+	if account != p.Account {
+		return core.Errorf(400, "AccessDeniedException", "Cross-account pass role is not allowed.")
+	}
+	return nil
+}
+
+// setRoles sets the roles and role mappings; the shared input check has done the lengths, patterns and enums.
+func (s *Service) setRoles(c *core.Ctx, in *rolesShape) (any, error) {
+	for _, m := range in.RoleMappings {
 		switch {
-		case m.Type != "Token" && m.Type != "Rules":
-			return nil, invalid("Invalid role mapping type %q for %s.", m.Type, k)
-		case m.AmbiguousRoleResolution != "AuthenticatedRole" && m.AmbiguousRoleResolution != "Deny":
-			return nil, invalid("AmbiguousRoleResolution must be AuthenticatedRole or Deny for %s.", k)
-		case m.Type == "Rules" && (m.RulesConfiguration == nil || len(m.RulesConfiguration.Rules) == 0):
-			return nil, invalid("RulesConfiguration is required for a Rules role mapping (%s).", k)
+		case m == nil || m.Type == "Rules" && m.RulesConfiguration == nil:
+			return nil, invalid("RuleConfiguration is required for Rules")
+		case m.Type == "Rules" && m.AmbiguousRoleResolution == "":
+			return nil, invalid("AmbiguousRoleResolution must be specified for Rules")
 		}
 	}
 	s.mu.Lock()
@@ -313,8 +367,35 @@ func (s *Service) setRoles(c *core.Ctx, in *rolesShape) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, k := range slices.Sorted(maps.Keys(in.RoleMappings)) {
+		if !p.mappable(k) {
+			return nil, invalid("(%s) is not a valid RoleMapping ProviderName or is not a configured provider.", k)
+		}
+	}
+	for _, r := range in.Roles {
+		if err := checkRole(p, r); err != nil {
+			return nil, err
+		}
+	}
+	for _, m := range in.RoleMappings {
+		if m.RulesConfiguration != nil {
+			for _, r := range m.RulesConfiguration.Rules {
+				if err := checkRole(p, r.RoleARN); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	p.Roles, p.RoleMappings = in.Roles, in.RoleMappings
 	return nil, nil
+}
+
+// mappable reports whether key names a provider of the pool: a role mapping key is the
+// provider name, or "<user pool provider>:<client id>" for a user pool.
+func (p *Pool) mappable(key string) bool {
+	return p.providerKnown(key) ||
+		slices.ContainsFunc(p.CognitoIdentityProviders, func(x Provider) bool { return key == x.ProviderName+":"+x.ClientId }) ||
+		slices.ContainsFunc(p.OpenIdConnectProviderARNs, func(a string) bool { return a == key })
 }
 
 func (s *Service) getRoles(c *core.Ctx, in *struct{ IdentityPoolId string }) (any, error) {
@@ -331,7 +412,7 @@ type login struct {
 }
 
 func (l login) mappingKey() string {
-	if aud, _ := l.claims["aud"].(string); strings.HasPrefix(l.Provider, "cognito-idp.") && aud != "" {
+	if aud, _ := l.claims["aud"].(string); (strings.HasPrefix(l.Provider, "cognito-idp.") || l.claims["token_use"] != nil) && aud != "" {
 		return l.Provider + ":" + aud // user pools map per app client
 	}
 	return l.Provider
@@ -352,6 +433,14 @@ func (s *Service) logins(c *core.Ctx, p Pool, in map[string]string) ([]login, er
 	return out, nil
 }
 
+// unsupported is the refusal of a login whose provider the pool does not have.
+func (p Pool) unsupported() error {
+	if len(p.SupportedLoginProviders)+len(p.CognitoIdentityProviders)+len(p.OpenIdConnectProviderARNs)+len(p.SamlProviderARNs) == 0 {
+		return notAuthorized("Identity pool - %s does not have identity providers configured.", p.IdentityPoolId)
+	}
+	return notAuthorized("Invalid login token. Token is not from a supported provider of this identity pool.")
+}
+
 var errToken = notAuthorized("Invalid login token. Not a valid OpenId Connect identity token.")
 
 // verify checks a login token from provider and returns its claims.
@@ -363,13 +452,23 @@ func (s *Service) verify(c *core.Ctx, p Pool, provider, token string) (map[strin
 		s.mu.Unlock()
 		claims, err := checkJWT(token, map[string]*rsa.PublicKey{kid: &key.PublicKey})
 		if err != nil || claims["aud"] != p.IdentityPoolId {
-			return nil, cmp.Or(err, errToken)
+			if err != nil && strings.Contains(err.Error(), "expired") {
+				return nil, notAuthorized("Invalid login token. Token is expired.")
+			}
+			return nil, notAuthorized("Invalid login token. Not a Cognito token.")
 		}
 		return claims, nil
 
-	case strings.HasPrefix(provider, "cognito-idp."): // cognito-idp.<region>.amazonaws.com/<user pool>
+	case strings.HasPrefix(provider, "cognito-idp.") || slices.ContainsFunc(p.CognitoIdentityProviders, func(x Provider) bool { return x.ProviderName == provider }):
+		// cognito-idp.<region>.amazonaws.com/<user pool>, or the issuer pogi's user pools sign with
 		if !slices.ContainsFunc(p.CognitoIdentityProviders, func(x Provider) bool { return x.ProviderName == provider }) {
-			return nil, notAuthorized("Invalid login token. Token is not from a supported provider of this identity pool.")
+			// AWS reads the token's issuer before it asks whether the pool trusts the provider
+			if claims, err := checkJWT(token, nil); err == errKeyless {
+				if iss, _ := claims["iss"].(string); path.Base(iss) != path.Base(provider) {
+					return nil, notAuthorized("Invalid login token. Issuer doesn't match providerName")
+				}
+			}
+			return nil, p.unsupported()
 		}
 		_, userPool, _ := strings.Cut(provider, "/")
 		status, _, body := s.hub.Do(c.Account, c.Region, "cognito-idp", http.MethodGet, "/"+userPool+"/.well-known/jwks.json", nil, nil)
@@ -394,11 +493,15 @@ func (s *Service) verify(c *core.Ctx, p Pool, provider, token string) (map[strin
 		return claims, nil
 	}
 
+	if provider == p.DeveloperProviderName && provider != "" {
+		return nil, invalid("Please provide a valid public provider")
+	}
+
 	// OIDC providers (IAM OIDC provider ARNs), the social providers and SAML
 	_, social := p.SupportedLoginProviders[provider]
 	oidc := slices.ContainsFunc(p.OpenIdConnectProviderARNs, func(arn string) bool { return strings.HasSuffix(arn, ":oidc-provider/"+provider) })
 	if !social && !oidc && !slices.Contains(p.SamlProviderARNs, provider) {
-		return nil, notAuthorized("Invalid login token. Token is not from a supported provider of this identity pool.")
+		return nil, p.unsupported()
 	}
 	if strings.Count(token, ".") != 2 {
 		// ponytail: SAML assertions and opaque social tokens (Facebook, Amazon) are trusted as they are
@@ -564,29 +667,74 @@ func (s *Service) wellKnown(w http.ResponseWriter, r *http.Request) {
 
 // ---- identities ----
 
-// link returns the identity of pool that id or one of logins names, made if
-// there is none, with every login linked to it; lock held.
-// ponytail: logins are found by scanning the identities; index them if pools get big.
-func (s *Service) link(pool, id string, ls []Login) *Identity {
+// identity finds an identity and its pool; lock held. An orphan's error names its deleted pool.
+func (s *Service) identity(id string) (*Identity, *Pool, error) {
 	x := s.st.Identities[id]
+	if x == nil {
+		return nil, nil, notFound("Identity '%s' not found.", id)
+	}
+	return x, s.st.Pools[x.Pool], func() error {
+		if s.st.Pools[x.Pool] == nil {
+			return notFound("IdentityPool '%s' not found.", x.Pool)
+		}
+		return nil
+	}()
+}
+
+// link returns the identity of pool p that id or one of logins names, made if there is none, with every
+// login linked to it. Identities that hold logins of it merge into the oldest (id order breaks a tie); lock held.
+// ponytail: logins are found by scanning the identities; index them if pools get big.
+func (s *Service) link(p *Pool, id string, ls []Login) (*Identity, error) {
+	x := s.st.Identities[id]
+	var owners []*Identity
 	for _, y := range s.st.Identities {
-		if x == nil && y.Pool == pool && slices.ContainsFunc(ls, func(l Login) bool { return slices.Contains(y.Logins, l) }) {
-			x = y
+		if y.Pool == p.IdentityPoolId && y != x && slices.ContainsFunc(ls, func(l Login) bool { return slices.Contains(y.Logins, l) }) {
+			owners = append(owners, y)
+		}
+	}
+	slices.SortFunc(owners, func(a, b *Identity) int {
+		return cmp.Or(a.Created.Compare(b.Created), strings.Compare(a.Id, b.Id))
+	})
+	if x == nil && len(owners) > 0 {
+		x, owners = owners[0], owners[1:]
+	}
+	if x != nil {
+		for _, o := range owners {
+			if conflict(p, x, o) {
+				return nil, errMerge
+			}
+		}
+		fresh := slices.DeleteFunc(slices.Clone(ls), func(l Login) bool { // logins that no identity holds yet
+			return slices.Contains(x.Logins, l) || slices.ContainsFunc(owners, func(o *Identity) bool { return slices.Contains(o.Logins, l) })
+		})
+		if !canLink(x, fresh) {
+			return nil, errLink
 		}
 	}
 	now := time.Now()
 	if x == nil {
-		x = &Identity{Id: region(pool) + ":" + core.UUID(), Pool: pool, Created: now}
+		x = &Identity{Id: region(p.IdentityPoolId) + ":" + core.UUID(), Pool: p.IdentityPoolId, Created: now}
 		s.st.Identities[x.Id] = x
 	}
-	logins := slices.Clone(x.Logins)
+	for _, o := range owners {
+		absorb(x, o)
+	}
 	for _, l := range ls {
-		if !slices.Contains(logins, l) {
-			logins = append(logins, l)
+		if !slices.Contains(x.Logins, l) {
+			x.Logins = append(slices.Clone(x.Logins), l)
 		}
 	}
-	x.Logins, x.Modified = logins, now
-	return x
+	x.Modified = now
+	return x, nil
+}
+
+var errLink = core.Errorf(400, "ResourceConflictException", "Cannot link these logins.")
+
+// canLink reports whether x can take logins: it holds no other user of a provider they name.
+func canLink(x *Identity, ls []Login) bool {
+	return !slices.ContainsFunc(ls, func(l Login) bool {
+		return slices.ContainsFunc(x.Logins, func(m Login) bool { return m.Provider == l.Provider && m.Sub != l.Sub })
+	})
 }
 
 func plain(ls []login) []Login {
@@ -614,39 +762,100 @@ func (s *Service) getID(c *core.Ctx, in *struct {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return map[string]string{"IdentityId": s.link(p.IdentityPoolId, "", plain(ls)).Id}, nil
+	x, err := s.link(&p, "", plain(ls))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"IdentityId": x.Id}, nil
 }
 
 // authorize checks the logins of a request for identity id: they must be
 // linked to it, and an identity without any must be allowed by its pool.
-func (s *Service) authorize(c *core.Ctx, id string, logins map[string]string) (Pool, []login, error) {
+func (s *Service) authorize(c *core.Ctx, id string, logins map[string]string, merge bool) (Pool, []login, string, error) {
 	s.mu.Lock()
+	x, pp, err := s.identity(id)
 	var p Pool
 	var linked []Login
-	x := s.st.Identities[id]
-	if x != nil && s.st.Pools[x.Pool] != nil {
-		p, linked = *s.st.Pools[x.Pool], x.Logins
+	var disabled string
+	if err == nil {
+		p, linked, disabled = *pp, x.Logins, x.Disabled
 	}
 	s.mu.Unlock()
-	if p.IdentityPoolId == "" {
-		return p, nil, notFound("Identity '%s' not found.", id)
+	if err != nil {
+		return p, nil, id, err
 	}
 	ls, err := s.logins(c, p, logins)
+	if err != nil && (strings.Contains(err.Error(), "not from a supported provider") || strings.Contains(err.Error(), "does not have identity providers")) {
+		err = errMismatch
+	}
 	switch {
 	case err != nil:
-		return p, nil, err
-	case len(ls) == 0 && len(linked) > 0:
-		return p, nil, notAuthorized("Access to Identity '%s' is forbidden.", id)
+		return p, nil, id, err
+	case len(ls) == 0 && (len(linked) > 0 || disabled != ""):
+		return p, nil, id, notAuthorized("Access to Identity '%s' is forbidden.", id)
 	case len(ls) == 0 && !p.AllowUnauthenticatedIdentities:
-		return p, nil, notAuthorized("Unauthenticated access is not supported for this identity pool.")
+		return p, nil, id, notAuthorized("Unauthenticated access is not supported for this identity pool.")
 	}
+	var others []Login // logins other than the identity's own OpenID token
+	own := false
 	for _, l := range ls {
-		own := l.Provider == "cognito-identity.amazonaws.com" && l.Sub == id // the identity's own OpenID token
-		if !own && !slices.Contains(linked, l.Login) {
-			return p, nil, notAuthorized("Logins don't match. Please include at least one valid login for this identity or identity pool.")
+		if l.Provider == "cognito-identity.amazonaws.com" && l.Sub == id {
+			own = true
+		} else if l.Provider == "cognito-identity.amazonaws.com" {
+			return p, nil, id, errMismatch
+		} else {
+			others = append(others, l.Login)
 		}
 	}
-	return p, ls, nil
+	if !merge || len(others) == 0 {
+		for _, l := range others {
+			if !slices.Contains(linked, l) {
+				return p, nil, id, errMismatch
+			}
+		}
+		if len(others) == 0 && !own && len(ls) > 0 {
+			return p, nil, id, errMismatch
+		}
+		return p, ls, id, nil
+	}
+	// the logins are attached to the identity, merging the identities that hold them
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	y, err := s.attach(&p, id, others, own)
+	if err != nil {
+		return p, nil, id, err
+	}
+	return p, ls, y.Id, nil
+}
+
+var errMismatch = notAuthorized("Logins don't match. Please include at least one valid login for this identity or identity pool.")
+
+func (s *Service) unlinkIdentity(c *core.Ctx, in *struct {
+	IdentityId     string
+	Logins         map[string]string
+	LoginsToRemove []string
+}) (any, error) {
+	s.mu.Lock()
+	x, _, err := s.identity(in.IdentityId)
+	blank := err == nil && len(x.Logins) == 0 && x.Disabled == ""
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if blank {
+		return nil, notAuthorized("Cannot unlink unauthenticated user.")
+	}
+	if _, _, _, err := s.authorize(c, in.IdentityId, in.Logins, false); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x.Logins = slices.DeleteFunc(slices.Clone(x.Logins), func(l Login) bool { return slices.Contains(in.LoginsToRemove, l.Provider) })
+	x.Modified = time.Now()
+	if len(x.Logins) == 0 {
+		x.Disabled = "unlinked"
+	}
+	return nil, nil
 }
 
 // role picks the role for an identity signed in with ls (none: unauthenticated).
@@ -664,7 +873,7 @@ func role(p Pool, ls []login, custom string) (string, error) {
 			return r, nil
 		}
 		if m.AmbiguousRoleResolution == "Deny" {
-			return "", notAuthorized("No role matched the claims of the token, and the role mapping denies.")
+			return "", notAuthorized("The ambiguous role mapping rules for: %s denied this request.", l.Provider)
 		}
 	}
 	if r := p.Roles[kind]; r != "" {
@@ -731,9 +940,17 @@ func (s *Service) getCredentials(c *core.Ctx, in *struct {
 	IdentityId, CustomRoleArn string
 	Logins                    map[string]string
 }) (any, error) {
-	p, ls, err := s.authorize(c, in.IdentityId, in.Logins)
+	p, ls, id, err := s.authorize(c, in.IdentityId, in.Logins, true)
 	if err != nil {
 		return nil, err
+	}
+	if in.CustomRoleArn != "" && slices.ContainsFunc(ls, func(l login) bool { return l.Provider == "cognito-identity.amazonaws.com" }) {
+		return nil, notAuthorized("Invalid login token. Not a Cognito token.")
+	}
+	if in.CustomRoleArn != "" && !slices.ContainsFunc(ls, func(l login) bool {
+		return p.RoleMappings[l.mappingKey()] != nil || slices.Contains(p.SamlProviderARNs, l.Provider)
+	}) {
+		return nil, invalid("Only SAML providers and providers with RoleMappings support custom role ARN.")
 	}
 	arn, err := role(p, ls, in.CustomRoleArn)
 	if err != nil {
@@ -746,8 +963,8 @@ func (s *Service) getCredentials(c *core.Ctx, in *struct {
 	const session = "CognitoIdentityCredentials"
 	akid, secret := "ASIA"+core.RandString(16, core.UpperNum), core.RandString(40, core.AlphaNum)
 	s.hub.AddIdentity(akid, core.Identity{Account: account, Secret: secret, UserID: "AROA" + core.RandString(17, core.UpperNum) + ":" + session,
-		ARN: core.GlobalARN("sts", region(in.IdentityId), account, "assumed-role/"+path.Base(res)+"/"+session)})
-	return map[string]any{"IdentityId": in.IdentityId, "Credentials": map[string]any{"AccessKeyId": akid, "SecretKey": secret,
+		ARN: core.GlobalARN("sts", region(id), account, "assumed-role/"+path.Base(res)+"/"+session)})
+	return map[string]any{"IdentityId": id, "Credentials": map[string]any{"AccessKeyId": akid, "SecretKey": secret,
 		"SessionToken": core.RandString(180, core.AlphaNum), "Expiration": core.Time(time.Now().Add(time.Hour))}}, nil
 }
 
@@ -755,12 +972,73 @@ func (s *Service) getOpenIDToken(c *core.Ctx, in *struct {
 	IdentityId string
 	Logins     map[string]string
 }) (any, error) {
-	p, ls, err := s.authorize(c, in.IdentityId, in.Logins)
+	s.mu.Lock()
+	_, pp, err := s.identity(in.IdentityId)
+	var classic *bool
+	var mapped bool
+	if err == nil {
+		classic, mapped = pp.AllowClassicFlow, len(pp.RoleMappings) > 0
+	}
+	s.mu.Unlock()
+	switch {
+	case err != nil:
+		return nil, err
+	case mapped:
+		return nil, invalid("Basic (classic) flow is not supported with RoleMappings, please use enhanced flow.")
+	case classic != nil && !*classic:
+		return nil, invalid("Basic (classic) flow is not enabled, please use enhanced flow.")
+	}
+	p, ls, id, err := s.authorize(c, in.IdentityId, in.Logins, true)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{"IdentityId": in.IdentityId, "Token": s.token(p.IdentityPoolId, in.IdentityId, plain(ls), 10*time.Minute)}, nil
+	return map[string]string{"IdentityId": id, "Token": s.token(p.IdentityPoolId, id, plain(ls), 10*time.Minute)}, nil
 }
+
+var publicProviders = []string{"graph.facebook.com", "accounts.google.com", "www.amazon.com", "api.twitter.com", "appleid.apple.com", "www.digits.com"}
+
+// owner finds the identity of pool that holds login, if any; lock held.
+func (s *Service) owner(pool string, l Login) *Identity {
+	for _, x := range s.st.Identities {
+		if x.Pool == pool && slices.Contains(x.Logins, l) {
+			return x
+		}
+	}
+	return nil
+}
+
+// conflict reports whether two identities hold the same public provider with different users, which
+// stops them from merging (developer logins may differ).
+func conflict(p *Pool, a, b *Identity) bool {
+	for _, l := range a.Logins {
+		if l.Provider == p.DeveloperProviderName {
+			continue
+		}
+		for _, m := range b.Logins {
+			if m.Provider == l.Provider && m.Sub != l.Sub {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// absorb moves the logins of from into into and disables from; lock held.
+func absorb(into, from *Identity) {
+	for _, l := range from.Logins {
+		if !slices.Contains(into.Logins, l) {
+			into.Logins = append(slices.Clone(into.Logins), l)
+		}
+	}
+	now := time.Now()
+	from.Logins, from.Disabled, from.Modified, into.Modified = nil, "merged", now, now
+}
+
+var (
+	errMerge     = core.Errorf(400, "ResourceConflictException", "Cannot merge these identities.")
+	errNoDevProv = invalid("This identity pool does not support the specified developer provider.")
+	errNoAccess  = notAuthorized("You do not have access to this identity")
+)
 
 func (s *Service) developerToken(c *core.Ctx, in *struct {
 	IdentityPoolId, IdentityId string
@@ -771,44 +1049,77 @@ func (s *Service) developerToken(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	if len(in.Logins) == 0 {
+		return nil, invalid("Please specify at least one login provider")
+	}
 	dev := p.DeveloperProviderName
-	user, ok := in.Logins[dev]
-	if dev == "" || !ok {
-		return nil, invalid("The Logins map must hold the pool's developer provider name.")
+	social, user := map[string]string{}, ""
+	var devs []string
+	for k, v := range in.Logins {
+		if k != dev && (p.providerKnown(k) || strings.HasPrefix(k, "cognito-idp.") || slices.Contains(publicProviders, k)) {
+			social[k] = v
+		} else {
+			devs, user = append(devs, k), v
+		}
 	}
-	if in.TokenDuration < 0 || in.TokenDuration > 86400 {
-		return nil, invalid("TokenDuration must be between 1 and 86400 seconds.")
+	switch {
+	case len(devs) > 1:
+		return nil, invalid("An identity pool only supports one developer provider. The logins provided have more than one developer provider.")
+	case len(devs) == 0 || dev == "" || devs[0] != dev:
+		return nil, errNoDevProv
 	}
-	social := maps.Clone(in.Logins)
-	delete(social, dev)
 	ls, err := s.logins(c, p, social)
 	if err != nil {
 		return nil, err
 	}
 	all := append(plain(ls), Login{dev, user})
 	s.mu.Lock()
-	if x := s.st.Identities[in.IdentityId]; in.IdentityId != "" && (x == nil || x.Pool != p.IdentityPoolId) {
-		s.mu.Unlock()
-		return nil, notFound("Identity '%s' not found.", in.IdentityId)
-	}
-	x := s.link(p.IdentityPoolId, in.IdentityId, all)
+	x, err := s.attach(&p, in.IdentityId, all, false)
 	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	ttl := time.Duration(cmp.Or(in.TokenDuration, 900)) * time.Second
 	return map[string]string{"IdentityId": x.Id, "Token": s.token(p.IdentityPoolId, x.Id, all, ttl)}, nil
 }
 
-// developer finds a pool's identity by id or by developer user; lock held.
-func (s *Service) developer(pool, id, user string) (*Pool, *Identity, error) {
-	p, err := s.pool(pool)
-	if err != nil {
-		return nil, nil, err
+// attach links logins to identity id of pool p as GetOpenIdTokenForDeveloperIdentity does, merging the
+// identities that hold them; proven says a login of the request already proves the caller owns the identity.
+// A blank identity is absorbed by the one that holds a login. Lock held.
+func (s *Service) attach(p *Pool, id string, logins []Login, proven bool) (*Identity, error) {
+	if id == "" {
+		return s.link(p, "", logins)
 	}
-	for _, x := range s.st.Identities {
-		if x.Pool == pool && (x.Id == id || id == "" && slices.Contains(x.Logins, Login{p.DeveloperProviderName, user})) {
-			return p, x, nil
+	x := s.st.Identities[id]
+	switch {
+	case x == nil:
+		return nil, notFound("Identity '%s' not found.", id)
+	case x.Pool != p.IdentityPoolId:
+		return nil, notAuthorized("Access to Identity '%s' is forbidden.", id)
+	case x.Disabled == "merged": // a request for a merged-away identity goes to the one that took its logins
+		x = nil
+		for _, l := range logins {
+			if x = s.owner(p.IdentityPoolId, l); x != nil {
+				break
+			}
+		}
+		if x == nil {
+			return nil, errMismatch
 		}
 	}
-	return nil, nil, notFound("Identity not found for %s.", cmp.Or(id, user))
+	if x.Disabled != "" || len(x.Logins) > 0 && !proven && !slices.ContainsFunc(logins, func(l Login) bool { return slices.Contains(x.Logins, l) }) {
+		return nil, errMismatch
+	}
+	if len(x.Logins) == 0 { // blank: the identity that holds one of the logins wins
+		for _, l := range logins {
+			if o := s.owner(p.IdentityPoolId, l); o != nil {
+				absorb(o, x)
+				x = o
+				break
+			}
+		}
+	}
+	return s.link(p, x.Id, logins)
 }
 
 func (s *Service) lookupDeveloper(c *core.Ctx, in *struct {
@@ -816,15 +1127,39 @@ func (s *Service) lookupDeveloper(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, x, err := s.developer(in.IdentityPoolId, in.IdentityId, in.DeveloperUserIdentifier)
+	p, err := s.pool(in.IdentityPoolId)
 	if err != nil {
 		return nil, err
+	}
+	if in.IdentityId == "" && in.DeveloperUserIdentifier == "" {
+		return nil, invalid("Please specify either an identity id or developer user identifier")
+	}
+	var x *Identity
+	if in.DeveloperUserIdentifier != "" {
+		x = s.owner(p.IdentityPoolId, Login{p.DeveloperProviderName, in.DeveloperUserIdentifier})
+	}
+	if id := s.st.Identities[in.IdentityId]; in.IdentityId != "" {
+		switch {
+		case x != nil && x != id:
+			return nil, core.Errorf(400, "ResourceConflictException", "The provided user identifier and identity id do not match.")
+		case id != nil && id.Pool == p.IdentityPoolId:
+			x = id
+		}
+	}
+	if x == nil {
+		return nil, errNoAccess
 	}
 	users := []string{}
 	for _, l := range x.Logins {
 		if l.Provider == p.DeveloperProviderName {
 			users = append(users, l.Sub)
 		}
+	}
+	if in.DeveloperUserIdentifier != "" && len(users) > 0 { // a lookup by user names that user only
+		users = []string{in.DeveloperUserIdentifier}
+	}
+	if len(users) == 0 {
+		return nil, errNoAccess
 	}
 	return map[string]any{"IdentityId": x.Id, "DeveloperUserIdentifierList": users}, nil
 }
@@ -839,21 +1174,22 @@ func (s *Service) mergeDevelopers(c *core.Ctx, in *struct {
 		return nil, err
 	}
 	if in.DeveloperProviderName != p.DeveloperProviderName {
-		return nil, invalid("Developer provider name %q is not the pool's.", in.DeveloperProviderName)
+		return nil, errNoDevProv
 	}
-	_, src, err := s.developer(in.IdentityPoolId, "", in.SourceUserIdentifier)
-	if err != nil {
-		return nil, err
+	var ends [2]*Identity
+	for i, u := range []string{in.SourceUserIdentifier, in.DestinationUserIdentifier} {
+		if ends[i] = s.owner(p.IdentityPoolId, Login{in.DeveloperProviderName, u}); ends[i] == nil {
+			return nil, notFound("User '%s' not found.", u)
+		}
 	}
-	_, dst, err := s.developer(in.IdentityPoolId, "", in.DestinationUserIdentifier)
-	if err != nil {
-		return nil, err
-	}
+	src, dst := ends[0], ends[1]
 	if src != dst {
-		s.link(p.IdentityPoolId, dst.Id, src.Logins)
-		delete(s.st.Identities, src.Id)
+		if conflict(p, src, dst) {
+			return nil, errMerge
+		}
+		absorb(src, dst) // the source survives
 	}
-	return map[string]string{"IdentityId": dst.Id}, nil
+	return map[string]string{"IdentityId": src.Id}, nil
 }
 
 func (s *Service) unlinkDeveloper(c *core.Ctx, in *struct {
@@ -861,27 +1197,43 @@ func (s *Service) unlinkDeveloper(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, x, err := s.developer(in.IdentityPoolId, in.IdentityId, "")
+	p, err := s.pool(in.IdentityPoolId)
 	if err != nil {
 		return nil, err
 	}
+	x := s.st.Identities[in.IdentityId]
+	switch {
+	case x == nil || x.Pool != p.IdentityPoolId:
+		return nil, notFound("Identity '%s' not found.", in.IdentityId)
+	case in.DeveloperProviderName != p.DeveloperProviderName:
+		return nil, errNoDevProv
+	}
 	x.Logins = slices.DeleteFunc(slices.Clone(x.Logins), func(l Login) bool { return l == Login{in.DeveloperProviderName, in.DeveloperUserIdentifier} })
 	x.Modified = time.Now()
+	if len(x.Logins) == 0 {
+		x.Disabled = "unlinked"
+	}
 	return nil, nil
 }
 
 type identityShape struct {
 	IdentityId                     string
-	Logins                         []string
+	Logins                         []string `json:",omitempty"`
 	CreationDate, LastModifiedDate core.Time
 }
 
+// shape is an identity as AWS lists it: one entry for each login, and a disabled
+// identity as the pair "DISABLED" and its region.
 func (x *Identity) shape() identityShape {
-	providers := []string{}
+	var providers []string
 	for _, l := range x.Logins {
-		if !slices.Contains(providers, l.Provider) {
-			providers = append(providers, l.Provider)
-		}
+		providers = append(providers, l.Provider)
+	}
+	switch x.Disabled {
+	case "merged":
+		providers = []string{"DISABLED", region(x.Id)}
+	case "unlinked":
+		providers = []string{"DISABLED"}
 	}
 	return identityShape{x.Id, providers, core.Time(x.Created), core.Time(x.Modified)}
 }
@@ -889,13 +1241,14 @@ func (x *Identity) shape() identityShape {
 func (s *Service) listIdentities(c *core.Ctx, in *struct {
 	IdentityPoolId string
 	MaxResults     int
-	NextToken      string
+	NextToken      *string
+	HideDisabled   bool
 }) (any, error) {
 	s.mu.Lock()
 	_, err := s.pool(in.IdentityPoolId)
 	var all []identityShape
 	for _, x := range s.st.Identities {
-		if x.Pool == in.IdentityPoolId {
+		if x.Pool == in.IdentityPoolId && !(in.HideDisabled && x.Disabled != "") {
 			all = append(all, x.shape())
 		}
 	}
@@ -903,23 +1256,29 @@ func (s *Service) listIdentities(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
-	items, next := page(all, func(x identityShape) string { return x.IdentityId }, in.NextToken, in.MaxResults)
-	return map[string]any{"IdentityPoolId": in.IdentityPoolId, "Identities": items, "NextToken": next}, nil
+	token := ""
+	if in.NextToken != nil {
+		token = *in.NextToken
+	}
+	items, next := page(all, func(x identityShape) string { return x.IdentityId }, token, in.MaxResults)
+	out := map[string]any{"IdentityPoolId": in.IdentityPoolId, "Identities": items}
+	if next != "" {
+		out["NextToken"] = next
+	}
+	return out, nil
 }
 
 func (s *Service) describeIdentity(c *core.Ctx, in *struct{ IdentityId string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if x := s.st.Identities[in.IdentityId]; x != nil {
-		return x.shape(), nil
+	x, _, err := s.identity(in.IdentityId)
+	if err != nil {
+		return nil, err
 	}
-	return nil, notFound("Identity '%s' not found.", in.IdentityId)
+	return x.shape(), nil
 }
 
 func (s *Service) deleteIdentities(c *core.Ctx, in *struct{ IdentityIdsToDelete []string }) (any, error) {
-	if n := len(in.IdentityIdsToDelete); n == 0 || n > 60 {
-		return nil, invalid("IdentityIdsToDelete must hold 1 to 60 identity ids.")
-	}
 	s.mu.Lock()
 	for _, id := range in.IdentityIdsToDelete {
 		delete(s.st.Identities, id)
@@ -932,11 +1291,12 @@ func (s *Service) deleteIdentities(c *core.Ctx, in *struct{ IdentityIdsToDelete 
 
 // tagged finds the pool of an identity pool ARN; lock held.
 func (s *Service) tagged(arn string) (*Pool, error) {
-	_, _, _, res, _ := core.ParseARN(arn)
-	if id, ok := strings.CutPrefix(res, "identitypool/"); ok && s.st.Pools[id] != nil {
-		return s.st.Pools[id], nil
+	svc, _, _, res, ok := core.ParseARN(arn)
+	id, isPool := strings.CutPrefix(res, "identitypool/")
+	if !ok || svc != "cognito-identity" || !isPool {
+		return nil, invalid("ARN in SecureServiceAuthStrategy failed validation:")
 	}
-	return nil, notFound("Resource %s not found.", arn)
+	return s.pool(id)
 }
 
 func (s *Service) tagResource(c *core.Ctx, in *struct {
@@ -949,11 +1309,17 @@ func (s *Service) tagResource(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkTags(in.Tags); err != nil {
+		return nil, err
+	}
 	tags := maps.Clone(p.IdentityPoolTags)
 	if tags == nil {
 		tags = map[string]string{}
 	}
 	maps.Copy(tags, in.Tags)
+	if len(tags) > 50 {
+		return nil, invalid("The resultant tag set must not have more than 50 user tags.")
+	}
 	p.IdentityPoolTags = tags
 	return nil, nil
 }
@@ -991,12 +1357,15 @@ func (s *Service) listTags(c *core.Ctx, in *struct{ ResourceArn string }) (any, 
 // page sorts items by key and returns those after token, at most max (default 60).
 func page[T any](items []T, key func(T) string, token string, max int) ([]T, string) {
 	slices.SortFunc(items, func(a, b T) int { return strings.Compare(key(a), key(b)) })
+	if d, err := base64.StdEncoding.DecodeString(token); err == nil {
+		token = string(d)
+	}
 	items = items[sort.Search(len(items), func(i int) bool { return key(items[i]) > token }):]
 	if max <= 0 {
 		max = 60
 	}
 	if len(items) > max {
-		return items[:max], key(items[max-1])
+		return items[:max], base64.StdEncoding.EncodeToString([]byte(key(items[max-1])))
 	}
 	if items == nil {
 		items = []T{}

@@ -27,6 +27,7 @@ type writeInput struct {
 	ReturnValues                        string
 	ReturnValuesOnConditionCheckFailure string
 	ReturnConsumedCapacity              string
+	ReturnItemCollectionMetrics         string
 	Expected                            map[string]expected   // legacy
 	AttributeUpdates                    map[string]attrUpdate // legacy
 	ConditionalOperator                 string                // legacy
@@ -35,6 +36,22 @@ type writeInput struct {
 	cond   *node
 	acts   []action
 	insert bool // a duplicate key is DuplicateItemException, not a failed condition
+}
+
+// collectionMetrics is the ItemCollectionMetrics entry for a write: only tables with a local secondary
+// index have item collections. The size is the widest range DynamoDB reports.
+func collectionMetrics(ch *change) map[string]any {
+	if len(ch.t.LSIs) == 0 {
+		return nil
+	}
+	it, hash := ch.new, keyNames(ch.t.Keys)[0]
+	if it == nil {
+		it = ch.old
+	}
+	if it[hash] == nil { // deleting an item that was never there
+		return nil
+	}
+	return map[string]any{"ItemCollectionKey": Item{hash: it[hash]}, "SizeEstimateRangeGB": []float64{0, 1}}
 }
 
 // change is a planned write: the item before and after (nil when absent).
@@ -48,6 +65,24 @@ type change struct {
 }
 
 var errCondFailed = errors.New("conditional check failed")
+
+// itemFault is a problem with one item's key or index values. A transaction reports it as a
+// ValidationError cancellation reason; every other call answers it as a plain error.
+type itemFault struct{ error }
+
+func (e itemFault) Unwrap() error { return e.error }
+
+// fault marks err as an itemFault, except the errors DynamoDB answers for the whole request.
+func fault(err error) error {
+	if err == nil {
+		return nil
+	}
+	m := core.AsError(err).Msg
+	if strings.Contains(m, "cannot contain an empty") || strings.HasPrefix(m, "Attribute name is too large") || strings.Contains(m, "Supplied AttributeValue") || strings.HasPrefix(m, "Item size") || strings.Contains(m, "contains duplicates") || isNumErr(err) {
+		return err
+	}
+	return itemFault{err}
+}
 
 // plan works out one write without applying it; lock held. op is Put,
 // Update, Delete or ConditionCheck. Request errors are returned; a failed
@@ -67,11 +102,11 @@ func (s *Service) plan(c *core.Ctx, op string, in *writeInput) (*change, error) 
 			return nil, err
 		}
 		if err := t.fits(in.Item); err != nil {
-			return nil, err
+			return nil, fault(err)
 		}
 		key = pick(in.Item, keyNames(t.Keys)...)
 	} else if err := t.checkKey(key); err != nil {
-		return nil, err
+		return nil, fault(err)
 	}
 	cond := in.cond
 	if cond == nil {
@@ -120,7 +155,9 @@ func (s *Service) plan(c *core.Ctx, op string, in *writeInput) (*change, error) 
 			base = key
 		}
 		if ch.new, ch.fail = apply(base, acts); ch.fail == nil {
-			ch.fail = t.fits(ch.new)
+			if ch.fail = t.fits(ch.new); ch.fail != nil && strings.HasPrefix(core.AsError(ch.fail).Msg, "Item size") {
+				ch.fail = errVal("Item size to update has exceeded the maximum allowed size") // a transaction cancels with it
+			}
 		}
 		for _, a := range acts {
 			ch.paths = append(ch.paths, a.path)
@@ -180,6 +217,16 @@ func capacities(mode string, units map[string]float64) []map[string]any {
 	return out
 }
 
+// txCapacities is capacities for a transaction, which also names the kind of units
+// (ReadCapacityUnits or WriteCapacityUnits).
+func txCapacities(mode string, units map[string]float64, kind string) []map[string]any {
+	caps := capacities(mode, units)
+	for _, cc := range caps {
+		cc[kind] = cc["CapacityUnits"]
+	}
+	return caps
+}
+
 func writeUnits(ch *change) float64 {
 	return math.Ceil(float64(max(itemSize(ch.old), itemSize(ch.new), 1)) / 1024)
 }
@@ -235,6 +282,9 @@ func (s *Service) write(c *core.Ctx, op string, in *writeInput, returns ...strin
 	}
 	if cc := consumed(in.ReturnConsumedCapacity, ch.t.Name, writeUnits(ch)); cc != nil {
 		out["ConsumedCapacity"] = cc
+	}
+	if m := collectionMetrics(ch); m != nil && in.ReturnItemCollectionMetrics == "SIZE" {
+		out["ItemCollectionMetrics"] = m
 	}
 	return out, nil
 }
@@ -293,7 +343,7 @@ func (s *Service) get(c *core.Ctx, in *readInput) (map[string]any, error) {
 		return nil, err
 	}
 	if err := t.checkKey(in.Key); err != nil {
-		return nil, err
+		return nil, fault(err)
 	}
 	paths, err := x.projection(in.ProjectionExpression)
 	if err != nil {
@@ -485,13 +535,30 @@ func (s *Service) search(c *core.Ctx, in *readInput, query bool) (map[string]any
 	}
 	slices.SortFunc(items, byOrder)
 	if start := in.ExclusiveStartKey; start != nil {
+		const invalid = "The provided starting key is invalid"
 		if err := checkItem(start); err != nil {
-			return nil, err
+			switch m := core.AsError(err).Msg; {
+			case strings.Contains(m, "Supplied AttributeValue"):
+				return nil, errVal("%s: %s", invalid, m)
+			case isNumErr(err):
+				return nil, err
+			}
+			return nil, errVal(invalid)
 		}
+		bad, partial := len(start) != len(lastKey), len(start) < len(lastKey)
 		for _, n := range lastKey {
 			if start[n] == nil || start[n].kind() != t.attrType(n) {
-				return nil, errVal("The provided starting key is invalid: The provided key element does not match the schema")
+				bad = true
 			}
+		}
+		for n := range start {
+			partial = partial && slices.Contains(lastKey, n)
+		}
+		if bad {
+			if partial && !query && ix == nil { // a base-table scan cursor with some key parts missing
+				return nil, errVal("%s: The provided key element does not match the schema", invalid)
+			}
+			return nil, errVal(invalid)
 		}
 		for i, h := range hashes {
 			if query && !equal(start[h], pks[i]) {
@@ -705,7 +772,8 @@ func (s *Service) batchWrite(c *core.Ctx, in *struct {
 		PutRequest    *writeInput
 		DeleteRequest *writeInput
 	}
-	ReturnConsumedCapacity string
+	ReturnConsumedCapacity      string
+	ReturnItemCollectionMetrics string
 }) (any, error) {
 	n := 0
 	for _, reqs := range in.RequestItems {
@@ -744,14 +812,20 @@ func (s *Service) batchWrite(c *core.Ctx, in *struct {
 			chs = append(chs, ch)
 		}
 	}
-	units := map[string]float64{}
+	units, metrics := map[string]float64{}, map[string][]map[string]any{}
 	for _, ch := range chs {
 		s.commit(ch)
 		units[ch.t.Name] += writeUnits(ch)
+		if m := collectionMetrics(ch); m != nil {
+			metrics[ch.t.Name] = append(metrics[ch.t.Name], m)
+		}
 	}
 	out := map[string]any{"UnprocessedItems": map[string]any{}}
 	if caps := capacities(in.ReturnConsumedCapacity, units); caps != nil {
 		out["ConsumedCapacity"] = caps
+	}
+	if in.ReturnItemCollectionMetrics == "SIZE" && len(metrics) > 0 {
+		out["ItemCollectionMetrics"] = metrics
 	}
 	return out, nil
 }
@@ -760,8 +834,9 @@ func (s *Service) transactWrite(c *core.Ctx, in *struct {
 	TransactItems []struct {
 		ConditionCheck, Put, Delete, Update *writeInput
 	}
-	ClientRequestToken     string
-	ReturnConsumedCapacity string
+	ClientRequestToken          string
+	ReturnConsumedCapacity      string
+	ReturnItemCollectionMetrics string
 }) (any, error) {
 	if n := len(in.TransactItems); n == 0 || n > 100 {
 		return nil, errVal("1 validation error detected: Value at 'transactItems' failed to satisfy constraint: Member must have length less than or equal to 100 and greater than or equal to 1")
@@ -783,7 +858,7 @@ func (s *Service) transactWrite(c *core.Ctx, in *struct {
 		ops[i] = txOp{op, w}
 	}
 	b, _ := json.Marshal(in.TransactItems)
-	return s.transact(c, ops, in.ClientRequestToken, b, in.ReturnConsumedCapacity)
+	return s.transact(c, ops, in.ClientRequestToken, b, in.ReturnConsumedCapacity, in.ReturnItemCollectionMetrics == "SIZE")
 }
 
 // txOp is one write of a transaction: op is Put, Update, Delete or ConditionCheck.
@@ -795,7 +870,7 @@ type txOp struct {
 // transact runs a transaction of writes all or nothing. request is the
 // request's content, which tells a retry from a different request with the
 // same token.
-func (s *Service) transact(c *core.Ctx, ops []txOp, tok string, request []byte, returnCapacity string) (any, error) {
+func (s *Service) transact(c *core.Ctx, ops []txOp, tok string, request []byte, returnCapacity string, wantMetrics bool) (any, error) {
 	sum := sha256.Sum256(request)
 	hash, tk := hex.EncodeToString(sum[:]), c.Account+"/"+tok
 	s.mu.Lock()
@@ -814,6 +889,12 @@ func (s *Service) transact(c *core.Ctx, ops []txOp, tok string, request []byte, 
 	for i, o := range ops {
 		op, w := o.op, o.w
 		ch, err := s.plan(c, op, w)
+		var f itemFault
+		if errors.As(err, &f) {
+			reasons[i] = map[string]any{"Code": "ValidationError", "Message": core.AsError(f.error).Msg}
+			codes, failed = append(codes, "ValidationError"), true
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -841,10 +922,13 @@ func (s *Service) transact(c *core.Ctx, ops []txOp, tok string, request []byte, 
 		msg := "Transaction cancelled, please refer cancellation reasons for specific reasons [" + strings.Join(codes, ", ") + "]"
 		return nil, &apiError{core.Errorf(400, "TransactionCanceledException", "%s", msg), map[string]any{"CancellationReasons": reasons, "Message": msg}}
 	}
-	units := map[string]float64{}
+	units, metrics := map[string]float64{}, map[string][]map[string]any{}
 	for i, ch := range chs {
 		if ops[i].op != "ConditionCheck" {
 			s.commit(ch)
+			if m := collectionMetrics(ch); m != nil && wantMetrics {
+				metrics[ch.t.Name] = append(metrics[ch.t.Name], m)
+			}
 		}
 		units[ch.t.Name] += 2 * writeUnits(ch) // transactions cost double
 	}
@@ -858,28 +942,61 @@ func (s *Service) transact(c *core.Ctx, ops []txOp, tok string, request []byte, 
 		s.st.Tokens[tk] = token{hash, time.Now()}
 		s.j.Put("x/"+tk, s.st.Tokens[tk])
 	}
-	if caps := capacities(returnCapacity, units); caps != nil {
-		return map[string]any{"ConsumedCapacity": caps}, nil
+	out := map[string]any{}
+	if caps := txCapacities(returnCapacity, units, "WriteCapacityUnits"); caps != nil {
+		out["ConsumedCapacity"] = caps
 	}
-	return nil, nil
+	if len(metrics) > 0 {
+		out["ItemCollectionMetrics"] = metrics
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func (s *Service) transactGet(c *core.Ctx, in *struct {
-	TransactItems []struct{ Get readInput }
+	TransactItems          []struct{ Get readInput }
+	ReturnConsumedCapacity string
 }) (any, error) {
 	if n := len(in.TransactItems); n == 0 || n > 100 {
 		return nil, errVal("1 validation error detected: Value at 'transactItems' failed to satisfy constraint: Member must have length less than or equal to 100 and greater than or equal to 1")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	resp := make([]map[string]any, len(in.TransactItems))
+	resp, units := make([]map[string]any, len(in.TransactItems)), map[string]float64{}
+	reasons, codes, failed, seen := make([]map[string]any, len(resp)), make([]string, len(resp)), false, map[string]bool{}
 	for i, ti := range in.TransactItems {
+		kb, _ := json.Marshal(ti.Get.Key)
+		if id := ti.Get.TableName + "\x00" + string(kb); seen[id] {
+			return nil, errVal("Transaction request cannot include multiple operations on one item")
+		} else {
+			seen[id] = true
+		}
 		var err error
-		if resp[i], err = s.get(c, &ti.Get); err != nil {
+		reasons[i], codes[i] = map[string]any{"Code": "None"}, "None"
+		var f itemFault
+		if resp[i], err = s.get(c, &ti.Get); errors.As(err, &f) {
+			reasons[i], codes[i], failed = map[string]any{"Code": "ValidationError", "Message": core.AsError(f.error).Msg}, "ValidationError", true
+			continue
+		} else if err != nil {
 			return nil, err
 		}
+		it, _ := resp[i]["Item"].(Item)
+		if len(it) == 0 { // a projection that matches nothing leaves the entry empty
+			delete(resp[i], "Item")
+		}
+		units[ti.Get.TableName] += 2 * readUnits(itemSize(it), true) // transactions cost double
 	}
-	return map[string]any{"Responses": resp}, nil
+	if failed {
+		msg := "Transaction cancelled, please refer cancellation reasons for specific reasons [" + strings.Join(codes, ", ") + "]"
+		return nil, &apiError{core.Errorf(400, "TransactionCanceledException", "%s", msg), map[string]any{"CancellationReasons": reasons, "Message": msg}}
+	}
+	out := map[string]any{"Responses": resp}
+	if caps := txCapacities(in.ReturnConsumedCapacity, units, "ReadCapacityUnits"); caps != nil {
+		out["ConsumedCapacity"] = caps
+	}
+	return out, nil
 }
 
 // ---- legacy (pre-expression) parameters, translated to expression trees ----
@@ -904,6 +1021,10 @@ type attrUpdate struct {
 var legacyOps = map[string]string{"EQ": "=", "NE": "<>", "LE": "<=", "LT": "<", "GE": ">=", "GT": ">", "NOT_NULL": "attribute_exists",
 	"NULL": "attribute_not_exists", "CONTAINS": "contains", "NOT_CONTAINS": "contains", "BEGINS_WITH": "begins_with", "BETWEEN": "between", "IN": "in"}
 
+// legacyKinds are the value types each legacy comparison operator accepts (the others take any).
+var legacyKinds = map[string][]string{"LE": {"S", "N", "B"}, "LT": {"S", "N", "B"}, "GE": {"S", "N", "B"}, "GT": {"S", "N", "B"},
+	"BETWEEN": {"S", "N", "B"}, "BEGINS_WITH": {"S", "B"}, "CONTAINS": {"S", "N", "B"}, "NOT_CONTAINS": {"S", "N", "B"}, "IN": {"S", "N", "B"}}
+
 var legacyArgs = map[string]int{"NOT_NULL": 0, "NULL": 0, "BETWEEN": 2, "IN": -1}
 
 func legacyNode(name string, c condition) (*node, error) {
@@ -920,7 +1041,15 @@ func legacyNode(name string, c condition) (*node, error) {
 		if err := v.check(); err != nil {
 			return nil, err
 		}
+		if ok, limited := legacyKinds[c.ComparisonOperator]; limited && !slices.Contains(ok, v.kind()) {
+			return nil, errVal("One or more parameter values were invalid: ComparisonOperator %s is not valid for %s AttributeValue type", c.ComparisonOperator, v.kind())
+		}
 		n.args = append(n.args, &node{op: "value", val: v})
+	}
+	if c.ComparisonOperator == "BETWEEN" {
+		if o, ok := compare(c.AttributeValueList[0], c.AttributeValueList[1]); ok && o > 0 {
+			return nil, errVal("One or more parameter values were invalid: The BETWEEN condition was provided a range where the lower bound is greater than the upper bound")
+		}
 	}
 	if c.ComparisonOperator == "NOT_CONTAINS" {
 		n = &node{op: "not", args: []*node{n}}

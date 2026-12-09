@@ -51,9 +51,17 @@ func provisioned(name string) *kafka.CreateClusterInput {
 			SecurityGroups: []string{"sg-1"}}, Tags: map[string]string{"team": "a"}}
 }
 
+// describe waits for a cluster to finish creating (a cluster without a broker takes a moment) and returns it.
 func describe(t *testing.T, c *kafka.Client, arn *string) *types.ClusterInfo {
 	t.Helper()
-	return must(c.DescribeCluster(ctx, &kafka.DescribeClusterInput{ClusterArn: arn})).ClusterInfo
+	for range 100 {
+		if info := must(c.DescribeCluster(ctx, &kafka.DescribeClusterInput{ClusterArn: arn})).ClusterInfo; info.State != types.ClusterStateCreating {
+			return info
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("cluster is still CREATING")
+	return nil
 }
 
 func TestClusters(t *testing.T) {
@@ -81,8 +89,8 @@ func TestClusters(t *testing.T) {
 		t.Fatalf("describe v2 %+v", v2)
 	}
 	bb := must(c.GetBootstrapBrokers(ctx, &kafka.GetBootstrapBrokersInput{ClusterArn: arn}))
-	if !strings.HasPrefix(*bb.BootstrapBrokerString, "127.0.0.1:") || *bb.BootstrapBrokerStringTls != *bb.BootstrapBrokerString ||
-		*bb.BootstrapBrokerStringSaslScram != *bb.BootstrapBrokerString || *bb.BootstrapBrokerStringSaslIam != *bb.BootstrapBrokerString {
+	// a default cluster takes TLS only: the other strings follow its security
+	if !strings.HasPrefix(*bb.BootstrapBrokerStringTls, "127.0.0.1:") || bb.BootstrapBrokerString != nil || bb.BootstrapBrokerStringSaslScram != nil || bb.BootstrapBrokerStringSaslIam != nil {
 		t.Fatalf("bootstrap brokers %+v", bb)
 	}
 	nodes := must(c.ListNodes(ctx, &kafka.ListNodesInput{ClusterArn: arn})).NodeInfoList
@@ -135,6 +143,10 @@ func TestClusters(t *testing.T) {
 	wantCode(t, err, "NotFoundException")
 
 	secrets := []string{"arn:aws:secretsmanager:us-east-1:000000000000:secret:AmazonMSK_alice-abc", "arn:aws:secretsmanager:us-east-1:000000000000:secret:AmazonMSK_bob-def"}
+	_, err = c.BatchAssociateScramSecret(ctx, &kafka.BatchAssociateScramSecretInput{ClusterArn: arn, SecretArnList: secrets})
+	wantCode(t, err, "BadRequestException") // SASL/SCRAM is not enabled yet
+	must(c.UpdateSecurity(ctx, &kafka.UpdateSecurityInput{ClusterArn: arn, CurrentVersion: describe(t, c, arn).CurrentVersion,
+		ClientAuthentication: &types.ClientAuthentication{Sasl: &types.Sasl{Scram: &types.Scram{Enabled: aws.Bool(true)}}}}))
 	must(c.BatchAssociateScramSecret(ctx, &kafka.BatchAssociateScramSecretInput{ClusterArn: arn, SecretArnList: secrets}))
 	must(c.BatchDisassociateScramSecret(ctx, &kafka.BatchDisassociateScramSecretInput{ClusterArn: arn, SecretArnList: secrets[:1]}))
 	if l := must(c.ListScramSecrets(ctx, &kafka.ListScramSecretsInput{ClusterArn: arn})).SecretArnList; !slices.Equal(l, secrets[1:]) {
@@ -158,6 +170,7 @@ func TestClusters(t *testing.T) {
 	wantCode(t, err, "NotFoundException")
 
 	// state survives Save and Load
+	ver := *describe(t, c, arn).CurrentVersion
 	b := must(svc.Save())
 	svc.Reset()
 	if l := must(c.ListClustersV2(ctx, &kafka.ListClustersV2Input{})).ClusterInfoList; len(l) != 0 {
@@ -166,7 +179,7 @@ func TestClusters(t *testing.T) {
 	if err := svc.Load(b); err != nil {
 		t.Fatal(err)
 	}
-	if again := describe(t, c, arn); *again.CurrentVersion != *info.CurrentVersion || again.Tags["env"] != "dev" {
+	if again := describe(t, c, arn); *again.CurrentVersion != ver || again.Tags["env"] != "dev" {
 		t.Fatalf("after load %+v", again)
 	}
 
@@ -185,6 +198,7 @@ func TestUpdates(t *testing.T) {
 	cfg := must(c.CreateConfiguration(ctx, &kafka.CreateConfigurationInput{Name: aws.String("up"),
 		ServerProperties: []byte("auto.create.topics.enable=true\n")}))
 	current := func() *string { return describe(t, c, arn).CurrentVersion }
+	current()
 
 	_, err := c.UpdateBrokerCount(ctx, &kafka.UpdateBrokerCountInput{ClusterArn: arn, CurrentVersion: aws.String("K0"), TargetNumberOfBrokerNodes: aws.Int32(4)})
 	wantCode(t, err, "BadRequestException")
@@ -222,7 +236,7 @@ func TestUpdates(t *testing.T) {
 	wantCode(t, err, "NotFoundException")
 
 	compat := must(c.GetCompatibleKafkaVersions(ctx, &kafka.GetCompatibleKafkaVersionsInput{ClusterArn: arn})).CompatibleKafkaVersions
-	if len(compat) != 1 || *compat[0].SourceVersion != "3.9.x" || len(compat[0].TargetVersions) != 0 {
+	if len(compat) != 1 || *compat[0].SourceVersion != "3.9.x" || !slices.Equal(compat[0].TargetVersions, []string{"3.9.x.kraft"}) {
 		t.Fatalf("compatible versions %+v", compat)
 	}
 	vs := must(c.ListKafkaVersions(ctx, &kafka.ListKafkaVersionsInput{})).KafkaVersions
@@ -277,10 +291,18 @@ func TestConfigurations(t *testing.T) {
 	_, err = c.CreateCluster(ctx, in)
 	wantCode(t, err, "BadRequestException")
 
+	_, err = c.DeleteConfiguration(ctx, &kafka.DeleteConfigurationInput{Arn: cfg.Arn})
+	wantCode(t, err, "BadRequestException") // a cluster uses it
+	describe(t, c, arn)
+	must(c.DeleteCluster(ctx, &kafka.DeleteClusterInput{ClusterArn: arn}))
 	del := must(c.DeleteConfiguration(ctx, &kafka.DeleteConfigurationInput{Arn: cfg.Arn}))
 	if del.State != types.ConfigurationStateDeleting {
 		t.Fatalf("delete %+v", del)
 	}
+	if d := must(c.DescribeConfiguration(ctx, &kafka.DescribeConfigurationInput{Arn: cfg.Arn})); d.State != types.ConfigurationStateDeleting {
+		t.Fatalf("describe deleting %+v", d)
+	}
+	time.Sleep(2100 * time.Millisecond)
 	_, err = c.DescribeConfiguration(ctx, &kafka.DescribeConfigurationInput{Arn: cfg.Arn})
 	var bad *types.BadRequestException // Terraform takes this error, with this message, for a deleted configuration
 	if !errors.As(err, &bad) || !strings.Contains(*bad.Message, "Configuration ARN does not exist") {
@@ -374,4 +396,80 @@ func TestBrokerInDocker(t *testing.T) {
 	if _, ok := h.Endpoint("kafka:" + *arn); ok {
 		t.Fatal("endpoint left behind")
 	}
+}
+
+// TestAWSErrors checks the refusals AWS gives before any work: a cluster that is still creating, a bad
+// or foreign ARN, a missing one, and the cluster policy's version lock.
+func TestAWSErrors(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///nonexistent")
+	_, _, c := start(t)
+	arn := must(c.CreateCluster(ctx, provisioned("fresh"))).ClusterArn
+	_, err := c.ListNodes(ctx, &kafka.ListNodesInput{ClusterArn: arn})
+	if err == nil || !strings.Contains(err.Error(), "You can't list the nodes for a cluster that is in the CREATING state.") {
+		t.Fatalf("list nodes while creating: %v", err)
+	}
+	_, err = c.DeleteCluster(ctx, &kafka.DeleteClusterInput{ClusterArn: arn})
+	wantCode(t, err, "BadRequestException")
+	describe(t, c, arn)
+
+	_, err = c.ListNodes(ctx, &kafka.ListNodesInput{ClusterArn: aws.String("not-an-arn")})
+	wantCode(t, err, "BadRequestException")
+	_, err = c.DescribeClusterV2(ctx, &kafka.DescribeClusterV2Input{ClusterArn: aws.String("arn:aws:kafka:us-east-1:111111111111:cluster/x/y-2")})
+	wantCode(t, err, "AccessDeniedException")
+	_, err = c.DescribeClusterV2(ctx, &kafka.DescribeClusterV2Input{ClusterArn: aws.String(*arn + "0")})
+	if err == nil || !strings.Contains(err.Error(), "The requested resource doesn\u2019t exist.") {
+		t.Fatalf("missing cluster: %v", err)
+	}
+
+	policy := `{"Statement":[{"Effect":"Allow","Principal":"*","Action":"kafka:*","Resource":"*"}]}`
+	_, err = c.GetClusterPolicy(ctx, &kafka.GetClusterPolicyInput{ClusterArn: arn})
+	wantCode(t, err, "NotFoundException")
+	_, err = c.PutClusterPolicy(ctx, &kafka.PutClusterPolicyInput{ClusterArn: arn, Policy: aws.String(`{"Statement":[{"Principal":"*"}]}`)})
+	wantCode(t, err, "BadRequestException")
+	v1 := must(c.PutClusterPolicy(ctx, &kafka.PutClusterPolicyInput{ClusterArn: arn, Policy: aws.String(policy)})).CurrentVersion
+	must(c.PutClusterPolicy(ctx, &kafka.PutClusterPolicyInput{ClusterArn: arn, Policy: aws.String(policy), CurrentVersion: v1}))
+	_, err = c.PutClusterPolicy(ctx, &kafka.PutClusterPolicyInput{ClusterArn: arn, Policy: aws.String(policy), CurrentVersion: v1})
+	if err == nil || !strings.Contains(err.Error(), "isn\u2019t current") {
+		t.Fatalf("stale policy version: %v", err)
+	}
+	must(c.DeleteClusterPolicy(ctx, &kafka.DeleteClusterPolicyInput{ClusterArn: arn}))
+
+	_, err = c.ListConfigurations(ctx, &kafka.ListConfigurationsInput{MaxResults: aws.Int32(101)})
+	wantCode(t, err, "BadRequestException")
+}
+
+func TestReplicators(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///nonexistent")
+	_, _, c := start(t)
+	cluster := func(name string) types.KafkaCluster {
+		return types.KafkaCluster{AmazonMskCluster: &types.AmazonMskCluster{MskClusterArn: aws.String("arn:aws:kafka:us-east-1:000000000000:cluster/" + name + "/00000000-0000-0000-0000-00000000000" + name[:1] + "-2")},
+			VpcConfig: &types.KafkaClusterClientVpcConfig{SubnetIds: []string{"subnet-1", "subnet-2"}}}
+	}
+	in := &kafka.CreateReplicatorInput{ReplicatorName: aws.String("rep"), ServiceExecutionRoleArn: aws.String("arn:aws:iam::000000000000:role/r"),
+		KafkaClusters: []types.KafkaCluster{cluster("a"), cluster("b")}, ReplicationInfoList: []types.ReplicationInfo{{
+			SourceKafkaClusterArn: cluster("a").AmazonMskCluster.MskClusterArn, TargetKafkaClusterArn: cluster("b").AmazonMskCluster.MskClusterArn,
+			TargetCompressionType: types.TargetCompressionTypeNone, TopicReplication: &types.TopicReplication{TopicsToReplicate: []string{".*"}},
+			ConsumerGroupReplication: &types.ConsumerGroupReplication{ConsumerGroupsToReplicate: []string{".*"}}}}}
+	out := must(c.CreateReplicator(ctx, in))
+	if out.ReplicatorState != types.ReplicatorStateCreating {
+		t.Fatalf("create %+v", out)
+	}
+	d := must(c.DescribeReplicator(ctx, &kafka.DescribeReplicatorInput{ReplicatorArn: out.ReplicatorArn}))
+	// the clusters do not exist: the replicator fails, and its clusters have aliases
+	if d.ReplicatorState != types.ReplicatorStateFailed || *d.StateInfo.Code != "InvalidInput.InvalidKafkaCluster" ||
+		*d.KafkaClusters[0].KafkaClusterAlias != "a-00000000000"+"a" {
+		t.Fatalf("describe %+v", d)
+	}
+	_, err := c.CreateReplicator(ctx, in)
+	wantCode(t, err, "ConflictException")
+	in.ServiceExecutionRoleArn = aws.String("arn:aws:iam::111111111111:role/r")
+	in.ReplicatorName = aws.String("rep2")
+	_, err = c.CreateReplicator(ctx, in)
+	wantCode(t, err, "AccessDeniedException")
+	if l := must(c.ListReplicators(ctx, &kafka.ListReplicatorsInput{})).Replicators; len(l) != 1 {
+		t.Fatalf("list %+v", l)
+	}
+	must(c.DeleteReplicator(ctx, &kafka.DeleteReplicatorInput{ReplicatorArn: out.ReplicatorArn}))
+	_, err = c.DescribeReplicator(ctx, &kafka.DescribeReplicatorInput{ReplicatorArn: out.ReplicatorArn})
+	wantCode(t, err, "NotFoundException")
 }

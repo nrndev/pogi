@@ -77,6 +77,7 @@ func (s *Service) netOps() map[string]core.Handler {
 		"ModifyVpcEndpoint":                  core.H(s.modifyEndpoint),
 		"DeleteVpcEndpoints":                 core.H(s.deleteEndpoints),
 		"DescribePrefixLists":                core.H(s.describePrefixLists),
+		"DescribeVpcEndpointServices":        core.H(s.describeEndpointServices),
 		"CreateManagedPrefixList":            core.H(s.createPrefixList),
 		"DescribeManagedPrefixLists":         core.H(s.describeManagedLists),
 		"GetManagedPrefixListEntries":        core.H(s.prefixListEntries),

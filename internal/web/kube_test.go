@@ -104,7 +104,7 @@ func TestGKECreateShort(t *testing.T) {
 // The kubeconfig download: unknown cluster is 404, a cluster with no API server yet is 409, both say why.
 func TestKubeconfigErrors(t *testing.T) {
 	dockertest.Start(t, 0, true) // no engine: the clusters stay metadata, so no container is left behind
-	c := start(t, "eks", "container", "azaks", "arm")
+	c := start(t, "eks", "ec2", "container", "azaks", "arm")
 	get := func(path string) (int, string) {
 		res, err := c.c.Get(c.base + path)
 		if err != nil {

@@ -128,6 +128,24 @@ func (c *Call) resolveLocked(t *rtype) *Resource {
 	return nil
 }
 
+// notFoundText lets a service word the engine's own not-found errors (read, update and delete of a
+// resource): by service name, a function of the call and the resource type that returns the message.
+// An empty answer keeps the engine's wording.
+var notFoundText = map[string]func(c *Call, typ string) string{}
+
+// badTokenText is the message of a service whose list calls refuse a bad page token in its own words.
+var badTokenText = map[string]string{}
+
+// missing is the not-found error of the call's own resource type.
+func (c *Call) missing() error {
+	if f := notFoundText[c.Svc.meta.Name]; f != nil {
+		if msg := f(c, c.op.typ.name); msg != "" {
+			return c.NotFound("%s", msg)
+		}
+	}
+	return c.NotFound("%s not found", c.op.typ.name)
+}
+
 // idLike says whether a member is named like an identifier.
 func idLike(member string) bool {
 	n := norm(member)
@@ -335,7 +353,7 @@ func (c *Call) create() (map[string]any, error) {
 func (c *Call) read() (map[string]any, error) {
 	r := c.resolve(c.op.typ)
 	if r == nil {
-		return nil, c.NotFound("%s not found", c.op.typ.name)
+		return nil, c.missing()
 	}
 	r = r.clone()
 	c.Res = r
@@ -349,7 +367,7 @@ func (c *Call) update() (map[string]any, error) {
 	r := c.resolveLocked(t)
 	if r == nil {
 		s.mu.Unlock()
-		return nil, c.NotFound("%s not found", t.name)
+		return nil, c.missing()
 	}
 	if r.Data == nil {
 		r.Data = map[string]any{}
@@ -371,7 +389,7 @@ func (c *Call) del() (map[string]any, error) {
 	r := c.resolveLocked(c.op.typ)
 	if r == nil {
 		s.mu.Unlock()
-		return nil, c.NotFound("%s not found", c.op.typ.name)
+		return nil, c.missing()
 	}
 	delete(s.st.Res, r.skey())
 	cp := r.clone()
@@ -521,6 +539,9 @@ func (c *Call) list() (map[string]any, error) {
 			b, _ := base64.RawURLEncoding.DecodeString(tok) // the number check below rejects a bad token
 			var err error
 			if off, err = strconv.Atoi(string(b)); err != nil || off < 0 {
+				if msg := badTokenText[c.Svc.meta.Name]; msg != "" {
+					return nil, c.Invalid("%s", msg)
+				}
 				return nil, c.Invalid("Invalid %s: %s", pg.in, tok)
 			}
 		}

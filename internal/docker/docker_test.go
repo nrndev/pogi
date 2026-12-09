@@ -458,3 +458,71 @@ func TestMine(t *testing.T) {
 		}
 	}
 }
+
+// Close removes the images this Client pulled from pogi's own registry, unless the state is saved in a data dir.
+func TestCloseRemovesOwnRegistryImages(t *testing.T) {
+	for _, dir := range []string{"", t.TempDir()} {
+		var mu sync.Mutex
+		var removed []string
+		srv, _ := failEngine(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete:
+				mu.Lock()
+				removed = append(removed, strings.TrimPrefix(r.URL.Path, "/v1.54/images/"))
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			case strings.HasSuffix(r.URL.Path, "/containers/json"):
+				io.WriteString(w, `[]`)
+			case strings.HasSuffix(r.URL.Path, "/volumes"):
+				io.WriteString(w, `{"Volumes":[]}`)
+			}
+		})
+		c := New(Options{Host: "tcp://" + srv.Listener.Addr().String(), ECR: "localhost:4510", DataDir: dir})
+		ctx := context.Background()
+		for _, img := range []string{"localhost:4510/pogipush/web:1", "nginx:1"} {
+			if err := c.Pull(ctx, img); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c.Close()
+		if dir == "" && !slices.Equal(removed, []string{"localhost:4510/pogipush/web:1"}) {
+			t.Fatalf("removed %v, want only the image from pogi's own registry", removed)
+		}
+		if dir != "" && len(removed) != 0 {
+			t.Fatalf("with a data dir the images stay; removed %v", removed)
+		}
+	}
+}
+
+// Sweep removes images (AMIs) of a pogi that no longer runs, but not those of a live owner or a data dir.
+func TestSweepImages(t *testing.T) {
+	host, _ := os.Hostname()
+	dead, live := host+"/"+strconv.Itoa(deadPID(t))+"/x", host+"/"+strconv.Itoa(os.Getpid())+"/y"
+	var mu sync.Mutex
+	var removed []string
+	srv, _ := failEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			removed = append(removed, r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:])
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasSuffix(r.URL.Path, "/images/json"):
+			fmt.Fprintf(w, `[{"Id":"orphan","Labels":{%q:"true",%q:%q}},{"Id":"live","Labels":{%q:"true",%q:%q}},{"Id":"data","Labels":{%q:"true",%q:%q,%q:"/srv/d"}}]`,
+				LabelManaged, LabelOwner, dead, LabelManaged, LabelOwner, live, LabelManaged, LabelOwner, dead, LabelData)
+		case strings.HasSuffix(r.URL.Path, "/containers/json"):
+			io.WriteString(w, `[]`)
+		case strings.HasSuffix(r.URL.Path, "/volumes"):
+			io.WriteString(w, `{"Volumes":[]}`)
+		}
+	})
+	addr := "tcp://" + srv.Listener.Addr().String()
+	New(Options{Host: addr, Keep: true}).Sweep()
+	if len(removed) != 0 {
+		t.Fatalf("with Keep nothing goes; removed %v", removed)
+	}
+	New(Options{Host: addr}).Sweep()
+	if !slices.Equal(removed, []string{"orphan"}) {
+		t.Fatalf("removed %v, want only the image of the pogi that no longer runs", removed)
+	}
+}

@@ -8,10 +8,14 @@
 package appconfig
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,11 +35,12 @@ type Service struct {
 }
 
 type state struct {
-	Apps       map[string]*app         `json:"apps"`         // account/region/id
-	Strategies map[string]*strategy    `json:"strategies"`   // account/region/id; not the predefined ones
-	Extensions map[string]*extension   `json:"extensions"`   // account/region/id
-	Assocs     map[string]*association `json:"associations"` // account/region/id
-	Sessions   map[string]*session     `json:"sessions"`     // unused poll token → session
+	Apps       map[string]*app             `json:"apps"`         // account/region/id
+	Strategies map[string]*strategy        `json:"strategies"`   // account/region/id; not the predefined ones
+	Extensions map[string]*extension       `json:"extensions"`   // account/region/id
+	Assocs     map[string]*association     `json:"associations"` // account/region/id
+	Sessions   map[string]*session         `json:"sessions"`     // poll token → session
+	Settings   map[string]*AccountSettings `json:"settings"`     // by account
 }
 
 // The exported types are API shapes; the unexported ones around them add
@@ -50,9 +55,10 @@ type Application struct {
 
 type app struct {
 	Application
-	Tags     map[string]string   `json:"tags,omitempty"`
-	Envs     map[string]*env     `json:"envs"`
-	Profiles map[string]*profile `json:"profiles"`
+	Tags        map[string]string      `json:"tags,omitempty"`
+	Envs        map[string]*env        `json:"envs"`
+	Profiles    map[string]*profile    `json:"profiles"`
+	Experiments map[string]*experiment `json:"experiments,omitempty"`
 }
 
 // Monitor is a CloudWatch alarm that rolls deployments back.
@@ -68,7 +74,7 @@ type Environment struct {
 	Name          string
 	Description   string `json:",omitempty"`
 	State         string
-	Monitors      []Monitor
+	Monitors      []Monitor `json:",omitempty"`
 }
 
 type env struct {
@@ -149,6 +155,14 @@ type Event struct {
 	OccurredAt  time.Time
 }
 
+// AppliedExtension is an extension association that took part in a deployment.
+type AppliedExtension struct {
+	ExtensionId            string
+	ExtensionAssociationId string
+	VersionNumber          int
+	Parameters             map[string]string `json:",omitempty"`
+}
+
 // Deployment is a configuration version rolling out to an environment.
 type Deployment struct {
 	ApplicationId               string
@@ -165,7 +179,9 @@ type Deployment struct {
 	GrowthFactor                float64
 	FinalBakeTimeInMinutes      int
 	State                       string
-	EventLog                    []Event `json:",omitempty"` // newest first; left out of list summaries
+	Type                        string
+	AppliedExtensions           []AppliedExtension `json:",omitempty"`
+	EventLog                    []Event            `json:",omitempty"` // newest first; left out of list summaries
 	PercentageComplete          float64
 	StartedAt                   time.Time
 	CompletedAt                 time.Time `json:",omitzero"`
@@ -177,24 +193,35 @@ type Deployment struct {
 type deployment struct {
 	Deployment
 	Tags        map[string]string `json:"tags,omitempty"`
+	Stepped     int               `json:"stepped,omitempty"` // rollout steps taken so far
 	Content     []byte            `json:"content,omitempty"` // what clients get: flag values for feature flags
 	ContentType string            `json:"contentType,omitempty"`
 }
 
-// Extension is extension metadata; pogi does not run their actions.
+// Extension is one version of an extension.
 type Extension struct {
 	Id            string
 	Name          string
 	VersionNumber int
 	Arn           string
-	Description   string          `json:",omitempty"`
-	Actions       json.RawMessage `json:",omitempty"`
-	Parameters    json.RawMessage `json:",omitempty"`
+	Description   string               `json:",omitempty"`
+	Actions       json.RawMessage      `json:",omitempty"`
+	Parameters    map[string]Parameter `json:",omitempty"`
 }
 
+// Parameter is an extension parameter.
+type Parameter struct {
+	Description string `json:",omitempty"`
+	Required    bool
+	Dynamic     bool
+}
+
+// extension keeps every version of an extension, oldest first.
 type extension struct {
-	Extension
-	Tags map[string]string `json:"tags,omitempty"`
+	Id       string
+	Name     string
+	Versions []*Extension      `json:"versions"`
+	Tags     map[string]string `json:"tags,omitempty"`
 }
 
 // Association ties an extension to an application, environment or profile.
@@ -284,6 +311,7 @@ func New(hub *core.Hub) *Service {
 	} {
 		s.route(r.pattern, r.op, r.status, r.h)
 	}
+	s.routeExperiments()
 	s.stop = core.Every(time.Second, s.Tick)
 	return s
 }
@@ -299,7 +327,7 @@ func (s *Service) Close() error { s.stop(); return nil }
 
 func newState() state {
 	return state{Apps: map[string]*app{}, Strategies: map[string]*strategy{}, Extensions: map[string]*extension{},
-		Assocs: map[string]*association{}, Sessions: map[string]*session{}}
+		Assocs: map[string]*association{}, Sessions: map[string]*session{}, Settings: map[string]*AccountSettings{}}
 }
 
 func (s *Service) Reset() {
@@ -343,7 +371,7 @@ func (s *Service) route(pattern, op string, status int, h handler) {
 			out, err = h(c, r)
 		}
 		if err != nil {
-			core.RESTJSONError(w, c, err)
+			writeErr(w, c, err)
 			return
 		}
 		if o, ok := out.(raw); ok {
@@ -360,6 +388,23 @@ func (s *Service) route(pattern, op string, status int, h handler) {
 		}
 		core.RESTJSON(w, c, status, out)
 	})
+}
+
+// writeErr answers an error; an error with more members (AppConfigData's) gets them in its body.
+func writeErr(w http.ResponseWriter, c *core.Ctx, err error) {
+	var x *core.ErrorWith
+	if !errors.As(err, &x) {
+		core.RESTJSONError(w, c, err)
+		return
+	}
+	c.ErrCode = x.E.Code
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Amzn-ErrorType", x.E.Code)
+	w.Header().Set("x-amzn-RequestId", c.RequestID)
+	w.WriteHeader(x.E.Status)
+	body := map[string]any{"Message": x.E.Msg, "message": x.E.Msg, "__type": x.E.Code}
+	maps.Copy(body, x.Extra)
+	json.NewEncoder(w).Encode(body)
 }
 
 func decode(r *http.Request, v any) error {
@@ -406,11 +451,16 @@ func find[T any](m map[string]*T, prefix, ident string, name func(*T) string) *T
 	return nil
 }
 
-// page cuts a list at next_token (an offset) to max_results (50 at most).
-func page[T any](items []T, r *http.Request) map[string]any {
+// page cuts a list at next_token (an offset) to max_results (50 at most). A token it did not hand out is refused.
+func page[T any](items []T, r *http.Request) (map[string]any, error) {
 	q := r.URL.Query()
-	i, _ := strconv.Atoi(q.Get("next_token"))
-	i = min(max(i, 0), len(items))
+	i := 0
+	if tok := q.Get("next_token"); tok != "" {
+		var err error
+		if i, err = strconv.Atoi(tok); err != nil || i < 0 || i > len(items) {
+			return nil, badRequest("Invalid nextToken parameter %s.", tok)
+		}
+	}
 	n, err := strconv.Atoi(q.Get("max_results"))
 	if err != nil || n <= 0 || n > 50 {
 		n = 50
@@ -419,7 +469,7 @@ func page[T any](items []T, r *http.Request) map[string]any {
 	if i+n < len(items) {
 		out["NextToken"] = strconv.Itoa(i + n)
 	}
-	return out
+	return out, nil
 }
 
 // kmsARN turns a key id, alias or ARN into an ARN.
@@ -440,19 +490,19 @@ func (s *Service) app(c *core.Ctx, ident string) (*app, error) {
 	if a := find(s.st.Apps, scope(c), ident, func(a *app) string { return a.Name }); a != nil {
 		return a, nil
 	}
-	return nil, notFound("Application %s not found.", ident)
+	return nil, notFound("Application with Id %s could not be found for account %s.", ident, c.Account)
 }
 
 // env finds an application's environment by id or name; lock held.
 func (s *Service) env(c *core.Ctx, appID, envID string) (*app, *env, error) {
 	a, err := s.app(c, appID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, notFound("Environment with Application Id %s and Environment Id %s could not be found for account %s.", appID, envID, c.Account)
 	}
 	if e := find(a.Envs, "", envID, func(e *env) string { return e.Name }); e != nil {
 		return a, e, nil
 	}
-	return nil, nil, notFound("Environment %s not found in application %s.", envID, a.Id)
+	return nil, nil, notFound("Environment with Application Id %s and Environment Id %s could not be found for account %s.", appID, envID, c.Account)
 }
 
 func (s *Service) envOf(c *core.Ctx, r *http.Request) (*app, *env, error) {
@@ -470,10 +520,15 @@ func (s *Service) createApplication(c *core.Ctx, r *http.Request) (any, error) {
 	if in.Name == "" {
 		return nil, badRequest("Name is required.")
 	}
-	a := &app{Application: Application{newID(), in.Name, in.Description}, Tags: in.Tags, Envs: map[string]*env{}, Profiles: map[string]*profile{}}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, x := range s.st.Apps {
+		if strings.HasPrefix(k, scope(c)) && x.Name == in.Name {
+			return nil, badRequest("Application with name %s already exists with id %s in account %s", in.Name, x.Id, c.Account)
+		}
+	}
+	a := &app{Application: Application{newID(), in.Name, in.Description}, Tags: in.Tags, Envs: map[string]*env{}, Profiles: map[string]*profile{}}
 	s.st.Apps[scope(c)+a.Id] = a
-	s.mu.Unlock()
 	return a.Application, nil
 }
 
@@ -486,7 +541,7 @@ func (s *Service) listApplications(c *core.Ctx, r *http.Request) (any, error) {
 			out = append(out, s.st.Apps[k].Application)
 		}
 	}
-	return page(out, r), nil
+	return page(out, r)
 }
 
 func (s *Service) getApplication(c *core.Ctx, r *http.Request) (any, error) {
@@ -515,13 +570,21 @@ func (s *Service) updateApplication(c *core.Ctx, r *http.Request) (any, error) {
 	return a.Application, nil
 }
 
-// deleteApplication takes the application's environments, profiles and deployments with it.
+// deleteApplication refuses while the application has environments or profiles.
 func (s *Service) deleteApplication(c *core.Ctx, r *http.Request) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a, err := s.app(c, r.PathValue("ApplicationId"))
 	if err != nil {
 		return nil, err
+	}
+	switch {
+	case len(a.Envs) > 0:
+		return nil, badRequest("Cannot delete application %s, because there are still environments existing under it.", a.Id)
+	case len(a.Profiles) > 0:
+		return nil, badRequest("Cannot delete application %s, because there are still configuration profiles existing under it.", a.Id)
+	case len(a.Experiments) > 0:
+		return nil, badRequest("Cannot delete application %s, because there are still experiment definitions existing under it.", a.Id)
 	}
 	delete(s.st.Apps, scope(c)+a.Id)
 	return nil, nil
@@ -562,7 +625,7 @@ func (s *Service) createEnvironment(c *core.Ctx, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &env{Environment: Environment{a.Id, newID(), in.Name, in.Description, "READY_FOR_DEPLOYMENT", m}, Tags: in.Tags}
+	e := &env{Environment: Environment{a.Id, newID(), in.Name, in.Description, "ReadyForDeployment", m}, Tags: in.Tags}
 	a.Envs[e.Id] = e
 	return e.Environment, nil
 }
@@ -578,7 +641,7 @@ func (s *Service) listEnvironments(c *core.Ctx, r *http.Request) (any, error) {
 	for _, k := range core.SortedKeys(a.Envs) {
 		out = append(out, a.Envs[k].Environment)
 	}
-	return page(out, r), nil
+	return page(out, r)
 }
 
 func (s *Service) getEnvironment(c *core.Ctx, r *http.Request) (any, error) {
@@ -635,12 +698,12 @@ func (s *Service) deleteEnvironment(c *core.Ctx, r *http.Request) (any, error) {
 func (s *Service) profile(c *core.Ctx, appID, profileID string) (*app, *profile, error) {
 	a, err := s.app(c, appID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, notFound("Configuration Profile with Application Id %s and Configuration Profile Id %s could not be found for account %s.", appID, profileID, c.Account)
 	}
 	if p := find(a.Profiles, "", profileID, func(p *profile) string { return p.Name }); p != nil {
 		return a, p, nil
 	}
-	return nil, nil, notFound("Configuration profile %s not found in application %s.", profileID, a.Id)
+	return nil, nil, notFound("Configuration Profile with Application Id %s and Configuration Profile Id %s could not be found for account %s.", appID, profileID, c.Account)
 }
 
 func (s *Service) profileOf(c *core.Ctx, r *http.Request) (*app, *profile, error) {
@@ -678,7 +741,9 @@ func (s *Service) createProfile(c *core.Ctx, r *http.Request) (any, error) {
 	switch {
 	case p.Name == "":
 		return nil, badRequest("Name is required.")
-	case p.LocationUri != "hosted" && !slices.Contains([]string{"ssm-parameter", "ssm-document", "secretsmanager", "s3"}, loc):
+	case p.LocationUri != "hosted" && !slices.Contains([]string{"ssm-parameter", "ssm-document", "secretsmanager", "s3", "codepipeline"}, loc) && p.RetrievalRoleArn == "":
+		return nil, validation("Value null at 'retrievalRoleArn' failed to satisfy constraint: Member must not be null if the request has the following uri: " + p.LocationUri)
+	case p.LocationUri != "hosted" && !slices.Contains([]string{"ssm-parameter", "ssm-document", "secretsmanager", "s3", "codepipeline"}, loc):
 		return nil, badRequest("LocationUri %q is not hosted, ssm-parameter://, ssm-document://, secretsmanager:// or s3://.", p.LocationUri)
 	case p.Type != freeform && p.Type != featureFlags:
 		return nil, badRequest("Type %s is not %s or %s.", p.Type, freeform, featureFlags)
@@ -722,7 +787,7 @@ func (s *Service) listProfiles(c *core.Ctx, r *http.Request) (any, error) {
 		}
 		out = append(out, sum)
 	}
-	return page(out, r), nil
+	return page(out, r)
 }
 
 func (s *Service) getProfile(c *core.Ctx, r *http.Request) (any, error) {
@@ -739,9 +804,13 @@ func (s *Service) updateProfile(c *core.Ctx, r *http.Request) (any, error) {
 	var in struct {
 		Name, Description, RetrievalRoleArn, KmsKeyIdentifier *string
 		Validators                                            *[]Validator
+		Type                                                  *string
 	}
 	if err := decode(r, &in); err != nil {
 		return nil, err
+	}
+	if in.Type != nil {
+		return nil, badRequest("Type cannot be changed after the configuration profile is created.")
 	}
 	if in.Validators != nil {
 		if err := checkValidators(*in.Validators); err != nil {
@@ -771,6 +840,9 @@ func (s *Service) deleteProfile(c *core.Ctx, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(p.Versions) > 0 {
+		return nil, badRequest("Cannot delete configuration profile %s because there are still hosted configuration versions existing under it.", p.Id)
+	}
 	delete(a.Profiles, p.Id)
 	return nil, nil
 }
@@ -782,8 +854,10 @@ func (p *profile) version(ref string) (*Hosted, error) {
 			return v, nil
 		}
 	}
-	return nil, notFound("Hosted configuration version %s not found in configuration profile %s.", ref, p.Id)
+	return nil, notFound("Could not find configuration %s with version number %s", p.Name, ref)
 }
+
+const hostedGone = "Hosted Configuration Version with Application Id %s, Configuration Profile Id %s, and Version %s could not be found for account %s"
 
 func (v *Hosted) raw() raw {
 	h := http.Header{}
@@ -803,11 +877,11 @@ func (s *Service) createHosted(c *core.Ctx, r *http.Request) (any, error) {
 	body, label := core.Body(r), r.Header.Get("VersionLabel")
 	switch {
 	case len(body) > maxContent:
-		return nil, core.Errorf(413, "PayloadTooLargeException", "The configuration is %d bytes, over the limit of %d.", len(body), maxContent)
+		return nil, core.Errorf(413, "PayloadTooLargeException", "Content size limit exceeded.")
 	case r.Header.Get("Content-Type") == "":
 		return nil, badRequest("ContentType is required.")
 	case label != "" && strings.Trim(label, "0123456789") == "":
-		return nil, badRequest("VersionLabel %s must contain a non-numeric character.", label)
+		return nil, validation(fmt.Sprintf("Value '%s' at 'versionLabel' failed to satisfy constraint: Member must satisfy regular expression pattern: .*[^0-9].*", label))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -819,16 +893,21 @@ func (s *Service) createHosted(c *core.Ctx, r *http.Request) (any, error) {
 		return nil, badRequest("Configuration profile %s is not stored in the hosted configuration store.", p.Id)
 	}
 	if p.Type == featureFlags {
-		if _, err := flagValues(body); err != nil {
-			return nil, badRequest("The feature flags are not valid: %v", err)
+		var err error
+		if body, err = storeFlags(body, now()); err != nil {
+			return nil, err
 		}
 	}
 	latest := 0
 	if n := len(p.Versions); n > 0 {
 		latest = p.Versions[n-1].VersionNumber
+		// the same content again is the newest version, not a new one
+		if v := p.Versions[n-1]; v.ContentType == r.Header.Get("Content-Type") && bytes.Equal(v.Content, body) {
+			return v.raw(), nil
+		}
 	}
 	if lv := r.Header.Get("Latest-Version-Number"); lv != "" && lv != strconv.Itoa(latest) {
-		return nil, conflict("LatestVersionNumber %s is not the latest version, %d.", lv, latest)
+		return nil, conflict("Expected latest version %s does not match actual latest version %d", lv, latest)
 	}
 	p.Last++
 	v := &Hosted{p.ApplicationId, p.Id, p.Last, r.Header.Get("Description"), r.Header.Get("Content-Type"), label, p.KmsKeyArn, body}
@@ -853,7 +932,7 @@ func (s *Service) listHosted(c *core.Ctx, r *http.Request) (any, error) {
 			out = append(out, sum)
 		}
 	}
-	return page(out, r), nil
+	return page(out, r)
 }
 
 func (s *Service) getHosted(c *core.Ctx, r *http.Request) (any, error) {
@@ -869,7 +948,7 @@ func (s *Service) getHosted(c *core.Ctx, r *http.Request) (any, error) {
 			return v.raw(), nil
 		}
 	}
-	return nil, notFound("Hosted configuration version %s not found in configuration profile %s.", n, p.Id)
+	return nil, notFound(hostedGone, p.ApplicationId, p.Id, n, c.Account)
 }
 
 func (s *Service) deleteHosted(c *core.Ctx, r *http.Request) (any, error) {
@@ -882,7 +961,7 @@ func (s *Service) deleteHosted(c *core.Ctx, r *http.Request) (any, error) {
 	n := r.PathValue("VersionNumber")
 	i := slices.IndexFunc(p.Versions, func(v *Hosted) bool { return strconv.Itoa(v.VersionNumber) == n })
 	if i < 0 {
-		return nil, notFound("Hosted configuration version %s not found in configuration profile %s.", n, p.Id)
+		return nil, notFound(hostedGone, p.ApplicationId, p.Id, n, c.Account)
 	}
 	p.Versions = slices.Delete(p.Versions, i, i+1)
 	return nil, nil
@@ -914,14 +993,14 @@ func (s *Service) strategy(c *core.Ctx, ident string) (Strategy, *strategy, erro
 	if st := find(s.st.Strategies, scope(c), ident, func(st *strategy) string { return st.Name }); st != nil {
 		return st.Strategy, st, nil
 	}
-	return Strategy{}, nil, notFound("Deployment strategy %s not found.", ident)
+	return Strategy{}, nil, notFound("DeploymentStrategy with Id %s could not be found.", ident)
 }
 
 // custom finds a strategy pogi may change; lock held.
-func (s *Service) custom(c *core.Ctx, ident string) (*strategy, error) {
+func (s *Service) custom(c *core.Ctx, ident, verb string) (*strategy, error) {
 	_, st, err := s.strategy(c, ident)
 	if err == nil && st == nil {
-		err = badRequest("Predefined deployment strategy %s cannot be changed or deleted.", ident)
+		err = badRequest("Cannot %s predefined Deployment Strategy %s%s", verb, ident, map[string]string{"delete": "."}[verb])
 	}
 	return st, err
 }
@@ -954,7 +1033,7 @@ func (s *Service) listStrategies(c *core.Ctx, r *http.Request) (any, error) {
 			out = append(out, s.st.Strategies[k].Strategy)
 		}
 	}
-	return page(out, r), nil
+	return page(out, r)
 }
 
 func (s *Service) getStrategy(c *core.Ctx, r *http.Request) (any, error) {
@@ -979,7 +1058,7 @@ func (s *Service) updateStrategy(c *core.Ctx, r *http.Request) (any, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st, err := s.custom(c, r.PathValue("DeploymentStrategyId"))
+	st, err := s.custom(c, r.PathValue("DeploymentStrategyId"), "update")
 	if err != nil {
 		return nil, err
 	}
@@ -999,7 +1078,7 @@ func (s *Service) updateStrategy(c *core.Ctx, r *http.Request) (any, error) {
 func (s *Service) deleteStrategy(c *core.Ctx, r *http.Request) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st, err := s.custom(c, r.PathValue("DeploymentStrategyId"))
+	st, err := s.custom(c, r.PathValue("DeploymentStrategyId"), "delete")
 	if err != nil {
 		return nil, err
 	}
@@ -1017,33 +1096,48 @@ func (e *env) current() *deployment {
 	return nil
 }
 
-// live is what clients of a profile get: its newest deployment that is
-// complete or rolling out.
-func (e *env) live(profileID string) *deployment {
+// deployed reports whether a deployment of the profile is live or rolling out.
+func (e *env) deployed(profileID string) bool {
+	return slices.ContainsFunc(e.Deployments, func(d *deployment) bool {
+		return d.ConfigurationProfileId == profileID && (d.State == "COMPLETE" || d.State == "BAKING" || d.State == "DEPLOYING")
+	})
+}
+
+// live is what a client of a profile gets: the newest deployment that is
+// complete or baking, or one still rolling out when the client's bucket (a
+// number from 0 to 100, drawn once for its session) falls inside the share of
+// clients it has reached.
+func (e *env) live(profileID string, bucket float64) *deployment {
 	for _, d := range slices.Backward(e.Deployments) {
-		if d.ConfigurationProfileId == profileID && (d.State == "COMPLETE" || d.State == "DEPLOYING" || d.State == "BAKING") {
+		if d.ConfigurationProfileId != profileID {
+			continue
+		}
+		if d.State == "COMPLETE" || d.State == "BAKING" || d.State == "DEPLOYING" && bucket < d.PercentageComplete {
 			return d
 		}
 	}
 	return nil
 }
 
-func (e *env) deployment(n string) (*deployment, error) {
+// deploymentGone is the 404 of a deployment whose application or environment is gone too.
+func deploymentGone(c *core.Ctx, r *http.Request) error {
+	return notFound("Deployment with Application Id %s, Environment Id %s, and deploymentNumber %s could not be found for account %s.",
+		r.PathValue("ApplicationId"), r.PathValue("EnvironmentId"), r.PathValue("DeploymentNumber"), c.Account)
+}
+
+func (e *env) deployment(n, account string) (*deployment, error) {
 	i, err := strconv.Atoi(n)
 	if err != nil || i < 1 || i > len(e.Deployments) {
-		return nil, notFound("Deployment %s not found in environment %s.", n, e.Id)
+		return nil, notFound("Deployment with Application Id %s, Environment Id %s, and deploymentNumber %s could not be found for account %s.", e.ApplicationId, e.Id, n, account)
 	}
 	return e.Deployments[i-1], nil
 }
 
-// busy refuses a new deployment while one is in progress, or when the caller
-// expected another latest deployment.
+// busy refuses a new deployment while one is in progress. AppConfig reads LatestDeploymentNumber
+// but does not enforce it.
 func (e *env) busy(latest *int) error {
-	if d := e.current(); d != nil {
-		return conflict("Deployment %d to environment %s is in progress.", d.DeploymentNumber, e.Id)
-	}
-	if latest != nil && *latest != len(e.Deployments) {
-		return conflict("LatestDeploymentNumber %d is not the latest deployment, %d.", *latest, len(e.Deployments))
+	if e.current() != nil {
+		return conflict("Environment %s currently has a state of DEPLOYING. The current deployment must finish before a new deployment can be started.", e.Id)
 	}
 	return nil
 }
@@ -1053,35 +1147,67 @@ func (d *deployment) event(kind, by, desc string, at time.Time) {
 	d.EventLog = append([]Event{{kind, by, desc, at}}, d.EventLog...)
 }
 
-// phase is how long a deployment phase (deploying, baking) lasts: a second
-// when the strategy gives it any time.
-// ponytail: growth isn't simulated: every client gets the new content at once
-// and phases take seconds whatever the minutes; Tick(now) fast-forwards.
-func phase(minutes int) time.Duration {
-	if minutes > 0 {
-		return time.Second
+// minute is how long one AppConfig minute lasts.
+const minute = time.Minute
+
+// rollout lists the share of clients (in percent) that has the new content
+// after each step of a rollout.
+func rollout(growthType string, factor float64) []float64 {
+	var out []float64
+	for pct, i := factor, 0; i < 1000; i++ {
+		out = append(out, min(pct, 100))
+		if pct >= 100 {
+			break
+		}
+		if growthType == "EXPONENTIAL" {
+			pct *= 2
+		} else {
+			pct += factor
+		}
 	}
-	return 0
+	return out
 }
 
-// advance moves a deployment through its phases up to now.
+// advance moves a deployment through its steps, bake time and completion up to now.
 func (e *env) advance(d *deployment, now time.Time) {
-	deployed := d.StartedAt.Add(phase(d.DeploymentDurationInMinutes))
-	if d.State == "DEPLOYING" && !now.Before(deployed) {
-		d.State, d.PercentageComplete = "BAKING", 100
-		d.event("PERCENTAGE_UPDATED", "APPCONFIG", "Configuration available to 100.00% of clients", deployed)
-		d.event("BAKE_TIME_STARTED", "APPCONFIG", "Deployment bake time started", deployed)
+	dur, bake := time.Duration(d.DeploymentDurationInMinutes)*minute, time.Duration(d.FinalBakeTimeInMinutes)*minute
+	deployed := d.StartedAt.Add(dur)
+	if d.State == "DEPLOYING" {
+		steps := rollout(d.GrowthType, d.GrowthFactor)
+		for dur > 0 && d.Stepped < len(steps) {
+			at := d.StartedAt.Add(dur * time.Duration(d.Stepped+1) / time.Duration(len(steps)))
+			if now.Before(at) {
+				break
+			}
+			d.Stepped++
+			d.PercentageComplete = steps[d.Stepped-1]
+			d.event("PERCENTAGE_UPDATED", "APPCONFIG", fmt.Sprintf("Configuration available to %.2f%% of clients", d.PercentageComplete), at)
+		}
+		if dur > 0 && d.Stepped < len(steps) {
+			return
+		}
+		d.PercentageComplete = 100
+		if bake > 0 {
+			d.State = "BAKING"
+			d.event("BAKE_TIME_STARTED", "APPCONFIG", "Deployment bake time started", deployed)
+		} else {
+			d.State, d.CompletedAt, e.State = "COMPLETE", deployed, "ReadyForDeployment"
+			d.event("DEPLOYMENT_COMPLETED", "APPCONFIG", cmp.Or(map[bool]string{true: "Deployment completed instantly"}[dur == 0], "Deployment completed"), deployed)
+		}
 	}
-	if baked := deployed.Add(phase(d.FinalBakeTimeInMinutes)); d.State == "BAKING" && !now.Before(baked) {
-		d.State, d.CompletedAt, e.State = "COMPLETE", baked, "READY_FOR_DEPLOYMENT"
+	if baked := deployed.Add(bake); d.State == "BAKING" && !now.Before(baked) {
+		d.State, d.CompletedAt, e.State = "COMPLETE", baked, "ReadyForDeployment"
 		d.event("DEPLOYMENT_COMPLETED", "APPCONFIG", "Deployment completed", baked)
 	}
 }
 
+// rollBack ends a deployment in progress: clients go back to the content before it.
 func (e *env) rollBack(d *deployment, by, why string, now time.Time) {
-	d.State, d.CompletedAt, e.State = "ROLLED_BACK", now, "ROLLED_BACK"
-	d.event("ROLLBACK_STARTED", by, why, now)
-	d.event("ROLLBACK_COMPLETED", "APPCONFIG", "Rollback completed", now)
+	d.State, d.PercentageComplete, e.State = "ROLLED_BACK", 0, "RolledBack"
+	if by != "USER" {
+		d.event("ROLLBACK_STARTED", by, why, now)
+	}
+	d.event("ROLLBACK_COMPLETED", by, cmp.Or(map[bool]string{true: "Deployment rolled back by user request"}[by == "USER"], "Rollback completed"), now)
 }
 
 // Tick advances deployments, rolls back those whose monitor alarms are in
@@ -1146,6 +1272,8 @@ func (s *Service) alarming(ms []Monitor) string {
 	return ""
 }
 
+var strategyID = regexp.MustCompile(`^[a-z0-9]{4,7}$|^AppConfig\.[A-Za-z0-9]{9,40}$`)
+
 func (s *Service) startDeployment(c *core.Ctx, r *http.Request) (any, error) {
 	var in struct {
 		DeploymentStrategyId, ConfigurationProfileId, ConfigurationVersion, Description, KmsKeyIdentifier string
@@ -1154,6 +1282,18 @@ func (s *Service) startDeployment(c *core.Ctx, r *http.Request) (any, error) {
 	}
 	if err := decode(r, &in); err != nil {
 		return nil, err
+	}
+	var bad []string
+	for _, m := range []struct{ name, v string }{{"configurationProfileId", in.ConfigurationProfileId}, {"deploymentStrategyId", in.DeploymentStrategyId}, {"configurationVersion", in.ConfigurationVersion}} {
+		if m.v == "" {
+			bad = append(bad, "Value null at '"+m.name+"' failed to satisfy constraint: Member must not be null")
+		}
+	}
+	if len(bad) == 0 && !strategyID.MatchString(in.DeploymentStrategyId) {
+		bad = append(bad, fmt.Sprintf("Value '%s' at 'deploymentStrategyId' failed to satisfy constraint: Member must satisfy regular expression pattern: (^[a-z0-9]{4,7}$|^AppConfig\\.[A-Za-z0-9]{9,40}$)", in.DeploymentStrategyId))
+	}
+	if len(bad) > 0 {
+		return nil, validation(bad...)
 	}
 	s.mu.Lock()
 	_, e, err := s.envOf(c, r)
@@ -1204,13 +1344,46 @@ func (s *Service) startDeployment(c *core.Ctx, r *http.Request) (any, error) {
 		DeploymentNumber: len(e.Deployments) + 1, ConfigurationName: prof.Name, ConfigurationLocationUri: prof.LocationUri,
 		ConfigurationVersion: in.ConfigurationVersion, Description: in.Description, DeploymentDurationInMinutes: st.DeploymentDurationInMinutes,
 		GrowthType: st.GrowthType, GrowthFactor: st.GrowthFactor, FinalBakeTimeInMinutes: st.FinalBakeTimeInMinutes, State: "DEPLOYING",
-		StartedAt: now, KmsKeyIdentifier: in.KmsKeyIdentifier, KmsKeyArn: cmp.Or(kmsARN(c, in.KmsKeyIdentifier), prof.KmsKeyArn),
+		Type: "USER", StartedAt: now, KmsKeyIdentifier: in.KmsKeyIdentifier, KmsKeyArn: cmp.Or(kmsARN(c, in.KmsKeyIdentifier), prof.KmsKeyArn),
 		VersionLabel: got.label,
 	}, Tags: in.Tags, Content: got.content, ContentType: got.contentType}
 	d.event("DEPLOYMENT_STARTED", "USER", "Deployment started", now)
+	d.AppliedExtensions = s.applied(c, d)
 	e.Deployments = append(e.Deployments, d)
-	e.State = "DEPLOYING"
-	return d.Deployment, nil
+	e.State = "Deploying"
+	e.advance(d, now) // a deployment with no duration finishes at once
+	out := d.Deployment
+	if out.AppliedExtensions == nil {
+		out.AppliedExtensions = []AppliedExtension{}
+	}
+	return out, nil
+}
+
+// applied lists the extension associations of the deployment's application, environment or
+// configuration profile; lock held.
+func (s *Service) applied(c *core.Ctx, d *deployment) []AppliedExtension {
+	app := c.ARN("appconfig", "application/"+d.ApplicationId)
+	if a := s.st.Apps[scope(c)+d.ApplicationId]; a != nil && a.Profiles[d.ConfigurationProfileId] != nil && a.Profiles[d.ConfigurationProfileId].Type == featureFlags {
+		// AWS ties the Feature Flags Helper to every feature-flag profile; make it on first use.
+		pr, have := app+"/configurationprofile/"+d.ConfigurationProfileId, false
+		for _, as := range s.st.Assocs {
+			have = have || as.ResourceArn == pr && strings.HasSuffix(as.ExtensionArn, "/"+featureFlags+"/1")
+		}
+		if v := awsExtension(c, featureFlags); !have && v != nil {
+			id := newID()
+			s.st.Assocs[scope(c)+id] = &association{Association{id, v.Arn, pr, c.ARN("appconfig", "extensionassociation/"+id), map[string]string{}, v.VersionNumber}, nil}
+		}
+	}
+	var out []AppliedExtension
+	for _, k := range core.SortedKeys(s.st.Assocs) {
+		as := s.st.Assocs[k]
+		if !strings.HasPrefix(k, scope(c)) || !slices.Contains([]string{app, app + "/environment/" + d.EnvironmentId, app + "/configurationprofile/" + d.ConfigurationProfileId}, as.ResourceArn) {
+			continue
+		}
+		_, _, _, res, _ := core.ParseARN(as.ExtensionArn)
+		out = append(out, AppliedExtension{strings.Split(res, "/")[1], as.Id, as.ExtensionVersionNumber, as.Parameters})
+	}
+	return out
 }
 
 func (s *Service) listDeployments(c *core.Ctx, r *http.Request) (any, error) {
@@ -1223,10 +1396,10 @@ func (s *Service) listDeployments(c *core.Ctx, r *http.Request) (any, error) {
 	out := []Deployment{}
 	for _, d := range slices.Backward(e.Deployments) {
 		sum := d.Deployment
-		sum.EventLog = nil
+		sum.EventLog, sum.AppliedExtensions = nil, nil
 		out = append(out, sum)
 	}
-	return page(out, r), nil
+	return page(out, r)
 }
 
 func (s *Service) getDeployment(c *core.Ctx, r *http.Request) (any, error) {
@@ -1234,9 +1407,9 @@ func (s *Service) getDeployment(c *core.Ctx, r *http.Request) (any, error) {
 	defer s.mu.Unlock()
 	_, e, err := s.envOf(c, r)
 	if err != nil {
-		return nil, err
+		return nil, deploymentGone(c, r)
 	}
-	d, err := e.deployment(r.PathValue("DeploymentNumber"))
+	d, err := e.deployment(r.PathValue("DeploymentNumber"), c.Account)
 	if err != nil {
 		return nil, err
 	}
@@ -1250,9 +1423,9 @@ func (s *Service) stopDeployment(c *core.Ctx, r *http.Request) (any, error) {
 	defer s.mu.Unlock()
 	_, e, err := s.envOf(c, r)
 	if err != nil {
-		return nil, err
+		return nil, deploymentGone(c, r)
 	}
-	d, err := e.deployment(r.PathValue("DeploymentNumber"))
+	d, err := e.deployment(r.PathValue("DeploymentNumber"), c.Account)
 	if err != nil {
 		return nil, err
 	}
@@ -1261,213 +1434,12 @@ func (s *Service) stopDeployment(c *core.Ctx, r *http.Request) (any, error) {
 	case d == e.current():
 		e.rollBack(d, "USER", "Deployment stopped", now)
 	case d.State == "COMPLETE" && r.Header.Get("Allow-Revert") == "true":
-		d.State, e.State = "REVERTED", "REVERTED"
+		d.State, e.State = "REVERTED", "Reverted"
 		d.event("REVERT_COMPLETED", "USER", "Deployment reverted", now)
 	default:
-		return nil, badRequest("Deployment %d is %s: only one in progress can be stopped, or a complete one reverted with AllowRevert.", d.DeploymentNumber, d.State)
+		return nil, badRequest("Deployment %d for App %s and Environment %s cannot be stopped, it has a status of %s.", d.DeploymentNumber, e.ApplicationId, e.Id, d.State)
 	}
 	return d.Deployment, nil
-}
-
-// ---- extensions (metadata) ----
-
-// extension finds an extension by id, name or ARN; lock held.
-func (s *Service) extension(c *core.Ctx, ident string) (*extension, error) {
-	if _, _, _, res, ok := core.ParseARN(ident); ok { // extension/{id}/{version}
-		if p := strings.Split(res, "/"); len(p) > 1 {
-			ident = p[1]
-		}
-	}
-	if x := find(s.st.Extensions, scope(c), ident, func(x *extension) string { return x.Name }); x != nil {
-		return x, nil
-	}
-	return nil, notFound("Extension %s not found.", ident)
-}
-
-// createExtension makes an extension, or a new version of the one with that name.
-// ponytail: only the latest version of an extension is kept.
-func (s *Service) createExtension(c *core.Ctx, r *http.Request) (any, error) {
-	var in struct {
-		Name, Description   string
-		Actions, Parameters json.RawMessage
-		Tags                map[string]string
-	}
-	if err := decode(r, &in); err != nil {
-		return nil, err
-	}
-	if in.Name == "" {
-		return nil, badRequest("Name is required.")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	x, _ := s.extension(c, in.Name)
-	switch lv := r.Header.Get("Latest-Version-Number"); {
-	case x == nil:
-		x = &extension{Extension: Extension{Id: newID(), Name: in.Name}, Tags: in.Tags}
-		s.st.Extensions[scope(c)+x.Id] = x
-	case lv != "" && lv != strconv.Itoa(x.VersionNumber):
-		return nil, conflict("LatestVersionNumber %s is not the latest version of %s, %d.", lv, x.Name, x.VersionNumber)
-	}
-	x.VersionNumber++
-	x.Description, x.Actions, x.Parameters = in.Description, in.Actions, in.Parameters
-	x.Arn = c.ARN("appconfig", "extension/"+x.Id+"/"+strconv.Itoa(x.VersionNumber))
-	return x.Extension, nil
-}
-
-func (s *Service) listExtensions(c *core.Ctx, r *http.Request) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := []Extension{}
-	for _, k := range core.SortedKeys(s.st.Extensions) {
-		x := s.st.Extensions[k]
-		if strings.HasPrefix(k, scope(c)) && cmp.Or(r.URL.Query().Get("name"), x.Name) == x.Name {
-			sum := x.Extension
-			sum.Actions, sum.Parameters = nil, nil
-			out = append(out, sum)
-		}
-	}
-	return page(out, r), nil
-}
-
-func (s *Service) getExtension(c *core.Ctx, r *http.Request) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	x, err := s.extension(c, r.PathValue("ExtensionIdentifier"))
-	if err != nil {
-		return nil, err
-	}
-	return x.Extension, nil
-}
-
-func (s *Service) updateExtension(c *core.Ctx, r *http.Request) (any, error) {
-	var in struct {
-		Description         *string
-		Actions, Parameters json.RawMessage
-	}
-	if err := decode(r, &in); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	x, err := s.extension(c, r.PathValue("ExtensionIdentifier"))
-	if err != nil {
-		return nil, err
-	}
-	set(&x.Description, in.Description)
-	if in.Actions != nil {
-		x.Actions = in.Actions
-	}
-	if in.Parameters != nil {
-		x.Parameters = in.Parameters
-	}
-	return x.Extension, nil
-}
-
-func (s *Service) deleteExtension(c *core.Ctx, r *http.Request) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	x, err := s.extension(c, r.PathValue("ExtensionIdentifier"))
-	if err != nil {
-		return nil, err
-	}
-	delete(s.st.Extensions, scope(c)+x.Id)
-	return nil, nil
-}
-
-func (s *Service) association(c *core.Ctx, id string) (*association, error) {
-	if as := s.st.Assocs[scope(c)+id]; as != nil {
-		return as, nil
-	}
-	return nil, notFound("Extension association %s not found.", id)
-}
-
-func (s *Service) createAssociation(c *core.Ctx, r *http.Request) (any, error) {
-	var in struct {
-		ExtensionIdentifier, ResourceIdentifier string
-		ExtensionVersionNumber                  int
-		Parameters, Tags                        map[string]string
-	}
-	if err := decode(r, &in); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	x, err := s.extension(c, in.ExtensionIdentifier)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := s.tagsOf(c, in.ResourceIdentifier); err != nil { // the resource must exist
-		return nil, err
-	}
-	id := newID()
-	as := &association{Association{id, x.Arn, in.ResourceIdentifier, c.ARN("appconfig", "extensionassociation/"+id), in.Parameters,
-		cmp.Or(in.ExtensionVersionNumber, x.VersionNumber)}, in.Tags}
-	s.st.Assocs[scope(c)+id] = as
-	return as.Association, nil
-}
-
-func (s *Service) listAssociations(c *core.Ctx, r *http.Request) (any, error) {
-	q := r.URL.Query()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ext := ""
-	if id := q.Get("extension_identifier"); id != "" {
-		x, err := s.extension(c, id)
-		if err != nil {
-			return nil, err
-		}
-		ext = x.Arn
-	}
-	out := []Association{}
-	for _, k := range core.SortedKeys(s.st.Assocs) {
-		as := s.st.Assocs[k].Association
-		version := strconv.Itoa(as.ExtensionVersionNumber)
-		if !strings.HasPrefix(k, scope(c)) || cmp.Or(q.Get("resource_identifier"), as.ResourceArn) != as.ResourceArn ||
-			ext != "" && ext != as.ExtensionArn || cmp.Or(q.Get("extension_version_number"), version) != version {
-			continue
-		}
-		as.Parameters = nil
-		out = append(out, as)
-	}
-	return page(out, r), nil
-}
-
-func (s *Service) getAssociation(c *core.Ctx, r *http.Request) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	as, err := s.association(c, r.PathValue("ExtensionAssociationId"))
-	if err != nil {
-		return nil, err
-	}
-	return as.Association, nil
-}
-
-func (s *Service) updateAssociation(c *core.Ctx, r *http.Request) (any, error) {
-	var in struct{ Parameters map[string]string }
-	if err := decode(r, &in); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	as, err := s.association(c, r.PathValue("ExtensionAssociationId"))
-	if err != nil {
-		return nil, err
-	}
-	if in.Parameters != nil {
-		as.Parameters = in.Parameters
-	}
-	return as.Association, nil
-}
-
-func (s *Service) deleteAssociation(c *core.Ctx, r *http.Request) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	as, err := s.association(c, r.PathValue("ExtensionAssociationId"))
-	if err != nil {
-		return nil, err
-	}
-	delete(s.st.Assocs, scope(c)+as.Id)
-	return nil, nil
 }
 
 // ---- tags ----
@@ -1496,7 +1468,7 @@ func (s *Service) tagsOf(c *core.Ctx, arn string) (*map[string]string, error) {
 			e := a.Envs[p[3]]
 			if len(p) == 4 {
 				tags = &e.Tags
-			} else if d, err := e.deployment(p[5]); err == nil && p[4] == "deployment" && len(p) == 6 {
+			} else if d, err := e.deployment(p[5], c.Account); err == nil && p[4] == "deployment" && len(p) == 6 {
 				tags = &d.Tags
 			}
 		}
@@ -1508,7 +1480,7 @@ func (s *Service) tagsOf(c *core.Ctx, arn string) (*map[string]string, error) {
 		tags = &s.st.Assocs[k+p[1]].Tags
 	}
 	if tags == nil {
-		return nil, notFound("Resource %s not found.", arn)
+		return nil, notFound("Resource with ARN %s could not be found for account %s.", arn, c.Account)
 	}
 	return tags, nil
 }
@@ -1599,7 +1571,7 @@ func (s *Service) Inspect(table, id string) any {
 		case table == "Configuration profiles" && a.Profiles[id] != nil:
 			return a.Profiles[id].ConfigurationProfile
 		case table == "Deployments" && len(p) == 3 && a.Id == p[0] && a.Envs[p[1]] != nil:
-			if d, err := a.Envs[p[1]].deployment(p[2]); err == nil {
+			if d, err := a.Envs[p[1]].deployment(p[2], ""); err == nil {
 				return map[string]any{"deployment": d.Deployment, "contentType": d.ContentType, "content": string(d.Content)}
 			}
 		}

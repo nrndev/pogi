@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -42,6 +43,7 @@ type state struct {
 	Items         map[string]*Item             `json:"items"`          // id: policies, origin access, key groups, public keys
 	Functions     map[string]*Function         `json:"functions"`      // ARN
 	Tags          map[string]map[string]string `json:"tags,omitempty"` // ARN
+	Ents          map[string]*Ent              `json:"ents,omitempty"` // id: connection groups, tenants, key value stores, connection functions
 }
 
 // Distribution keeps its DistributionConfig as sent: Terraform compares it
@@ -108,18 +110,107 @@ type kind struct {
 	Flat   bool   // list summaries carry the config fields themselves
 	Miss   string // error code for an unknown id
 	InUse  string // error code when a distribution (or key group) uses it
+
+	Noun  string // the resource in AWS's messages: "cache policy"
+	forOp bool   // PreconditionFailed says "for this operation" (see ifMatch)
+	exist string // message when the name is taken; "" says "Another <Noun> with the same name already exists within the aws account."
+	inUse string // message when the resource is in use; "" says "...is currently associated with a cache behavior..."
+
+	uuid     bool   // ids are UUIDs
+	loc      string // path of the Location header, if not Path (AWS spells one wrong)
+	Op       string // name in Create, Update and Delete operations, if not Elem
+	Bare     bool   // Update is PUT <path>/{Id}, not <path>/{Id}/config
+	Root     string // root element of a list, if not <Elem>List
+	Sum      string // list summary element, if not <Elem>Summary
+	existRef string // message when the caller reference is taken, if it differs from exist
+	// check validates a config on Create (old is nil) and Update; lock held.
+	check func(s *Service, account, cfg string, old *Item) error
 }
 
 var (
-	cachePolicies    = &kind{"cache-policy", "CachePolicy", "ListCachePolicies", "LastModifiedTime", "", true, false, "NoSuchCachePolicy", "CachePolicyInUse"}
-	requestPolicies  = &kind{"origin-request-policy", "OriginRequestPolicy", "ListOriginRequestPolicies", "LastModifiedTime", "", true, false, "NoSuchOriginRequestPolicy", "OriginRequestPolicyInUse"}
-	headersPolicies  = &kind{"response-headers-policy", "ResponseHeadersPolicy", "ListResponseHeadersPolicies", "LastModifiedTime", "", true, false, "NoSuchResponseHeadersPolicy", "ResponseHeadersPolicyInUse"}
-	accessControls   = &kind{"origin-access-control", "OriginAccessControl", "ListOriginAccessControls", "", "E", false, true, "NoSuchOriginAccessControl", "OriginAccessControlInUse"}
-	accessIdentities = &kind{"origin-access-identity/cloudfront", "CloudFrontOriginAccessIdentity", "ListCloudFrontOriginAccessIdentities", "", "E", false, true, "NoSuchCloudFrontOriginAccessIdentity", "CloudFrontOriginAccessIdentityInUse"}
-	keyGroups        = &kind{"key-group", "KeyGroup", "ListKeyGroups", "LastModifiedTime", "", false, false, "NoSuchResource", "ResourceInUse"}
-	publicKeys       = &kind{"public-key", "PublicKey", "ListPublicKeys", "CreatedTime", "K", false, true, "NoSuchPublicKey", "PublicKeyInUse"}
-	kinds            = []*kind{cachePolicies, requestPolicies, headersPolicies, accessControls, accessIdentities, keyGroups, publicKeys}
+	plainID = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+	uuidID  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
+
+// badID reports an id that cannot belong to a resource of this kind: AWS answers
+// "Id format is invalid" for those, and "does not exist" for a well-formed one.
+// Key groups and response headers policies take UUIDs only; every id is plain
+// letters, digits and hyphens (a domain name or an ARN is not).
+func (k *kind) badID(id string) bool {
+	return !plainID.MatchString(id) || k.uuid && !uuidID.MatchString(id)
+}
+
+func (k *kind) notFound(id string) error {
+	if k.badID(id) {
+		return core.Errorf(404, k.Miss, "Id format is invalid")
+	}
+	return k.missing()
+}
+
+// missingTarget answers an update or delete of an id that is not there. Policies and key
+// groups refuse a malformed If-Match header first, as AWS does.
+func (k *kind) missingTarget(r *http.Request) error {
+	if h := r.Header.Get("If-Match"); (k.forOp && h != "" || k == deployPolicies) && !etagFormat.MatchString(h) {
+		return ifMatch(r, "-", k)
+	}
+	return k.notFound(r.PathValue("Id"))
+}
+
+func (k *kind) fill(cfg string) string {
+	if f := itemDefaults[k]; f != nil {
+		return f(cfg)
+	}
+	return cfg
+}
+
+func (k *kind) missing() error {
+	return core.Errorf(404, k.Miss, "The specified %s does not exist.", k.Noun)
+}
+
+var (
+	cachePolicies    = &kind{Path: "cache-policy", Elem: "CachePolicy", List: "ListCachePolicies", Time: "LastModifiedTime", Typed: true, Miss: "NoSuchCachePolicy", InUse: "CachePolicyInUse"}
+	requestPolicies  = &kind{Path: "origin-request-policy", Elem: "OriginRequestPolicy", List: "ListOriginRequestPolicies", Time: "LastModifiedTime", Typed: true, Miss: "NoSuchOriginRequestPolicy", InUse: "OriginRequestPolicyInUse"}
+	headersPolicies  = &kind{Path: "response-headers-policy", Elem: "ResponseHeadersPolicy", List: "ListResponseHeadersPolicies", Time: "LastModifiedTime", Typed: true, Miss: "NoSuchResponseHeadersPolicy", InUse: "ResponseHeadersPolicyInUse"}
+	accessControls   = &kind{Path: "origin-access-control", Elem: "OriginAccessControl", List: "ListOriginAccessControls", Prefix: "E", Flat: true, Miss: "NoSuchOriginAccessControl", InUse: "OriginAccessControlInUse"}
+	accessIdentities = &kind{Path: "origin-access-identity/cloudfront", Elem: "CloudFrontOriginAccessIdentity", List: "ListCloudFrontOriginAccessIdentities", Prefix: "E", Flat: true, Miss: "NoSuchCloudFrontOriginAccessIdentity", InUse: "CloudFrontOriginAccessIdentityInUse"}
+	keyGroups        = &kind{Path: "key-group", Elem: "KeyGroup", List: "ListKeyGroups", Time: "LastModifiedTime", Miss: "NoSuchResource", InUse: "ResourceInUse"}
+	publicKeys       = &kind{Path: "public-key", Elem: "PublicKey", List: "ListPublicKeys", Time: "CreatedTime", Prefix: "K", Flat: true, Miss: "NoSuchPublicKey", InUse: "PublicKeyInUse"}
+	fleConfigs       = &kind{Path: "field-level-encryption", Elem: "FieldLevelEncryption", Op: "FieldLevelEncryptionConfig", List: "ListFieldLevelEncryptionConfigs", Time: "LastModifiedTime", Prefix: "C", Flat: true,
+		Root: "FieldLevelEncryptionList", Sum: "FieldLevelEncryptionSummary", Miss: "NoSuchFieldLevelEncryptionConfig", InUse: "FieldLevelEncryptionConfigInUse", check: checkFLEConfig}
+	fleProfiles = &kind{Path: "field-level-encryption-profile", Elem: "FieldLevelEncryptionProfile", List: "ListFieldLevelEncryptionProfiles", Time: "LastModifiedTime", Prefix: "P", Flat: true,
+		Miss: "NoSuchFieldLevelEncryptionProfile", InUse: "FieldLevelEncryptionProfileInUse", check: checkFLEProfile}
+	deployPolicies = &kind{Path: "continuous-deployment-policy", Elem: "ContinuousDeploymentPolicy", List: "ListContinuousDeploymentPolicies", Time: "LastModifiedTime", Prefix: "E", Bare: true,
+		Miss: "NoSuchContinuousDeploymentPolicy", InUse: "ContinuousDeploymentPolicyInUse", Noun: "continuous deployment policy", check: checkDeployPolicy}
+	kinds = []*kind{deployPolicies, cachePolicies, requestPolicies, headersPolicies, accessControls, accessIdentities, keyGroups, publicKeys, fleConfigs, fleProfiles}
+)
+
+func init() {
+	for k, n := range map[*kind]string{cachePolicies: "cache policy", requestPolicies: "origin request policy", headersPolicies: "response headers policy",
+		accessControls: "origin access control", accessIdentities: "CloudFront origin access identity", keyGroups: "key group", publicKeys: "CloudFront public key"} {
+		k.Noun = n
+	}
+	cachePolicies.forOp, requestPolicies.forOp, headersPolicies.forOp, keyGroups.forOp = true, true, true, true
+	keyGroups.uuid, headersPolicies.uuid = true, true
+	headersPolicies.loc = "response-header-policy"
+	cachePolicies.Bare, requestPolicies.Bare, headersPolicies.Bare, keyGroups.Bare = true, true, true, true
+	fleConfigs.Noun, fleProfiles.Noun = "field level encryption config", "field level encryption profile"
+	fleConfigs.exist = "The caller reference that you are using to create a field level encryption config is associated with another field level encryption config in your account."
+	fleConfigs.inUse = "The field level encryption config is currently associated with a cache behavior. Please disassociate the config before deleting."
+	fleProfiles.exist = "The name that you are using to create a field level encryption profile is associated with another field level encryption profile in your account."
+	fleProfiles.existRef = "The caller reference that you are using to create a field level encryption profile is associated with another field level encryption profile in your account."
+	fleProfiles.inUse = "The field level encryption profile is currently associated with a field level encryption config. Please disassociate the profile before deleting."
+	publicKeys.inUse = "The Cloudfront public key is currently associated with either Key Group or a field level encryption profile. Please disassociate the key before deleting."
+	publicKeys.check = checkPublicKey
+	keyGroups.check = checkKeyGroup
+	headersPolicies.check = checkHeadersPolicy
+	accessControls.exist = "An origin access control with the same name already exists."
+	publicKeys.existRef = "The caller reference that you are using to create a CloudFront public key is associated with another public key in your account."
+	publicKeys.exist = "The name that you are using to create a CloudFront public key is associated with another public key in your account."
+	accessIdentities.exist = "The caller reference you are using to create the CloudFront origin access identity is associated with another identity."
+	accessControls.inUse = "The CloudFront origin access control is still being used."
+	accessIdentities.inUse = "The CloudFront origin access identity is still being used."
+	keyGroups.inUse = "The key group is still being used."
+}
 
 type handler func(*core.Ctx, http.ResponseWriter, *http.Request) (any, error)
 
@@ -148,16 +239,105 @@ func New(hub *core.Hub) *Service {
 	s.route("POST "+f+"/{Name}/publish", "PublishFunction", s.publishFunction)
 	s.route("POST "+f+"/{Name}/test", "TestFunction", s.testFunction)
 	s.route("DELETE "+f+"/{Name}", "DeleteFunction", s.deleteFunction)
+	cg, dt, kv, cf, ac := api+"connection-group", api+"distribution-tenant", api+"key-value-store", api+"connection-function", api+"anycast-ip-list"
+	s.route("POST "+cg, "CreateConnectionGroup", s.createConnectionGroup)
+	s.route("GET "+cg, "GetConnectionGroupByRoutingEndpoint", s.getConnectionGroup)
+	s.route("GET "+cg+"/{Identifier}", "GetConnectionGroup", s.getConnectionGroup)
+	s.route("PUT "+cg+"/{Id}", "UpdateConnectionGroup", s.updateConnectionGroup)
+	s.route("DELETE "+cg+"/{Id}", "DeleteConnectionGroup", s.deleteConnectionGroup)
+	s.route("POST "+api+"connection-groups", "ListConnectionGroups", s.listConnectionGroups)
+	s.route("POST "+dt, "CreateDistributionTenant", s.createTenant)
+	s.route("GET "+dt, "GetDistributionTenantByDomain", s.getTenant)
+	s.route("GET "+dt+"/{Identifier}", "GetDistributionTenant", s.getTenant)
+	s.route("PUT "+dt+"/{Id}", "UpdateDistributionTenant", s.updateTenant)
+	s.route("DELETE "+dt+"/{Id}", "DeleteDistributionTenant", s.deleteTenant)
+	s.route("POST "+api+"distribution-tenants", "ListDistributionTenants", s.listTenants)
+	s.route("POST "+api+"distribution-tenants-by-customization", "ListDistributionTenantsByCustomization", s.listTenants)
+	s.route("PUT "+dt+"/{Id}/associate-web-acl", "AssociateDistributionTenantWebACL", s.tenantACL)
+	s.route("PUT "+dt+"/{Id}/disassociate-web-acl", "DisassociateDistributionTenantWebACL", s.tenantACL)
+	s.route("POST "+dt+"/{Id}/invalidation", "CreateInvalidationForDistributionTenant", s.createTenantInvalidation)
+	s.route("GET "+dt+"/{Id}/invalidation", "ListInvalidationsForDistributionTenant", s.listTenantInvalidations)
+	s.route("GET "+dt+"/{DistributionTenantId}/invalidation/{Id}", "GetInvalidationForDistributionTenant", s.getTenantInvalidation)
+	s.route("POST "+kv, "CreateKeyValueStore", s.kvs)
+	s.route("GET "+kv, "ListKeyValueStores", s.kvs)
+	s.route("GET "+kv+"/{Name}", "DescribeKeyValueStore", s.kvs)
+	s.route("PUT "+kv+"/{Name}", "UpdateKeyValueStore", s.kvs)
+	s.route("DELETE "+kv+"/{Name}", "DeleteKeyValueStore", s.kvs)
+	s.route("POST "+cf, "CreateConnectionFunction", s.connFunctions)
+	s.route("POST "+api+"connection-functions", "ListConnectionFunctions", s.connFunctions)
+	s.route("GET "+cf+"/{Identifier}", "GetConnectionFunction", s.connFunctions)
+	s.route("GET "+cf+"/{Identifier}/describe", "DescribeConnectionFunction", s.connFunctions)
+	s.route("POST "+cf+"/{Id}/publish", "PublishConnectionFunction", s.connFunctions)
+	s.route("PUT "+cf+"/{Id}", "UpdateConnectionFunction", s.connFunctions)
+	s.route("DELETE "+cf+"/{Id}", "DeleteConnectionFunction", s.connFunctions)
+	s.route("POST "+ac, "CreateAnycastIpList", s.anycast)
+	s.route("GET "+ac, "ListAnycastIpLists", s.anycast)
+	s.route("GET "+ac+"/{Id}", "GetAnycastIpList", s.anycast)
+	s.route("PUT "+ac+"/{Id}", "UpdateAnycastIpList", s.anycast)
+	s.route("DELETE "+ac+"/{Id}", "DeleteAnycastIpList", s.anycast)
+	vo, rp := api+"vpc-origin", api+"%s-resource-policy"
+	s.route("PUT "+d+"/{TargetDistributionId}/associate-alias", "AssociateAlias", s.associateAlias)
+	s.route("GET "+api+"conflicting-alias", "ListConflictingAliases", s.listConflictingAliases)
+	s.route("POST "+d+"/{PrimaryDistributionId}/copy", "CopyDistribution", s.copyDistribution)
+	s.route("PUT "+d+"/{Id}/associate-web-acl", "AssociateDistributionWebACL", s.distACL)
+	s.route("PUT "+d+"/{Id}/disassociate-web-acl", "DisassociateDistributionWebACL", s.distACL)
+	s.route("POST "+vo, "CreateVpcOrigin", s.vpcOrigins)
+	s.route("GET "+vo, "ListVpcOrigins", s.vpcOrigins)
+	s.route("GET "+vo+"/{Id}", "GetVpcOrigin", s.vpcOrigins)
+	s.route("PUT "+vo+"/{Id}", "UpdateVpcOrigin", s.vpcOrigins)
+	s.route("DELETE "+vo+"/{Id}", "DeleteVpcOrigin", s.vpcOrigins)
+	for _, op := range []string{"Put", "Get", "Delete"} {
+		s.route("POST "+fmt.Sprintf(rp, strings.ToLower(op)), op+"ResourcePolicy", s.resourcePolicy)
+	}
+	s.route("GET "+api+"distributionsByOwnedResource/{ResourceArn}", "ListDistributionsByOwnedResource", s.byOwnedResource)
+	sd := api + "streaming-distribution"
+	s.route("GET "+sd, "ListStreamingDistributions", s.streaming)
+	s.route("GET "+sd+"/{Id}", "GetStreamingDistribution", s.streaming)
+	s.route("GET "+sd+"/{Id}/config", "GetStreamingDistributionConfig", s.streaming)
+	s.route("PUT "+sd+"/{Id}/config", "UpdateStreamingDistribution", s.streaming)
+	s.route("DELETE "+sd+"/{Id}", "DeleteStreamingDistribution", s.streaming)
+	rt := api + "realtime-log-config"
+	s.route("POST "+rt, "CreateRealtimeLogConfig", s.realtimeLog)
+	s.route("PUT "+rt, "UpdateRealtimeLogConfig", s.realtimeLog)
+	s.route("GET "+rt, "ListRealtimeLogConfigs", s.realtimeLog)
+	s.route("POST "+api+"get-realtime-log-config", "GetRealtimeLogConfig", s.realtimeLog)
+	s.route("POST "+api+"delete-realtime-log-config", "DeleteRealtimeLogConfig", s.realtimeLog)
+	ts := api + "trust-store"
+	s.route("POST "+ts, "CreateTrustStore", s.trustStore)
+	s.route("POST "+api+"trust-stores", "ListTrustStores", s.trustStore)
+	s.route("GET "+ts+"/{Identifier}", "GetTrustStore", s.trustStore)
+	s.route("DELETE "+ts+"/{Id}", "DeleteTrustStore", s.trustStore)
+	s.route("GET "+api+"distributionsByTrustStore", "ListDistributionsByTrustStore", s.trustStore)
+	s.route("GET "+api+"distributionsByAnycastIpListId/{AnycastIpListId}", "ListDistributionsByAnycastIpListId", s.listByAnycast)
+	s.route("POST "+api+"distributionsByRealtimeLogConfig", "ListDistributionsByRealtimeLogConfig", s.listByRealtimeLog)
+	s.route("GET "+api+"distributionsByVpcOriginId/{VpcOriginId}", "ListDistributionsByVpcOriginId", s.listByVpcOrigin)
+	s.route("GET "+api+"distributionsByConnectionFunction", "ListDistributionsByConnectionFunction", s.listByConnectionFunction)
 	s.route("GET "+api+"tagging", "ListTagsForResource", s.tags)
 	s.route("POST "+api+"tagging", "TagResource", s.tags)
+	for _, l := range []struct {
+		path, op, elem string
+		k              *kind
+	}{{"CachePolicyId", "ListDistributionsByCachePolicyId", "CachePolicyId", cachePolicies},
+		{"OriginRequestPolicyId", "ListDistributionsByOriginRequestPolicyId", "OriginRequestPolicyId", requestPolicies},
+		{"ResponseHeadersPolicyId", "ListDistributionsByResponseHeadersPolicyId", "ResponseHeadersPolicyId", headersPolicies},
+		{"KeyGroupId", "ListDistributionsByKeyGroup", "KeyGroup", keyGroups}} {
+		s.route("GET "+api+"distributionsBy"+l.path+"/{Id}", l.op, s.listByPolicy(l.k, l.elem))
+	}
+	s.route("GET "+api+"distributionsByWebACLId/{Id}", "ListDistributionsByWebACLId", s.listByWebACL)
+	s.route("GET "+api+"distributionsByConnectionMode/{Mode}", "ListDistributionsByConnectionMode", s.listByConnectionMode)
 	for _, k := range kinds {
 		p := api + k.Path
-		s.route("POST "+p, "Create"+k.Elem, s.createItem(k))
+		s.route("POST "+p, "Create"+cmp.Or(k.Op, k.Elem), s.createItem(k))
 		s.route("GET "+p, k.List, s.listItems(k))
 		s.route("GET "+p+"/{Id}", "Get"+k.Elem, s.getItem(k))
 		s.route("GET "+p+"/{Id}/config", "Get"+k.Elem+"Config", s.getItem(k))
-		s.route("PUT "+p+"/{Id}/config", "Update"+k.Elem, s.updateItem(k))
-		s.route("DELETE "+p+"/{Id}", "Delete"+k.Elem, s.deleteItem(k))
+		upd := p + "/{Id}/config"
+		if k.Bare {
+			upd = p + "/{Id}"
+		}
+		op := cmp.Or(k.Op, k.Elem)
+		s.route("PUT "+upd, "Update"+op, s.updateItem(k))
+		s.route("DELETE "+p+"/{Id}", "Delete"+op, s.deleteItem(k))
 	}
 	s.route("/", "Unknown", func(c *core.Ctx, w http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, core.Errorf(501, "NotImplemented", "pogi does not implement CloudFront %s %s", r.Method, r.URL.Path)
@@ -178,7 +358,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func newState() state {
-	return state{Distributions: map[string]*Distribution{}, Items: map[string]*Item{}, Functions: map[string]*Function{}, Tags: map[string]map[string]string{}}
+	return state{Distributions: map[string]*Distribution{}, Items: map[string]*Item{}, Functions: map[string]*Function{}, Tags: map[string]map[string]string{}, Ents: map[string]*Ent{}}
 }
 
 func (s *Service) Reset() {
@@ -197,6 +377,9 @@ func (s *Service) Load(b []byte) error {
 	st := newState()
 	if err := json.Unmarshal(b, &st); err != nil {
 		return err
+	}
+	if st.Ents == nil {
+		st.Ents = map[string]*Ent{}
 	}
 	s.mu.Lock()
 	s.st, s.cache = st, map[string]*entry{}
@@ -233,7 +416,7 @@ func (s *Service) route(pattern, op string, h handler) {
 		switch out := out.(type) {
 		case doc:
 			w.Header().Set("Content-Type", "text/xml")
-			w.WriteHeader(map[bool]int{true: http.StatusCreated, false: http.StatusOK}[strings.HasPrefix(c.Op, "Create")])
+			w.WriteHeader(map[bool]int{true: http.StatusCreated, false: http.StatusOK}[strings.HasPrefix(c.Op, "Create") && c.Op != "CreateMonitoringSubscription"])
 			fmt.Fprintf(w, `%s<%s xmlns="%s">%s</%s>`, xml.Header, out.root, xmlns, out.body, out.root)
 		case []byte:
 			w.Write(out)
@@ -278,38 +461,75 @@ func stamp(t time.Time) string { return t.UTC().Format(core.ISO) }
 func invalid(format string, a ...any) error { return core.Errorf(400, "InvalidArgument", format, a...) }
 
 // ifMatch checks the If-Match header against a resource's ETag.
-func ifMatch(r *http.Request, etag string) error {
-	switch r.Header.Get("If-Match") {
-	case "":
-		return core.Errorf(400, "InvalidIfMatchVersion", "The If-Match version is missing or not valid for the resource.")
-	case etag:
+var etagFormat = regexp.MustCompile(`^E[A-Z0-9]{13}$`)
+
+// A missing or malformed header is InvalidIfMatchVersion; a stale one is PreconditionFailed, whose
+// wording is "in one or more request-header fields" unless a kind says otherwise.
+func ifMatch(r *http.Request, etag string, k ...*kind) error {
+	switch got := r.Header.Get("If-Match"); {
+	case got == etag:
 		return nil
+	case !etagFormat.MatchString(got):
+		return core.Errorf(400, "InvalidIfMatchVersion", "The If-Match version is missing or not valid for the resource.")
 	}
-	return core.Errorf(412, "PreconditionFailed", "The precondition given in one or more of the request header fields evaluated to false.")
+	tail := "in one or more request-header fields."
+	if len(k) > 0 && k[0].forOp {
+		tail = "for this operation."
+	}
+	return core.Errorf(412, "PreconditionFailed", "The request failed because it didn't meet the preconditions %s", tail)
 }
 
-// list renders a page of a CloudFront list. The markers are offsets.
-func list(r *http.Request, items []string) string {
+// page says how a list is paged. With ids, the markers are ids (AWS's), and a marker that
+// names none of them is refused as "Marker must be a valid <noun> Id"; without, offsets.
+type page struct {
+	def   int      // MaxItems when the caller gives none; 0 is 100
+	ids   []string // id of each item, if the marker is an id
+	noun  string
+	empty bool // an empty list still has an Items element
+	// badMarker is the message for a marker that names none of ids; the default says "Marker must be a valid <noun> Id".
+	badMarker string
+}
+
+// list renders a page of a CloudFront list.
+func list(r *http.Request, items []string, p page) (string, error) {
 	q := r.URL.Query()
-	n, _ := strconv.Atoi(q.Get("MaxItems"))
-	if n <= 0 {
-		n = 100
+	n := cmp.Or(p.def, 100)
+	if v := q.Get("MaxItems"); v != "" {
+		var err error
+		if n, err = strconv.Atoi(v); err != nil || n <= 0 {
+			return "", invalid("MaxItems must be a non-zero positive integer.")
+		}
 	}
-	start, _ := strconv.Atoi(q.Get("Marker"))
+	start := 0
+	if m := q.Get("Marker"); m != "" {
+		if p.ids == nil {
+			start, _ = strconv.Atoi(m)
+		} else if i := slices.Index(p.ids, m); i >= 0 {
+			start = i + 1
+		} else {
+			return "", invalid("%s", cmp.Or(p.badMarker, "Marker must be a valid "+p.noun+" Id"))
+		}
+	}
 	start = min(max(start, 0), len(items))
 	end := min(start+n, len(items))
 	var b strings.Builder
 	el(&b, "Marker", q.Get("Marker"))
 	if end < len(items) {
-		el(&b, "NextMarker", end)
+		if p.ids != nil {
+			el(&b, "NextMarker", p.ids[end-1])
+		} else {
+			el(&b, "NextMarker", end)
+		}
 	}
 	el(&b, "MaxItems", n)
 	el(&b, "IsTruncated", end < len(items))
 	el(&b, "Quantity", end-start)
 	if end > start {
 		b.WriteString("<Items>" + strings.Join(items[start:end], "") + "</Items>")
+	} else if p.empty {
+		b.WriteString("<Items></Items>")
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 // setTags adds tags to a resource; lock held.
@@ -325,22 +545,25 @@ func (s *Service) setTags(arn string, tags []tag) {
 	}
 }
 
-// inUse reports whether a distribution or key group of the account refers
+// uses counts the distributions and key groups of the account that refer
 // to id (or ARN): an element's whole value, or its last path segment
 // (origin-access-identity/cloudfront/<id>); lock held.
-func (s *Service) inUse(account, id string) bool {
+// refersTo are the kinds whose configs name other resources.
+var refersTo = map[string]bool{"KeyGroup": true, "FieldLevelEncryption": true, "FieldLevelEncryptionProfile": true}
+
+func (s *Service) uses(account, id string) (n int) {
 	refers := func(doc string) bool { return strings.Contains(doc, ">"+id+"<") || strings.Contains(doc, "/"+id+"<") }
 	for _, d := range s.st.Distributions {
 		if d.Account == account && refers(d.Config) {
-			return true
+			n++
 		}
 	}
 	for _, it := range s.st.Items {
-		if it.Account == account && it.Kind == keyGroups.Elem && refers(it.Config) {
-			return true
+		if it.Account == account && refersTo[it.Kind] && refers(it.Config) {
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 // ---- distributions ----
@@ -353,21 +576,28 @@ type distConfig struct {
 	Enabled           bool
 	Comment           string
 	ViewerCertificate struct{ IAMCertificateId string }
+	WebACLId          string
 	Origins           []origin        `xml:"Origins>Items>Origin"`
 	OriginGroups      []originGroup   `xml:"OriginGroups>Items>OriginGroup"`
 	Default           behavior        `xml:"DefaultCacheBehavior"`
 	Behaviors         []behavior      `xml:"CacheBehaviors>Items>CacheBehavior"`
 	ErrorResponses    []errorResponse `xml:"CustomErrorResponses>Items>CustomErrorResponse"`
+	OriginsQ          *int            `xml:"Origins>Quantity"`
+	BehaviorsQ        *int            `xml:"CacheBehaviors>Quantity"`
+	Restrictions      struct {
+		Type      string   `xml:"RestrictionType"`
+		Locations []string `xml:"Items>Location"`
+	} `xml:"Restrictions>GeoRestriction"`
 }
 
 type origin struct {
 	Id, DomainName, OriginPath, OriginAccessControlId string
-	ConnectionAttempts                                int
+	ConnectionAttempts, ConnectionTimeout             *int
 	Headers                                           []struct{ HeaderName, HeaderValue string } `xml:"CustomHeaders>Items>OriginCustomHeader"`
 	S3                                                *struct{ OriginAccessIdentity string }     `xml:"S3OriginConfig"`
 	Custom                                            *struct {
-		HTTPPort, HTTPSPort, OriginReadTimeout int
-		OriginProtocolPolicy                   string
+		HTTPPort, HTTPSPort, OriginReadTimeout, OriginKeepaliveTimeout int
+		OriginProtocolPolicy                                           string
 	} `xml:"CustomOriginConfig"`
 }
 
@@ -384,6 +614,7 @@ type behavior struct {
 	CachePolicyId, OriginRequestPolicyId, ResponseHeadersPolicyId string
 	KeyGroups                                                     []string                                  `xml:"TrustedKeyGroups>Items>KeyGroup"`
 	Functions                                                     []struct{ FunctionARN, EventType string } `xml:"FunctionAssociations>Items>FunctionAssociation"`
+	FunctionsQ                                                    *int                                      `xml:"FunctionAssociations>Quantity"`
 	MinTTL, DefaultTTL, MaxTTL                                    *int64
 	Forwarded                                                     *forwarded `xml:"ForwardedValues"`
 }
@@ -398,7 +629,7 @@ type errorResponse struct {
 // configDefaults are the elements CloudFront fills in when a
 // DistributionConfig lacks them. Clients read some back without nil checks
 // (Terraform: OriginGroups).
-var configDefaults = []struct{ name, xml string }{
+var configDefaults = []element{
 	{"Aliases", "<Aliases><Quantity>0</Quantity></Aliases>"},
 	{"DefaultRootObject", "<DefaultRootObject></DefaultRootObject>"},
 	{"OriginGroups", "<OriginGroups><Quantity>0</Quantity></OriginGroups>"},
@@ -411,12 +642,42 @@ var configDefaults = []struct{ name, xml string }{
 	{"Restrictions", "<Restrictions><GeoRestriction><RestrictionType>none</RestrictionType><Quantity>0</Quantity></GeoRestriction></Restrictions>"},
 	{"WebACLId", "<WebACLId></WebACLId>"},
 	{"HttpVersion", "<HttpVersion>http2</HttpVersion>"},
-	{"IsIPV6Enabled", "<IsIPV6Enabled>false</IsIPV6Enabled>"},
+	{"IsIPV6Enabled", "<IsIPV6Enabled>true</IsIPV6Enabled>"},
+	{"ContinuousDeploymentPolicyId", "<ContinuousDeploymentPolicyId></ContinuousDeploymentPolicyId>"},
 	{"Staging", "<Staging>false</Staging>"},
 }
 
 // withDefaults adds the configDefaults a DistributionConfig lacks.
 func withDefaults(cfg string) string {
+	defs := configDefaults
+	if strings.Contains(cfg, "<ConnectionMode>tenant-only</ConnectionMode>") { // a multi-tenant distribution has no price class or IPv6 setting
+		defs = slices.DeleteFunc(slices.Clone(defs), func(e element) bool { return e.name == "PriceClass" || e.name == "IsIPV6Enabled" })
+	}
+	cfg = fillTop(cfg, defs)
+	if strings.Contains(cfg, "<ConnectionMode>tenant-only</ConnectionMode>") { // and its certificate is served over SNI
+		cfg = strings.ReplaceAll(cfg, "<SSLSupportMethod>vip<", "<SSLSupportMethod>sni-only<")
+	}
+	for _, n := range []string{"DefaultCacheBehavior", "CacheBehavior"} {
+		cfg = addMissing(cfg, n, behaviorDefaults)
+	}
+	cfg = addMissing(cfg, "AllowedMethods", []element{{"CachedMethods", "<CachedMethods>" + methodsXML + "</CachedMethods>"}})
+	cfg = addMissing(cfg, "Origin", originBaseDefaults)
+	cfg = addMissing(cfg, "ForwardedValues", []element{
+		{"Headers", "<Headers><Quantity>0</Quantity></Headers>"},
+		{"QueryStringCacheKeys", "<QueryStringCacheKeys><Quantity>0</Quantity></QueryStringCacheKeys>"}})
+	cfg = addMissing(cfg, "CustomErrorResponse", []element{{"ErrorCachingMinTTL", "<ErrorCachingMinTTL>300</ErrorCachingMinTTL>"}})
+	cfg = addMissing(cfg, "OriginGroup", []element{{"SelectionCriteria", "<SelectionCriteria>default</SelectionCriteria>"}})
+	cfg = addMissing(cfg, "S3OriginConfig", []element{{"OriginReadTimeout", "<OriginReadTimeout>30</OriginReadTimeout>"}})
+	if strings.Contains(cfg, "<CloudFrontDefaultCertificate>true") {
+		cfg = addMissing(cfg, "ViewerCertificate", certDefaults)
+	}
+	return addMissing(cfg, "CustomOriginConfig", originDefaults)
+}
+
+type element struct{ name, xml string }
+
+// fillTop appends the defaults a config document lacks as direct children.
+func fillTop(cfg string, defs []element) string {
 	have := map[string]bool{}
 	d := xml.NewDecoder(strings.NewReader("<c>" + cfg + "</c>"))
 	for depth := 0; ; {
@@ -433,26 +694,49 @@ func withDefaults(cfg string) string {
 			depth--
 		}
 	}
-	for _, e := range configDefaults {
+	for _, e := range defs {
 		if !have[e.name] {
 			cfg += e.xml
 		}
 	}
-	for _, n := range []string{"DefaultCacheBehavior", "CacheBehavior"} {
-		cfg = addMissing(cfg, n, behaviorDefaults)
-	}
-	cfg = addMissing(cfg, "AllowedMethods", []element{{"CachedMethods", "<CachedMethods>" + methodsXML + "</CachedMethods>"}})
-	return addMissing(cfg, "CustomOriginConfig", originDefaults)
+	return cfg
 }
 
-type element struct{ name, xml string }
+var comment = element{"Comment", "<Comment></Comment>"}
 
-const methodsXML = "<Quantity>2</Quantity><Items><Method>GET</Method><Method>HEAD</Method></Items>"
+// itemDefaults are the elements AWS adds to a config that lacks them, by kind.
+var itemDefaults = map[*kind]func(string) string{
+	cachePolicies: func(c string) string {
+		c = fillTop(c, []element{comment, {"DefaultTTL", "<DefaultTTL>86400</DefaultTTL>"}, {"MaxTTL", "<MaxTTL>31536000</MaxTTL>"}})
+		return addMissing(c, "ParametersInCacheKeyAndForwardedToOrigin", []element{
+			{"EnableAcceptEncodingGzip", "<EnableAcceptEncodingGzip>false</EnableAcceptEncodingGzip>"},
+			{"EnableAcceptEncodingBrotli", "<EnableAcceptEncodingBrotli>false</EnableAcceptEncodingBrotli>"}})
+	},
+	requestPolicies: func(c string) string { return fillTop(c, []element{comment}) },
+	headersPolicies: func(c string) string {
+		c = fillTop(c, []element{comment})
+		var empty []element
+		for _, n := range []string{"XSSProtection", "FrameOptions", "ReferrerPolicy", "ContentSecurityPolicy", "ContentTypeOptions", "StrictTransportSecurity"} {
+			empty = append(empty, element{n, "<" + n + "></" + n + ">"})
+		}
+		return addMissing(c, "SecurityHeadersConfig", empty)
+	},
+	keyGroups:        fillKeyGroup,
+	publicKeys:       func(c string) string { return fillTop(c, []element{comment}) },
+	accessControls:   func(c string) string { return fillTop(c, []element{{"Description", "<Description></Description>"}}) },
+	accessIdentities: func(c string) string { return fillTop(c, []element{comment}) },
+	fleConfigs:       fillFLEConfig,
+	fleProfiles:      func(c string) string { return fillTop(c, []element{comment}) },
+}
+
+const methodsXML = "<Quantity>2</Quantity><Items><Method>HEAD</Method><Method>GET</Method></Items>"
 
 // behaviorDefaults are the elements CloudFront adds to a cache behavior that lacks them
 // (floci #3067); Terraform and the SDKs read them back without nil checks.
 var behaviorDefaults = []element{
 	{"TrustedSigners", "<TrustedSigners><Enabled>false</Enabled><Quantity>0</Quantity></TrustedSigners>"},
+	{"TrustedKeyGroups", "<TrustedKeyGroups><Enabled>false</Enabled><Quantity>0</Quantity></TrustedKeyGroups>"},
+	{"GrpcConfig", "<GrpcConfig><Enabled>false</Enabled></GrpcConfig>"},
 	{"AllowedMethods", "<AllowedMethods>" + methodsXML + "<CachedMethods>" + methodsXML + "</CachedMethods></AllowedMethods>"},
 	{"SmoothStreaming", "<SmoothStreaming>false</SmoothStreaming>"},
 	{"Compress", "<Compress>false</Compress>"},
@@ -462,11 +746,28 @@ var behaviorDefaults = []element{
 }
 
 // originDefaults are CloudFront's documented defaults for a custom origin (floci #3221).
-// An origin sent without OriginSslProtocols reads back with TLSv1.2 only.
+// An origin sent without OriginSslProtocols reads back with TLSv1, TLSv1.1 and TLSv1.2.
 var originDefaults = []element{
 	{"OriginKeepaliveTimeout", "<OriginKeepaliveTimeout>5</OriginKeepaliveTimeout>"},
 	{"OriginReadTimeout", "<OriginReadTimeout>30</OriginReadTimeout>"},
-	{"OriginSslProtocols", "<OriginSslProtocols><Quantity>1</Quantity><Items><SslProtocol>TLSv1.2</SslProtocol></Items></OriginSslProtocols>"},
+	{"OriginSslProtocols", "<OriginSslProtocols><Quantity>3</Quantity><Items><SslProtocol>TLSv1</SslProtocol><SslProtocol>TLSv1.1</SslProtocol><SslProtocol>TLSv1.2</SslProtocol></Items></OriginSslProtocols>"},
+}
+
+// originBaseDefaults are the elements every origin reads back with.
+var originBaseDefaults = []element{
+	{"OriginPath", "<OriginPath></OriginPath>"},
+	{"CustomHeaders", "<CustomHeaders><Quantity>0</Quantity></CustomHeaders>"},
+	{"ConnectionAttempts", "<ConnectionAttempts>3</ConnectionAttempts>"},
+	{"ConnectionTimeout", "<ConnectionTimeout>10</ConnectionTimeout>"},
+	{"OriginShield", "<OriginShield><Enabled>false</Enabled></OriginShield>"},
+	{"OriginAccessControlId", "<OriginAccessControlId></OriginAccessControlId>"},
+}
+
+// certDefaults fill a ViewerCertificate that uses CloudFront's own certificate.
+var certDefaults = []element{
+	{"SSLSupportMethod", "<SSLSupportMethod>vip</SSLSupportMethod>"},
+	{"MinimumProtocolVersion", "<MinimumProtocolVersion>TLSv1</MinimumProtocolVersion>"},
+	{"CertificateSource", "<CertificateSource>cloudfront</CertificateSource>"},
 }
 
 // addMissing appends the defaults an element named parent lacks, for every such element.
@@ -524,6 +825,9 @@ func addMissing(cfg, parent string, defaults []element) string {
 
 // dist finds a distribution of the caller; lock held.
 func (s *Service) dist(c *core.Ctx, id string) (*Distribution, error) {
+	if !plainID.MatchString(id) {
+		return nil, core.Errorf(404, "NoSuchDistribution", "Id format is invalid")
+	}
 	if d := s.st.Distributions[id]; d != nil && d.Account == c.Account {
 		return d, nil
 	}
@@ -532,14 +836,14 @@ func (s *Service) dist(c *core.Ctx, id string) (*Distribution, error) {
 
 func (d *Distribution) domain() string { return strings.ToLower(d.Id) + "." + edgeBase }
 
-func (d *Distribution) xml(status string) string {
+func (d *Distribution) xml(status, host string) string {
 	var b strings.Builder
 	el(&b, "Id", d.Id)
 	el(&b, "ARN", d.ARN)
 	el(&b, "Status", status)
 	el(&b, "LastModifiedTime", stamp(d.Modified))
 	el(&b, "InProgressInvalidationBatches", 0)
-	el(&b, "DomainName", d.domain())
+	el(&b, "DomainName", host)
 	// ponytail: no signed URLs, so no key groups or signers are ever active
 	b.WriteString("<ActiveTrustedSigners><Enabled>false</Enabled><Quantity>0</Quantity></ActiveTrustedSigners>")
 	b.WriteString("<ActiveTrustedKeyGroups><Enabled>false</Enabled><Quantity>0</Quantity></ActiveTrustedKeyGroups>")
@@ -557,13 +861,31 @@ func (s *Service) check(c *core.Ctx, raw, self string) (*distConfig, error) {
 	if cfg.CallerReference == "" || len(cfg.Origins) == 0 || cfg.Default.TargetOriginId == "" {
 		return nil, invalid("A distribution needs a CallerReference, origins and a default cache behavior.")
 	}
+	known := map[string]bool{}
+	for _, o := range cfg.Origins {
+		known[o.Id] = true
+	}
+	for _, g := range cfg.OriginGroups {
+		known[g.Id] = true
+	}
+	for _, b := range append(cfg.Behaviors, cfg.Default) {
+		if !known[b.TargetOriginId] {
+			return nil, core.Errorf(404, "NoSuchOrigin", "One or more of your cache behavior target origins or origin groups do not exist.")
+		}
+	}
+	if err := validate(&cfg); err != nil {
+		return nil, err
+	}
+	if cfg.WebACLId != "" && !s.webACLExists(c, cfg.WebACLId) {
+		return nil, core.Errorf(400, "InvalidWebACLId", "Web ACL is not accessible by the requester.")
+	}
 	for _, d := range s.st.Distributions {
 		var other distConfig
 		if d.Id == self || parse(d.Config, &other) != nil {
 			continue
 		}
 		if d.Account == c.Account && other.CallerReference == cfg.CallerReference {
-			return nil, core.Errorf(409, "DistributionAlreadyExists", "The caller reference that you are using to create a distribution is associated with another distribution: %s", d.Id)
+			return nil, core.Errorf(409, "DistributionAlreadyExists", "The caller reference that you are using to create a distribution is associated with another distribution. Already exists: %s", d.Id)
 		}
 		for _, a := range cfg.Aliases {
 			if slices.Contains(other.Aliases, a) {
@@ -591,9 +913,6 @@ func (s *Service) check(c *core.Ctx, raw, self string) (*distConfig, error) {
 		ids[g.Id] = true
 	}
 	for _, b := range append(cfg.Behaviors, cfg.Default) {
-		if !ids[b.TargetOriginId] {
-			return nil, core.Errorf(404, "NoSuchOrigin", "No origin exists with the specified Origin Id: %s", b.TargetOriginId)
-		}
 		for _, ref := range []struct {
 			k  *kind
 			id string
@@ -604,12 +923,12 @@ func (s *Service) check(c *core.Ctx, raw, self string) (*distConfig, error) {
 		}
 		for _, g := range b.KeyGroups {
 			if s.item(c.Account, keyGroups, g) == nil {
-				return nil, core.Errorf(400, "TrustedKeyGroupDoesNotExist", "The key group %s does not exist.", g)
+				return nil, core.Errorf(400, "TrustedKeyGroupDoesNotExist", "One or more of your trusted keygroups do not exist.")
 			}
 		}
 		for _, f := range b.Functions {
 			if fn := s.st.Functions[f.FunctionARN]; fn == nil || fn.Account != c.Account || fn.Live == nil {
-				return nil, core.Errorf(400, "InvalidFunctionAssociation", "The function %s does not exist or is not published.", f.FunctionARN)
+				return nil, invalid("The parameter FunctionAssociationArn is invalid; %s was not found or is not published.", f.FunctionARN)
 			}
 			if f.EventType != "viewer-request" && f.EventType != "viewer-response" {
 				return nil, core.Errorf(400, "InvalidFunctionAssociation", "CloudFront Functions run on viewer-request and viewer-response, not %s.", f.EventType)
@@ -618,13 +937,16 @@ func (s *Service) check(c *core.Ctx, raw, self string) (*distConfig, error) {
 	}
 	for _, e := range cfg.ErrorResponses {
 		if e.ResponsePagePath != "" && !strings.HasPrefix(e.ResponsePagePath, "/") {
-			return nil, core.Errorf(400, "InvalidRelativePath", "The response page path must begin with a slash: %s", e.ResponsePagePath)
+			return nil, invalid("The parameter ResponsePagePath is invalid.")
 		}
 	}
 	return &cfg, nil
 }
 
 func (s *Service) createDistribution(c *core.Ctx, w http.ResponseWriter, r *http.Request) (any, error) {
+	if len(core.Body(r)) == 0 {
+		return nil, errNoConfig()
+	}
 	var in struct {
 		Raw    string `xml:",innerxml"`
 		Config *inner `xml:"DistributionConfig"` // CreateDistributionWithTags
@@ -637,19 +959,34 @@ func (s *Service) createDistribution(c *core.Ctx, w http.ResponseWriter, r *http
 	if in.Config != nil {
 		cfg = in.Config.XML
 	}
+	if err := tenantRules(cfg, ""); err != nil {
+		return nil, err
+	}
 	cfg = withDefaults(cfg)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.check(c, cfg, ""); err != nil {
+		var ae *core.Error
+		if !errors.As(err, &ae) || ae.Code != "DistributionAlreadyExists" {
+			return nil, err
+		}
+		// the same config under the same caller reference is a retry: answer with the distribution made first
+		for _, d := range s.st.Distributions {
+			if d.Account == c.Account && d.Config == cfg && strings.Contains(ae.Msg, d.Id) {
+				w.Header().Set("Location", s.where(r)+api+"distribution/"+d.Id)
+				w.Header().Set("ETag", d.ETag)
+				return doc{"Distribution", d.xml("InProgress", s.edgeHost(d))}, nil
+			}
+		}
 		return nil, err
 	}
 	d := &Distribution{Id: newID("E"), Account: c.Account, ETag: newID("E"), Config: cfg, Modified: time.Now()}
 	d.ARN = c.GlobalARN("cloudfront", "distribution/"+d.Id)
 	s.st.Distributions[d.Id] = d
 	s.setTags(d.ARN, in.Tags)
-	w.Header().Set("Location", "https://cloudfront.amazonaws.com"+api+"distribution/"+d.Id)
+	w.Header().Set("Location", s.where(r)+api+"distribution/"+d.Id)
 	w.Header().Set("ETag", d.ETag)
-	return doc{"Distribution", d.xml("InProgress")}, nil
+	return doc{"Distribution", d.xml("InProgress", s.edgeHost(d))}, nil
 }
 
 // getDistribution serves GetDistribution and GetDistributionConfig. The
@@ -665,10 +1002,17 @@ func (s *Service) getDistribution(c *core.Ctx, w http.ResponseWriter, r *http.Re
 	if strings.HasSuffix(r.URL.Path, "/config") {
 		return doc{"DistributionConfig", d.Config}, nil
 	}
-	return doc{"Distribution", d.xml("Deployed")}, nil
+	return doc{"Distribution", d.xml("Deployed", s.edgeHost(d))}, nil
+}
+
+func errNoConfig() error {
+	return core.Errorf(400, "MalformedXML", "1 validation error detected: Value null at 'distributionConfig' failed to satisfy constraint: Member must not be null")
 }
 
 func (s *Service) updateDistribution(c *core.Ctx, w http.ResponseWriter, r *http.Request) (any, error) {
+	if len(core.Body(r)) == 0 {
+		return nil, errNoConfig()
+	}
 	var in inner
 	if err := decode(r, &in); err != nil {
 		return nil, err
@@ -682,6 +1026,9 @@ func (s *Service) updateDistribution(c *core.Ctx, w http.ResponseWriter, r *http
 	if err := ifMatch(r, d.ETag); err != nil {
 		return nil, err
 	}
+	if err := tenantRules(in.XML, d.Config); err != nil {
+		return nil, err
+	}
 	raw := withDefaults(in.XML)
 	cfg, err := s.check(c, raw, d.Id)
 	if err != nil {
@@ -693,7 +1040,7 @@ func (s *Service) updateDistribution(c *core.Ctx, w http.ResponseWriter, r *http
 	}
 	d.Config, d.ETag, d.Modified = raw, newID("E"), time.Now()
 	w.Header().Set("ETag", d.ETag)
-	return doc{"Distribution", d.xml("InProgress")}, nil
+	return doc{"Distribution", d.xml("InProgress", s.edgeHost(d))}, nil
 }
 
 func (s *Service) deleteDistribution(c *core.Ctx, w http.ResponseWriter, r *http.Request) (any, error) {
@@ -716,24 +1063,61 @@ func (s *Service) deleteDistribution(c *core.Ctx, w http.ResponseWriter, r *http
 	return nil, nil
 }
 
-func (s *Service) listDistributions(c *core.Ctx, w http.ResponseWriter, r *http.Request) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var items []string
-	for _, id := range core.SortedKeys(s.st.Distributions) {
-		if d := s.st.Distributions[id]; d.Account == c.Account {
-			var b strings.Builder
-			for _, f := range [][2]string{{"Id", d.Id}, {"ARN", d.ARN}, {"ETag", d.ETag}, {"Status", "Deployed"},
-				{"LastModifiedTime", stamp(d.Modified)}, {"DomainName", d.domain()}} {
-				el(&b, f[0], f[1])
-			}
-			items = append(items, "<DistributionSummary>"+b.String()+d.Config+"</DistributionSummary>") // extra config fields are skipped by clients
-		}
-	}
-	return doc{"DistributionList", list(r, items)}, nil
+// ---- invalidations ----
+
+// invBatch is an InvalidationBatch as sent.
+type invBatch struct {
+	Raw       string   `xml:",innerxml"`
+	CallerRef string   `xml:"CallerReference"`
+	Quantity  *int     `xml:"Paths>Quantity"`
+	Paths     []string `xml:"Paths>Items>Path"`
 }
 
-// ---- invalidations ----
+// dedupe drops a path given twice, as AWS does, and rewrites the batch to match.
+func (in *invBatch) dedupe() {
+	seen := slices.Clone(in.Paths)
+	slices.Sort(seen)
+	if len(slices.Compact(seen)) == len(in.Paths) {
+		return
+	}
+	var items strings.Builder
+	var keep []string
+	for _, p := range in.Paths {
+		if !slices.Contains(keep, p) {
+			keep = append(keep, p)
+			el(&items, "Path", p)
+		}
+	}
+	in.Paths = keep
+	in.Raw = "<Paths><Quantity>" + strconv.Itoa(len(keep)) + "</Quantity><Items>" + items.String() + "</Items></Paths><CallerReference>" + in.CallerRef + "</CallerReference>"
+}
+
+// check holds a batch to AWS's rules, in AWS's order.
+func (in *invBatch) check() error {
+	null := func(member string) error {
+		return core.Errorf(400, "MalformedXML", "1 validation error detected: Value null at 'invalidationBatch.%s' failed to satisfy constraint: Member must not be null", member)
+	}
+	switch {
+	case in.CallerRef == "":
+		return null("callerReference")
+	case !strings.Contains(in.Raw, "<Paths"):
+		return null("paths")
+	case in.Quantity == nil:
+		return null("paths.quantity")
+	case *in.Quantity != len(in.Paths):
+		return core.Errorf(400, "InconsistentQuantities", "The specified quantity of Paths (%d) does not match the actual quantity supplied (%d).", *in.Quantity, len(in.Paths))
+	case len(in.Paths) == 0:
+		return invalid("Your request contains one or more invalid invalidation paths.")
+	case len(in.Paths) > 3000:
+		return core.Errorf(400, "TooManyInvalidationsInProgress", "Processing your request will cause you to exceed the maximum number of in-progress invalidations.")
+	}
+	for _, p := range in.Paths {
+		if !strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "#") || strings.ContainsAny(p, " \t\n") {
+			return invalid("Your request contains one or more invalid invalidation paths.")
+		}
+	}
+	return nil
+}
 
 func (inv *Invalidation) xml(status string) string {
 	var b strings.Builder
@@ -745,36 +1129,34 @@ func (inv *Invalidation) xml(status string) string {
 }
 
 func (s *Service) createInvalidation(c *core.Ctx, w http.ResponseWriter, r *http.Request) (any, error) {
-	var in struct {
-		Raw       string   `xml:",innerxml"`
-		CallerRef string   `xml:"CallerReference"`
-		Paths     []string `xml:"Paths>Items>Path"`
-	}
+	var in invBatch
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	if len(in.Paths) == 0 || in.CallerRef == "" {
-		return nil, invalid("An invalidation batch needs a CallerReference and at least one path.")
+	if err := in.check(); err != nil {
+		return nil, err
 	}
-	for _, p := range in.Paths {
-		if !strings.HasPrefix(p, "/") {
-			return nil, invalid("Invalidation paths must begin with a slash: %s", p)
-		}
-	}
+	in.dedupe()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, err := s.dist(c, r.PathValue("Id"))
 	if err != nil {
+		if strings.Contains(err.Error(), "Id format is invalid") {
+			return nil, core.Errorf(404, "NoSuchDistribution", "DistributionId format is invalid")
+		}
 		return nil, err
+	}
+	if slices.ContainsFunc(d.Invalidations, func(inv *Invalidation) bool { return inv.CallerRef == in.CallerRef && inv.Batch != in.Raw }) {
+		return nil, invalid("Your request contains a caller reference that was used for a previous invalidation batch for the same distribution.")
 	}
 	i := slices.IndexFunc(d.Invalidations, func(inv *Invalidation) bool { return inv.CallerRef == in.CallerRef })
 	if i < 0 { // the same caller reference again returns the first invalidation
-		d.Invalidations = append(d.Invalidations, &Invalidation{Id: newID("I"), Created: time.Now(), CallerRef: in.CallerRef, Batch: in.Raw})
+		d.Invalidations = append(d.Invalidations, &Invalidation{Id: "I" + core.RandString(25, core.UpperNum), Created: time.Now(), CallerRef: in.CallerRef, Batch: in.Raw})
 		i = len(d.Invalidations) - 1
 		s.purge(d.Id, in.Paths)
 	}
 	inv := d.Invalidations[i]
-	w.Header().Set("Location", "https://cloudfront.amazonaws.com"+api+"distribution/"+d.Id+"/invalidation/"+inv.Id)
+	w.Header().Set("Location", s.where(r)+api+"distribution/"+d.Id+"/invalidation/"+inv.Id)
 	return doc{"Invalidation", inv.xml("InProgress")}, nil
 }
 
@@ -800,15 +1182,17 @@ func (s *Service) listInvalidations(c *core.Ctx, w http.ResponseWriter, r *http.
 	if err != nil {
 		return nil, err
 	}
-	var items []string
+	var items, ids []string
 	for _, inv := range slices.Backward(d.Invalidations) { // newest first
+		ids = append(ids, inv.Id)
 		var b strings.Builder
 		el(&b, "Id", inv.Id)
 		el(&b, "CreateTime", stamp(inv.Created))
 		el(&b, "Status", "Completed")
 		items = append(items, "<InvalidationSummary>"+b.String()+"</InvalidationSummary>")
 	}
-	return doc{"InvalidationList", list(r, items)}, nil
+	out, err := list(r, items, page{ids: ids, noun: "Invalidation"})
+	return doc{"InvalidationList", out}, err
 }
 
 // monitoring stores a distribution's monitoring subscription as metadata.
@@ -830,7 +1214,7 @@ func (s *Service) monitoring(c *core.Ctx, w http.ResponseWriter, r *http.Request
 	case r.Method == http.MethodPost:
 		d.Monitoring = in.XML
 	case d.Monitoring == "":
-		return nil, core.Errorf(404, "NoSuchMonitoringSubscription", "A monitoring subscription does not exist for the specified distribution.")
+		return nil, core.Errorf(404, "NoSuchMonitoringSubscription", "The monitoring subscription does not exist.")
 	case r.Method == http.MethodDelete:
 		d.Monitoring = ""
 		return nil, nil
@@ -857,8 +1241,9 @@ func (s *Service) tags(c *core.Ctx, w http.ResponseWriter, r *http.Request) (any
 	defer s.mu.Unlock()
 	_, _, account, res, _ := core.ParseARN(arn)
 	typ, id, _ := strings.Cut(res, "/")
-	d, f := s.st.Distributions[id], s.st.Functions[arn]
-	if account != c.Account || !(typ == "distribution" && d != nil && d.ARN == arn || typ == "function" && f != nil) {
+	d, f, e := s.st.Distributions[id], s.st.Functions[arn], s.st.Ents[id]
+	isEnt := e != nil && e.Account == account && strings.HasSuffix(arn, ":"+typ+"/"+e.Id)
+	if account != c.Account || !(typ == "distribution" && d != nil && d.ARN == arn || typ == "function" && f != nil || isEnt) {
 		return nil, core.Errorf(404, "NoSuchResource", "The specified resource does not exist: %s", arn)
 	}
 	switch c.Op {
@@ -918,20 +1303,33 @@ func (it *Item) full(k *kind) string {
 
 // unique rejects a second resource with the same name (or caller
 // reference) in the account; lock held.
-func (s *Service) unique(account string, k *kind, cfg, self string) error {
+// An identical config under a taken caller reference is a retry: it returns the
+// existing resource, as AWS does.
+func (s *Service) unique(account string, k *kind, cfg, self string) (*Item, error) {
 	type ident struct{ Name, CallerReference string }
 	var n ident
 	if err := parse(cfg, &n); err != nil {
-		return invalid("The %sConfig is malformed: %v", k.Elem, err)
+		return nil, invalid("The %sConfig is malformed: %v", k.Elem, err)
 	}
 	for _, it := range s.st.Items {
 		var o ident
-		if it.Kind == k.Elem && it.Account == account && it.Id != self && parse(it.Config, &o) == nil &&
-			cmp.Or(n.Name, n.CallerReference) != "" && cmp.Or(n.Name, n.CallerReference) == cmp.Or(o.Name, o.CallerReference) {
-			return core.Errorf(409, k.Elem+"AlreadyExists", "A %s with the same name or caller reference already exists: %s", k.Elem, it.Id)
+		if it.Kind != k.Elem || it.Account != account || it.Id == self || parse(it.Config, &o) != nil {
+			continue
+		}
+		exists := func(msg string) (*Item, error) {
+			return nil, core.Errorf(409, cmp.Or(k.Op, k.Elem)+"AlreadyExists", "%s", cmp.Or(msg, "Another "+k.Noun+" with the same name already exists within the aws account."))
+		}
+		if n.Name != "" && n.Name == o.Name {
+			return exists(k.exist)
+		}
+		if n.CallerReference != "" && n.CallerReference == o.CallerReference {
+			if k.fill(cfg) == it.Config {
+				return it, nil
+			}
+			return exists(cmp.Or(k.existRef, k.exist))
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (s *Service) createItem(k *kind) handler {
@@ -942,10 +1340,21 @@ func (s *Service) createItem(k *kind) handler {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if err := s.unique(c.Account, k, in.XML, ""); err != nil {
+		again, err := s.unique(c.Account, k, in.XML, "")
+		if err != nil {
 			return nil, err
 		}
-		it := &Item{Id: core.UUID(), Kind: k.Elem, Account: c.Account, ETag: newID("E"), Config: in.XML, Modified: time.Now()}
+		if again != nil {
+			w.Header().Set("Location", s.where(r)+api+cmp.Or(k.loc, k.Path)+"/"+again.Id)
+			w.Header().Set("ETag", again.ETag)
+			return doc{k.Elem, again.full(k)}, nil
+		}
+		if k.check != nil {
+			if err := k.check(s, c.Account, in.XML, nil); err != nil {
+				return nil, err
+			}
+		}
+		it := &Item{Id: core.UUID(), Kind: k.Elem, Account: c.Account, ETag: newID("E"), Config: k.fill(in.XML), Modified: time.Now()}
 		if k.Prefix != "" {
 			it.Id = newID(k.Prefix)
 		}
@@ -953,7 +1362,7 @@ func (s *Service) createItem(k *kind) handler {
 			it.Extra = core.RandHex(48)
 		}
 		s.st.Items[it.Id] = it
-		w.Header().Set("Location", "https://cloudfront.amazonaws.com"+api+k.Path+"/"+it.Id)
+		w.Header().Set("Location", s.where(r)+api+cmp.Or(k.loc, k.Path)+"/"+it.Id)
 		w.Header().Set("ETag", it.ETag)
 		return doc{k.Elem, it.full(k)}, nil
 	}
@@ -966,7 +1375,7 @@ func (s *Service) getItem(k *kind) handler {
 		defer s.mu.Unlock()
 		it := s.item(c.Account, k, r.PathValue("Id"))
 		if it == nil {
-			return nil, core.Errorf(404, k.Miss, "The specified %s does not exist.", k.Elem)
+			return nil, k.notFound(r.PathValue("Id"))
 		}
 		w.Header().Set("ETag", it.ETag)
 		if strings.HasSuffix(r.URL.Path, "/config") {
@@ -987,17 +1396,22 @@ func (s *Service) updateItem(k *kind) handler {
 		it := s.item(c.Account, k, r.PathValue("Id"))
 		switch {
 		case it == nil:
-			return nil, core.Errorf(404, k.Miss, "The specified %s does not exist.", k.Elem)
+			return nil, k.missingTarget(r)
 		case it.Account == "":
-			return nil, core.Errorf(400, "IllegalUpdate", "Managed policies cannot be changed.")
+			return nil, core.Errorf(400, "IllegalUpdate", "The request failed because update is not allowed for this policy.")
 		}
-		if err := ifMatch(r, it.ETag); err != nil {
+		if err := ifMatch(r, it.ETag, k); err != nil {
 			return nil, err
 		}
-		if err := s.unique(c.Account, k, in.XML, it.Id); err != nil {
+		if _, err := s.unique(c.Account, k, in.XML, it.Id); err != nil {
 			return nil, err
 		}
-		it.Config, it.ETag, it.Modified = in.XML, newID("E"), time.Now()
+		if k.check != nil {
+			if err := k.check(s, c.Account, in.XML, it); err != nil {
+				return nil, err
+			}
+		}
+		it.Config, it.ETag, it.Modified = k.fill(in.XML), newID("E"), time.Now()
 		w.Header().Set("ETag", it.ETag)
 		return doc{k.Elem, it.full(k)}, nil
 	}
@@ -1010,15 +1424,15 @@ func (s *Service) deleteItem(k *kind) handler {
 		it := s.item(c.Account, k, r.PathValue("Id"))
 		switch {
 		case it == nil:
-			return nil, core.Errorf(404, k.Miss, "The specified %s does not exist.", k.Elem)
+			return nil, k.missingTarget(r)
 		case it.Account == "":
-			return nil, core.Errorf(400, "IllegalDelete", "Managed policies cannot be deleted.")
+			return nil, core.Errorf(400, "IllegalDelete", "The request failed because delete is not allowed for this policy.")
 		}
-		if err := ifMatch(r, it.ETag); err != nil {
+		if err := ifMatch(r, it.ETag, k); err != nil {
 			return nil, err
 		}
-		if s.inUse(c.Account, it.Id) {
-			return nil, core.Errorf(409, k.InUse, "The %s is in use.", k.Elem)
+		if s.uses(c.Account, it.Id) > 0 {
+			return nil, core.Errorf(409, k.InUse, "%s", cmp.Or(k.inUse, "The specified "+k.Noun+" is currently associated with a cache behavior. Please disassociate the policy before deleting."))
 		}
 		delete(s.st.Items, it.Id)
 		return nil, nil
@@ -1032,17 +1446,23 @@ func (s *Service) listItems(k *kind) handler {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		var its []*Item
-		for _, src := range []map[string]*Item{managed, s.st.Items} {
-			for _, id := range core.SortedKeys(src) {
+		for i, src := range []map[string]*Item{managed, s.st.Items} {
+			ids := core.SortedKeys(src)
+			if i == 0 {
+				ids = managedIDs
+			}
+			for _, id := range ids {
 				it := src[id]
 				if it.Kind == k.Elem && (it.Account == c.Account && typ != "managed" || it.Account == "" && typ != "custom") {
 					its = append(its, it)
 				}
 			}
 		}
-		var items []string
+		var items, itemIDs []string
 		for _, it := range its {
+			itemIDs = append(itemIDs, it.Id)
 			sum := it.xml(k)
+			wrap := cmp.Or(k.Sum, k.Elem+"Summary")
 			switch {
 			case k.Flat:
 				sum += it.Config
@@ -1051,9 +1471,18 @@ func (s *Service) listItems(k *kind) handler {
 			default:
 				sum = "<" + k.Elem + ">" + sum + "</" + k.Elem + ">"
 			}
-			items = append(items, "<"+k.Elem+"Summary>"+sum+"</"+k.Elem+"Summary>")
+			items = append(items, "<"+wrap+">"+sum+"</"+wrap+">")
 		}
-		return doc{k.Elem + "List", list(r, items)}, nil
+		def := 100
+		if k == accessControls || k == accessIdentities {
+			def = 200
+		}
+		p := page{def: def}
+		if k == keyGroups {
+			p = page{def: def, ids: append([]string{}, itemIDs...), badMarker: "The request contains an invalid key group marker."}
+		}
+		out, err := list(r, items, p)
+		return doc{cmp.Or(k.Root, k.Elem+"List"), out}, err
 	}
 }
 
@@ -1065,7 +1494,7 @@ var (
 )
 
 func errNoFunction() error {
-	return core.Errorf(404, "NoSuchFunctionExists", "The function does not exist.")
+	return core.Errorf(404, "NoSuchFunctionExists", "The specified function does not exist.")
 }
 
 // function finds a function of the caller; lock held.
@@ -1097,7 +1526,7 @@ func (s *Service) summary(f *Function, stage string) string {
 	switch {
 	case st == f.Dev && !st.Published:
 		status = "UNPUBLISHED"
-	case s.inUse(f.Account, f.ARN):
+	case s.uses(f.Account, f.ARN) > 0:
 		status = "DEPLOYED"
 	}
 	var b strings.Builder
@@ -1156,7 +1585,7 @@ func (s *Service) createFunction(c *core.Ctx, w http.ResponseWriter, r *http.Req
 	}
 	s.st.Functions[f.ARN] = f
 	s.setTags(f.ARN, in.Tags)
-	w.Header().Set("Location", "https://cloudfront.amazonaws.com"+api+"function/"+f.ARN)
+	w.Header().Set("Location", s.where(r)+api+"function/"+f.ARN)
 	w.Header().Set("ETag", st.ETag)
 	return doc{"FunctionSummary", s.summary(f, "DEVELOPMENT")}, nil
 }
@@ -1232,8 +1661,8 @@ func (s *Service) deleteFunction(c *core.Ctx, w http.ResponseWriter, r *http.Req
 	if err := ifMatch(r, f.Dev.ETag); err != nil {
 		return nil, err
 	}
-	if s.inUse(c.Account, f.ARN) {
-		return nil, core.Errorf(409, "FunctionInUse", "Cannot delete a function that is associated with a distribution.")
+	if n := s.uses(c.Account, f.ARN); n > 0 {
+		return nil, core.Errorf(409, "FunctionInUse", "Cannot delete function %s, it is in use by %d distributions", f.Name, n)
 	}
 	delete(s.st.Functions, f.ARN)
 	delete(s.st.Tags, f.ARN)
@@ -1253,7 +1682,8 @@ func (s *Service) listFunctions(c *core.Ctx, w http.ResponseWriter, r *http.Requ
 			items = append(items, "<FunctionSummary>"+s.summary(f, stage)+"</FunctionSummary>")
 		}
 	}
-	return doc{"FunctionList", list(r, items)}, nil
+	out, err := list(r, items, page{})
+	return doc{"FunctionList", out}, err
 }
 
 // testFunction runs a stage of a function on the event object given.
@@ -1374,6 +1804,9 @@ func (s *Service) Inspect(table, id string) any {
 
 // ---- managed policies ----
 
+// managedIDs lists the managed policies in the order AWS lists them.
+var managedIDs []string
+
 // managed are the AWS managed policies, at their real ids.
 var managed = func() map[string]*Item {
 	// sel renders a headers, cookies or query strings config: "behavior" or "behavior:name,name".
@@ -1428,8 +1861,17 @@ var managed = func() map[string]*Item {
 		{cachePolicies, "b2884449-e4de-46a7-ac36-70bc7f1ddd6d", cache("Managed-CachingOptimizedForUncompressedObjects", "Default policy when compression is disabled", 1, 86400, 31536000, false, false, "none", "none", "none")},
 		{cachePolicies, "08627262-05a9-4f76-9ded-b50ca2e3a84f", cache("Managed-Elemental-MediaPackage", "Policy for Elemental MediaPackage Origin", 0, 86400, 31536000, true, false, "whitelist:origin", "none", "whitelist:aws.manifestfilter,start,end,m")},
 		{cachePolicies, "2e54312d-136d-493c-8eb9-b001f22f67d2", cache("Managed-Amplify", "Policy for Amplify Origin", 2, 2, 31536000, true, true, "whitelist:Authorization,CloudFront-Viewer-Country,Host", "all", "all")},
+		{cachePolicies, "a6bad946-36c3-4c33-aa98-362c74a7fb13", `<Comment>Default Amplify cache policy without cookies</Comment><Name>Managed-Amplify-DefaultNoCookies</Name><DefaultTTL>0</DefaultTTL><MaxTTL>31536000</MaxTTL><MinTTL>0</MinTTL><ParametersInCacheKeyAndForwardedToOrigin><EnableAcceptEncodingGzip>true</EnableAcceptEncodingGzip><EnableAcceptEncodingBrotli>true</EnableAcceptEncodingBrotli><HeadersConfig><HeaderBehavior>whitelist</HeaderBehavior><Headers><Quantity>4</Quantity><Items><Name>Authorization</Name><Name>Accept</Name><Name>CloudFront-Viewer-Country</Name><Name>Host</Name></Items></Headers></HeadersConfig><CookiesConfig><CookieBehavior>none</CookieBehavior></CookiesConfig><QueryStringsConfig><QueryStringBehavior>all</QueryStringBehavior></QueryStringsConfig></ParametersInCacheKeyAndForwardedToOrigin>`},
+		{cachePolicies, "17322e93-4707-445a-93bc-6c8c16621822", `<Comment>Default Amplify cache policy without cookies</Comment><Name>Managed-Amplify-DefaultNoCookies-V2</Name><DefaultTTL>0</DefaultTTL><MaxTTL>31536000</MaxTTL><MinTTL>0</MinTTL><ParametersInCacheKeyAndForwardedToOrigin><EnableAcceptEncodingGzip>true</EnableAcceptEncodingGzip><EnableAcceptEncodingBrotli>true</EnableAcceptEncodingBrotli><HeadersConfig><HeaderBehavior>whitelist</HeaderBehavior><Headers><Quantity>6</Quantity><Items><Name>Authorization</Name><Name>RSC</Name><Name>Accept</Name><Name>CloudFront-Viewer-Country</Name><Name>X-Amplify-Dpl</Name><Name>Host</Name></Items></Headers></HeadersConfig><CookiesConfig><CookieBehavior>whitelist</CookieBehavior><Cookies><Quantity>1</Quantity><Items><Name>__dpl</Name></Items></Cookies></CookiesConfig><QueryStringsConfig><QueryStringBehavior>all</QueryStringBehavior></QueryStringsConfig></ParametersInCacheKeyAndForwardedToOrigin>`},
+		{cachePolicies, "4d1d2f1d-3a71-49ad-9e08-7ea5d843a556", `<Comment>Default Amplify cache policy</Comment><Name>Managed-Amplify-Default</Name><DefaultTTL>0</DefaultTTL><MaxTTL>31536000</MaxTTL><MinTTL>0</MinTTL><ParametersInCacheKeyAndForwardedToOrigin><EnableAcceptEncodingGzip>true</EnableAcceptEncodingGzip><EnableAcceptEncodingBrotli>true</EnableAcceptEncodingBrotli><HeadersConfig><HeaderBehavior>whitelist</HeaderBehavior><Headers><Quantity>4</Quantity><Items><Name>Authorization</Name><Name>Accept</Name><Name>CloudFront-Viewer-Country</Name><Name>Host</Name></Items></Headers></HeadersConfig><CookiesConfig><CookieBehavior>all</CookieBehavior></CookiesConfig><QueryStringsConfig><QueryStringBehavior>all</QueryStringBehavior></QueryStringsConfig></ParametersInCacheKeyAndForwardedToOrigin>`},
+		{cachePolicies, "1b1c9610-973a-4fb9-9932-a6c274840887", `<Comment>Default Amplify cache policy</Comment><Name>Managed-Amplify-Default-V2</Name><DefaultTTL>0</DefaultTTL><MaxTTL>31536000</MaxTTL><MinTTL>0</MinTTL><ParametersInCacheKeyAndForwardedToOrigin><EnableAcceptEncodingGzip>true</EnableAcceptEncodingGzip><EnableAcceptEncodingBrotli>true</EnableAcceptEncodingBrotli><HeadersConfig><HeaderBehavior>whitelist</HeaderBehavior><Headers><Quantity>6</Quantity><Items><Name>Authorization</Name><Name>RSC</Name><Name>Accept</Name><Name>CloudFront-Viewer-Country</Name><Name>X-Amplify-Dpl</Name><Name>Host</Name></Items></Headers></HeadersConfig><CookiesConfig><CookieBehavior>all</CookieBehavior></CookiesConfig><QueryStringsConfig><QueryStringBehavior>all</QueryStringBehavior></QueryStringsConfig></ParametersInCacheKeyAndForwardedToOrigin>`},
+		{cachePolicies, "7e5fad67-ee98-4ad0-b05a-394999eefc1a", `<Comment>Amplify cache policy for static content</Comment><Name>Managed-Amplify-StaticContent</Name><DefaultTTL>0</DefaultTTL><MaxTTL>31536000</MaxTTL><MinTTL>0</MinTTL><ParametersInCacheKeyAndForwardedToOrigin><EnableAcceptEncodingGzip>true</EnableAcceptEncodingGzip><EnableAcceptEncodingBrotli>true</EnableAcceptEncodingBrotli><HeadersConfig><HeaderBehavior>whitelist</HeaderBehavior><Headers><Quantity>2</Quantity><Items><Name>Authorization</Name><Name>Host</Name></Items></Headers></HeadersConfig><CookiesConfig><CookieBehavior>none</CookieBehavior></CookiesConfig><QueryStringsConfig><QueryStringBehavior>none</QueryStringBehavior></QueryStringsConfig></ParametersInCacheKeyAndForwardedToOrigin>`},
+		{cachePolicies, "4c02794c-7c81-4ba1-8b5d-e05fb0f95ed8", `<Comment>Amplify cache policy for static content</Comment><Name>Managed-Amplify-StaticContent-V2</Name><DefaultTTL>0</DefaultTTL><MaxTTL>31536000</MaxTTL><MinTTL>0</MinTTL><ParametersInCacheKeyAndForwardedToOrigin><EnableAcceptEncodingGzip>true</EnableAcceptEncodingGzip><EnableAcceptEncodingBrotli>true</EnableAcceptEncodingBrotli><HeadersConfig><HeaderBehavior>whitelist</HeaderBehavior><Headers><Quantity>5</Quantity><Items><Name>Authorization</Name><Name>RSC</Name><Name>CloudFront-Viewer-Country</Name><Name>X-Amplify-Dpl</Name><Name>Host</Name></Items></Headers></HeadersConfig><CookiesConfig><CookieBehavior>whitelist</CookieBehavior><Cookies><Quantity>1</Quantity><Items><Name>__dpl</Name></Items></Cookies></CookiesConfig><QueryStringsConfig><QueryStringBehavior>whitelist</QueryStringBehavior><QueryStrings><Quantity>1</Quantity><Items><Name>dpl</Name></Items></QueryStrings></QueryStringsConfig></ParametersInCacheKeyAndForwardedToOrigin>`},
+		{cachePolicies, "1c6db51a-a33f-469a-8245-dae26771f530", `<Comment>Amplify cache policy for image optimization</Comment><Name>Managed-Amplify-ImageOptimization</Name><DefaultTTL>0</DefaultTTL><MaxTTL>31536000</MaxTTL><MinTTL>0</MinTTL><ParametersInCacheKeyAndForwardedToOrigin><EnableAcceptEncodingGzip>true</EnableAcceptEncodingGzip><EnableAcceptEncodingBrotli>true</EnableAcceptEncodingBrotli><HeadersConfig><HeaderBehavior>whitelist</HeaderBehavior><Headers><Quantity>3</Quantity><Items><Name>Authorization</Name><Name>Accept</Name><Name>Host</Name></Items></Headers></HeadersConfig><CookiesConfig><CookieBehavior>none</CookieBehavior></CookiesConfig><QueryStringsConfig><QueryStringBehavior>all</QueryStringBehavior></QueryStringsConfig></ParametersInCacheKeyAndForwardedToOrigin>`},
+		{cachePolicies, "766eb028-1aff-4eb2-a5a4-2674e1538f26", `<Comment>Amplify cache policy for image optimization</Comment><Name>Managed-Amplify-ImageOptimization-V2</Name><DefaultTTL>0</DefaultTTL><MaxTTL>31536000</MaxTTL><MinTTL>0</MinTTL><ParametersInCacheKeyAndForwardedToOrigin><EnableAcceptEncodingGzip>true</EnableAcceptEncodingGzip><EnableAcceptEncodingBrotli>true</EnableAcceptEncodingBrotli><HeadersConfig><HeaderBehavior>whitelist</HeaderBehavior><Headers><Quantity>6</Quantity><Items><Name>Authorization</Name><Name>RSC</Name><Name>Accept</Name><Name>CloudFront-Viewer-Country</Name><Name>X-Amplify-Dpl</Name><Name>Host</Name></Items></Headers></HeadersConfig><CookiesConfig><CookieBehavior>whitelist</CookieBehavior><Cookies><Quantity>1</Quantity><Items><Name>__dpl</Name></Items></Cookies></CookiesConfig><QueryStringsConfig><QueryStringBehavior>all</QueryStringBehavior></QueryStringsConfig></ParametersInCacheKeyAndForwardedToOrigin>`},
 		{cachePolicies, "83da9c7e-98b4-4e11-a168-04f0df8e2c65", cache("UseOriginCacheControlHeaders", "Policy for origins that return Cache-Control headers. Query strings are not included in the cache key.", 0, 0, 31536000, true, true, methodHeaders, "all", "none")},
 		{cachePolicies, "4cc15a8a-d715-48a4-82b8-cc0b614638fe", cache("UseOriginCacheControlHeaders-QueryStrings", "Policy for origins that return Cache-Control headers and serve different content based on values present in the query string.", 0, 0, 31536000, true, true, methodHeaders, "all", "all")},
+		{requestPolicies, "acba4595-bd28-49b8-b9fe-13317c0390fa", request("Managed-UserAgentRefererHeaders", "Policy to forward user-agent and referer headers to origin", "whitelist:user-agent,referer", "none", "all")},
 		{requestPolicies, "216adef6-5c7f-47e4-b989-5492eafa07d3", request("Managed-AllViewer", "Policy to forward all parameters in viewer requests", "allViewer", "all", "all")},
 		{requestPolicies, "33f36d7e-f396-46d9-90e0-52428a34d9dc", request("Managed-AllViewerAndCloudFrontHeaders-2022-06", "Policy to forward all parameters in viewer requests and all CloudFront headers that are available at time of release",
 			"allViewerAndWhitelistCloudFront:CloudFront-Viewer-Address,CloudFront-Viewer-Country,CloudFront-Viewer-City,CloudFront-Is-Mobile-Viewer,CloudFront-Is-Desktop-Viewer,CloudFront-Forwarded-Proto", "all", "all")},
@@ -1437,14 +1879,28 @@ var managed = func() map[string]*Item {
 		{requestPolicies, "59781a5b-3903-41f3-afcb-af62929ccde1", request("Managed-CORS-CustomOrigin", "Policy for Custom Origin with CORS", "whitelist:origin", "none", "none")},
 		{requestPolicies, "88a5eaf4-2fd4-4709-b370-b4c650ea3fcf", request("Managed-CORS-S3Origin", "Policy for S3 origin with CORS", "whitelist:origin,access-control-request-headers,access-control-request-method", "none", "none")},
 		{requestPolicies, "775133bc-15f2-49f9-abea-afb2e0bf67d2", request("Managed-Elemental-MediaTailor-PersonalizedManifests", "Policy for Elemental MediaTailor Personalized Manifests", "whitelist:origin,access-control-request-headers,x-forwarded-for,access-control-request-method,user-agent", "none", "all")},
-		{requestPolicies, "acba4595-bd28-49b8-b9fe-13317c0390fa", request("Managed-UserAgentRefererHeaders", "Policy to forward user-agent and referer headers to origin", "whitelist:user-agent,referer", "none", "all")},
 		{headersPolicies, "60669652-455b-4ae9-85a4-c4c02393f86c", headers("Managed-SimpleCORS", "Allows all origins for simple CORS requests", cors(""))},
 		{headersPolicies, "5cc3b908-e619-4b99-88e5-2cf7f45965bd", headers("Managed-CORS-With-Preflight", "Allows all origins for CORS requests, including preflight requests", cors(expose))},
 		{headersPolicies, "67f7725c-6f97-4210-82d7-5512b31e9d03", headers("Managed-SecurityHeadersPolicy", "Adds a set of security headers to every response", security)},
 		{headersPolicies, "e61eb60c-9c35-4d20-a928-2b84e02af89c", headers("Managed-CORS-and-SecurityHeadersPolicy", "Allows all origins for simple CORS requests and adds security headers", cors("")+security)},
 		{headersPolicies, "eaab4381-ed33-4a86-88ca-d9558dc6cd63", headers("Managed-CORS-with-preflight-and-SecurityHeadersPolicy", "Allows all origins for CORS requests, including preflight requests, and adds security headers", cors(expose)+security)},
 	} {
+		managedIDs = append(managedIDs, p.id)
 		m[p.id] = &Item{Id: p.id, Kind: p.k.Elem, ETag: "E23ZP02F085DFQ", Config: p.config, Modified: time.Date(2021, 11, 2, 0, 0, 0, 0, time.UTC)}
 	}
 	return m
 }()
+
+// edgeHost is the domain name a viewer uses to reach d: the distribution's
+// domain plus pogi's port, so a client that dials it lands on pogi.
+func (s *Service) edgeHost(d *Distribution) string {
+	return d.domain() + ":" + strconv.Itoa(cmp.Or(s.hub.Cfg.Port, 7644))
+}
+
+// where is the address the caller used, for Location headers.
+func (s *Service) where(r *http.Request) string {
+	if r.TLS == nil {
+		return "http://" + r.Host
+	}
+	return "https://" + r.Host
+}

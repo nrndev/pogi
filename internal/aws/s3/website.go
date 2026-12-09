@@ -70,7 +70,7 @@ func (s *Service) website(w http.ResponseWriter, r *http.Request, c *core.Ctx, b
 		return nil
 	}
 	err = s.getObject(w, r, c, bucket, key)
-	if e, ok := err.(*core.Error); !ok || e.Code != "NoSuchKey" {
+	if err == nil || core.AsError(err).Code != "NoSuchKey" {
 		return err
 	}
 	if errDoc == nil {

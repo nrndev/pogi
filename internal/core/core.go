@@ -152,6 +152,18 @@ func Body(r *http.Request) []byte {
 	return c.body
 }
 
+// WithBody returns r as a request of the same service call whose buffered body is body: a service that runs a
+// request of its own on its data plane (API Gateway's TestInvokeMethod) uses it so core.Body reads body.
+func WithBody(r *http.Request, body []byte) *http.Request {
+	c, ok := r.Context().Value(ctxKey{}).(*Ctx)
+	if !ok {
+		return r
+	}
+	cc := *c
+	cc.body, cc.read = body, true
+	return r.WithContext(context.WithValue(r.Context(), ctxKey{}, &cc))
+}
+
 // BodyErr is the answer for a request body that was too large or stalled, or nil. A service that looks up
 // the operation before Intercept must answer it first, so the caller sees 413 and not "not implemented".
 func (c *Ctx) BodyErr() error {
@@ -228,6 +240,16 @@ func Errorf(status int, code, format string, a ...any) *Error {
 	return &Error{status, code, fmt.Sprintf(format, a...)}
 }
 
+// ErrorWith is an *Error that carries more members for its JSON body, such as the SyncName of
+// ResourceDataSyncNotFoundException.
+type ErrorWith struct {
+	E     *Error
+	Extra map[string]any
+}
+
+func (e *ErrorWith) Error() string { return e.E.Error() }
+func (e *ErrorWith) Unwrap() error { return e.E }
+
 // AsError converts any error into an *Error; unknown errors become 500s.
 func AsError(err error) *Error {
 	var e *Error
@@ -245,6 +267,15 @@ func RandHex(n int) string {
 	b := make([]byte, n)
 	rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// AWSRequestID returns a request ID in the shape the service sends: S3 uses 16 upper-case hex characters,
+// every other AWS service a lower-case UUID.
+func AWSRequestID(service string) string {
+	if service == "s3" {
+		return strings.ToUpper(RandHex(8))
+	}
+	return UUID()
 }
 
 // UUID returns a random v4 UUID.

@@ -217,11 +217,11 @@ func TestCacheClusterLifecycle(t *testing.T) {
 		t.Fatalf("docker create = %q", run)
 	}
 	fails(t, base, 400, "CacheClusterAlreadyExists", create...)
-	fails(t, base, 400, "InvalidParameterValue", "Action", "CreateCacheCluster", "CacheClusterId", "big", "Engine", "redis", "NumCacheNodes", "2")
-	fails(t, base, 400, "InvalidParameterValue", "Action", "CreateCacheCluster", "CacheClusterId", "odd", "Engine", "etcd")
-	fails(t, base, 400, "CacheSubnetGroupNotFoundFault", "Action", "CreateCacheCluster", "CacheClusterId", "lost", "CacheSubnetGroupName", "nope")
+	fails(t, base, 400, "InvalidParameterValue", "Action", "CreateCacheCluster", "CacheClusterId", "big", "CacheNodeType", "cache.t3.micro", "Engine", "redis", "NumCacheNodes", "2")
+	fails(t, base, 400, "InvalidParameterValue", "Action", "CreateCacheCluster", "CacheClusterId", "odd", "CacheNodeType", "cache.t3.micro", "Engine", "etcd")
+	fails(t, base, 400, "CacheSubnetGroupNotFoundFault", "Action", "CreateCacheCluster", "CacheClusterId", "lost", "CacheNodeType", "cache.t3.micro", "CacheSubnetGroupName", "nope")
 
-	ok(t, base, &r, "Action", "CreateCacheCluster", "CacheClusterId", "mc", "Engine", "memcached", "NumCacheNodes", "3")
+	ok(t, base, &r, "Action", "CreateCacheCluster", "CacheClusterId", "mc", "CacheNodeType", "cache.t3.micro", "Engine", "memcached", "NumCacheNodes", "3")
 	mc := await(t, base, "mc", "available")
 	if mc.ConfigurationEndpoint.Port != f.Port || len(mc.Nodes) != 3 || mc.Nodes[2].CacheNodeId != "0003" || mc.ParameterGroup != "default.memcached1.6" {
 		t.Fatalf("memcached %+v", mc)
@@ -354,7 +354,7 @@ func TestQueryShape(t *testing.T) {
 
 func TestNoDocker(t *testing.T) {
 	f, svc, base := setup(t, true)
-	ok(t, base, nil, "Action", "CreateCacheCluster", "CacheClusterId", "plain", "Engine", "redis")
+	ok(t, base, nil, "Action", "CreateCacheCluster", "CacheClusterId", "plain", "CacheNodeType", "cache.t3.micro", "Engine", "redis")
 	if c := describe(t, base, "plain"); c.CacheClusterStatus != "available" || c.Nodes[0].Endpoint != (endpoint{"localhost", 6379}) {
 		t.Fatalf("no Docker: %+v", c)
 	}
@@ -363,7 +363,7 @@ func TestNoDocker(t *testing.T) {
 	}
 	var r res
 	ok(t, base, &r, "Action", "CreateServerlessCache", "ServerlessCacheName", "api", "Engine", "memcached")
-	if s := r.R.Serverless; s.Status != "available" || s.Endpoint.Port != 11211 || s.MajorEngineVersion != "1.6" {
+	if s := r.R.Serverless; s.Status != "creating" || s.Endpoint.Port != 11211 || s.MajorEngineVersion != "1" {
 		t.Fatalf("serverless %+v", s)
 	}
 	if len(f.Called("create")) != 0 {
@@ -376,7 +376,7 @@ func TestServerlessGroupsTagsCatalog(t *testing.T) {
 	var r res
 	ok(t, base, &r, "Action", "CreateServerlessCache", "ServerlessCacheName", "API", "Engine", "valkey", "MajorEngineVersion", "8",
 		"SecurityGroupIds.SecurityGroupId.1", "sg-9", "Tags.Tag.1.Key", "k", "Tags.Tag.1.Value", "v")
-	if s := r.R.Serverless; s.ServerlessCacheName != "api" || s.Status != "creating" || s.FullEngineVersion != "8.1.0" {
+	if s := r.R.Serverless; s.ServerlessCacheName != "api" || s.Status != "creating" || s.FullEngineVersion != "8.2.0" {
 		t.Fatalf("created %+v", s)
 	}
 	eventually(t, "serverless available", 10*time.Second, func() bool {
@@ -411,22 +411,22 @@ func TestServerlessGroupsTagsCatalog(t *testing.T) {
 	if r.R.ParamGroup != "tuned" {
 		t.Fatalf("modify %+v", r.R)
 	}
-	ok(t, base, &r, "Action", "DescribeCacheParameters", "CacheParameterGroupName", "tuned")
+	ok(t, base, &r, "Action", "DescribeCacheParameters", "CacheParameterGroupName", "tuned", "Source", "user")
 	if p := r.R.Parameters; len(p) != 1 || p[0].ParameterName != "maxmemory-policy" || p[0].ParameterValue != "allkeys-lru" {
 		t.Fatalf("parameters %+v", p)
 	}
 	ok(t, base, nil, "Action", "ResetCacheParameterGroup", "CacheParameterGroupName", "tuned", "ResetAllParameters", "true")
-	if ok(t, base, &r, "Action", "DescribeCacheParameters", "CacheParameterGroupName", "tuned"); len(r.R.Parameters) != 0 {
+	if ok(t, base, &r, "Action", "DescribeCacheParameters", "CacheParameterGroupName", "tuned", "Source", "user"); len(r.R.Parameters) != 0 {
 		t.Fatalf("reset left %+v", r.R.Parameters)
 	}
 	ok(t, base, &r, "Action", "DescribeCacheParameterGroups", "CacheParameterGroupName", "default.valkey8")
 	if g := r.R.ParamGroups; len(g) != 1 || g[0].CacheParameterGroupFamily != "valkey8" {
 		t.Fatalf("default group %+v", g)
 	}
-	fails(t, base, 400, "InvalidCacheParameterGroupState", "Action", "DeleteCacheParameterGroup", "CacheParameterGroupName", "default.redis7")
+	fails(t, base, 400, "InvalidParameterValue", "Action", "DeleteCacheParameterGroup", "CacheParameterGroupName", "default.redis7")
 	fails(t, base, 404, "CacheParameterGroupNotFound", "Action", "DeleteCacheParameterGroup", "CacheParameterGroupName", "nope")
 
-	ok(t, base, &r, "Action", "CreateCacheCluster", "CacheClusterId", "tagged", "CacheSubnetGroupName", "cache-net", "CacheParameterGroupName", "tuned")
+	ok(t, base, &r, "Action", "CreateCacheCluster", "CacheClusterId", "tagged", "CacheNodeType", "cache.t3.micro", "CacheSubnetGroupName", "cache-net", "CacheParameterGroupName", "tuned")
 	arn := r.R.Cluster.ARN
 	fails(t, base, 400, "CacheSubnetGroupInUse", "Action", "DeleteCacheSubnetGroup", "CacheSubnetGroupName", "cache-net")
 	fails(t, base, 400, "InvalidCacheParameterGroupState", "Action", "DeleteCacheParameterGroup", "CacheParameterGroupName", "tuned")
@@ -448,11 +448,11 @@ func TestServerlessGroupsTagsCatalog(t *testing.T) {
 	ok(t, base, nil, "Action", "DeleteCacheParameterGroup", "CacheParameterGroupName", "tuned")
 
 	ok(t, base, &r, "Action", "DescribeCacheEngineVersions", "Engine", "redis", "DefaultOnly", "true")
-	if v := r.R.Versions; len(v) != 1 || v[0].EngineVersion != "7.1.0" || v[0].CacheParameterGroupFamily != "redis7" {
+	if v := r.R.Versions; len(v) != 1 || v[0].EngineVersion != "7.1" || v[0].CacheParameterGroupFamily != "redis7" {
 		t.Fatalf("versions %+v", v)
 	}
 	ok(t, base, &r, "Action", "DescribeCacheEngineVersions", "CacheParameterGroupFamily", "redis6.x")
-	if v := r.R.Versions; len(v) != 1 || v[0].EngineVersion != "6.2.6" {
+	if v := r.R.Versions; len(v) != 2 || v[1].EngineVersion != "6.2" {
 		t.Fatalf("versions %+v", v)
 	}
 }
@@ -489,4 +489,26 @@ func TestRedisInDocker(t *testing.T) {
 		list, err := d.List(context.Background(), docker.LabelService+"=elasticache", docker.LabelResource+"="+id)
 		return err == nil && len(list) == 0
 	})
+}
+
+// TestTopologyOps: replica counts and shards change the member clusters, a no-op and a bad count are refused,
+// a reserved node can be bought, and a global datastore wraps the primary group.
+func TestTopologyOps(t *testing.T) {
+	_, _, base := setup(t, true)
+	ok(t, base, nil, "Action", "CreateReplicationGroup", "ReplicationGroupId", "rg", "ReplicationGroupDescription", "d", "CacheNodeType", "cache.t3.micro", "NumCacheClusters", "2", "AutomaticFailoverEnabled", "true")
+	fails(t, base, 400, "NoOperationFault", "Action", "DecreaseReplicaCount", "ReplicationGroupId", "rg", "NewReplicaCount", "1", "ApplyImmediately", "true")
+	fails(t, base, 400, "InvalidParameterValue", "Action", "IncreaseReplicaCount", "ReplicationGroupId", "rg", "NewReplicaCount", "6", "ApplyImmediately", "true")
+	fails(t, base, 400, "InvalidParameterValue", "Action", "IncreaseReplicaCount", "ReplicationGroupId", "nope", "NewReplicaCount", "2", "ApplyImmediately", "true")
+	var r res
+	ok(t, base, &r, "Action", "IncreaseReplicaCount", "ReplicationGroupId", "rg", "NewReplicaCount", "2", "ApplyImmediately", "true")
+	if r.R.Group.Status != "modifying" {
+		t.Fatalf("status right after a change: %+v", r.R.Group)
+	}
+	fails(t, base, 400, "InvalidReplicationGroupState", "Action", "IncreaseReplicaCount", "ReplicationGroupId", "rg", "NewReplicaCount", "3", "ApplyImmediately", "true")
+	eventually(t, "group settles", 6*time.Second, func() bool {
+		ok(t, base, &r, "Action", "DescribeReplicationGroups", "ReplicationGroupId", "rg")
+		return r.R.Groups[0].Status == "available" && len(r.R.Groups[0].Members) == 3
+	})
+	fails(t, base, 404, "ReservedCacheNodesOfferingNotFound", "Action", "PurchaseReservedCacheNodesOffering", "ReservedCacheNodesOfferingId", "nope")
+	fails(t, base, 404, "GlobalReplicationGroupNotFoundFault", "Action", "DescribeGlobalReplicationGroups", "GlobalReplicationGroupId", "nope")
 }

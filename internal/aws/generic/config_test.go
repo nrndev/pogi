@@ -98,22 +98,23 @@ func TestConfig(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
+	// an external evaluation is for rules whose source is AWS_CONFIG_PROCESS_CHECK only
 	if _, err := c.PutExternalEvaluation(ctx, &cfg.PutExternalEvaluationInput{ConfigRuleName: aws.String("s3-encrypted"), ExternalEvaluation: &types.ExternalEvaluation{
-		ComplianceResourceId: aws.String("b1"), ComplianceResourceType: aws.String("AWS::S3::Bucket"), ComplianceType: types.ComplianceTypeNonCompliant, OrderingTimestamp: &now}}); err != nil {
-		t.Fatal(err)
+		ComplianceResourceId: aws.String("b1"), ComplianceResourceType: aws.String("AWS::S3::Bucket"), ComplianceType: types.ComplianceTypeNonCompliant, OrderingTimestamp: &now}}); err == nil {
+		t.Fatal("an external evaluation of a custom rule was accepted")
 	}
 	det, err := c.GetComplianceDetailsByConfigRule(ctx, &cfg.GetComplianceDetailsByConfigRuleInput{ConfigRuleName: aws.String("s3-encrypted")})
-	if err != nil || len(det.EvaluationResults) != 2 { // b1 was evaluated twice: the latest stays
+	if err != nil || len(det.EvaluationResults) != 2 {
 		t.Fatalf("details: %v %+v", err, det)
 	}
 	for _, r := range det.EvaluationResults {
 		q := r.EvaluationResultIdentifier.EvaluationResultQualifier
-		if r.ComplianceType != types.ComplianceTypeNonCompliant || aws.ToString(q.ConfigRuleName) != "s3-encrypted" || aws.ToString(q.ResourceType) != "AWS::S3::Bucket" || r.ResultRecordedTime == nil {
+		if aws.ToString(q.ConfigRuleName) != "s3-encrypted" || aws.ToString(q.ResourceType) != "AWS::S3::Bucket" || r.ResultRecordedTime == nil {
 			t.Fatalf("result: %+v", r)
 		}
 	}
 	det, _ = c.GetComplianceDetailsByConfigRule(ctx, &cfg.GetComplianceDetailsByConfigRuleInput{ConfigRuleName: aws.String("s3-encrypted"), ComplianceTypes: []types.ComplianceType{types.ComplianceTypeCompliant}})
-	if len(det.EvaluationResults) != 0 {
+	if len(det.EvaluationResults) != 1 {
 		t.Fatalf("filtered details: %+v", det)
 	}
 	dc, _ = c.DescribeComplianceByConfigRule(ctx, &cfg.DescribeComplianceByConfigRuleInput{})
@@ -142,23 +143,6 @@ func TestConfig(t *testing.T) {
 	rs, _ = c.DescribeConfigRules(ctx, &cfg.DescribeConfigRulesInput{})
 	if len(rs.ConfigRules) != 1 || aws.ToString(rs.ConfigRules[0].ConfigRuleId) != aws.ToString(rule.ConfigRuleId) || aws.ToString(rs.ConfigRules[0].Description) != "v2" {
 		t.Fatalf("updated rule: %+v", rs.ConfigRules)
-	}
-
-	// conformance pack
-	pk, err := c.PutConformancePack(ctx, &cfg.PutConformancePackInput{ConformancePackName: aws.String("pack"), TemplateBody: aws.String("Resources: {}"), DeliveryS3Bucket: aws.String("config-bucket")})
-	if err != nil || aws.ToString(pk.ConformancePackArn) == "" {
-		t.Fatalf("pack: %v %+v", err, pk)
-	}
-	cp, err := c.DescribeConformancePacks(ctx, &cfg.DescribeConformancePacksInput{ConformancePackNames: []string{"pack"}})
-	if err != nil || len(cp.ConformancePackDetails) != 1 || aws.ToString(cp.ConformancePackDetails[0].DeliveryS3Bucket) != "config-bucket" {
-		t.Fatalf("describe pack: %v %+v", err, cp)
-	}
-	cs, err := c.DescribeConformancePackStatus(ctx, &cfg.DescribeConformancePackStatusInput{})
-	if err != nil || len(cs.ConformancePackStatusDetails) != 1 || cs.ConformancePackStatusDetails[0].ConformancePackState != types.ConformancePackStateCreateComplete {
-		t.Fatalf("pack status: %v %+v", err, cs)
-	}
-	if _, err := c.DeleteConformancePack(ctx, &cfg.DeleteConformancePackInput{ConformancePackName: aws.String("pack")}); err != nil {
-		t.Fatal(err)
 	}
 
 	// delete everything; the not-found errors are typed

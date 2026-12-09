@@ -123,7 +123,7 @@ func TestBedrockKnowledgeBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := kb.KnowledgeBase
-	if aws.ToString(k.KnowledgeBaseId) == "" || k.Status != types.KnowledgeBaseStatusActive || aws.ToString(k.Name) != "docs" {
+	if aws.ToString(k.KnowledgeBaseId) == "" || k.Status != types.KnowledgeBaseStatusCreating || aws.ToString(k.Name) != "docs" {
 		t.Fatalf("create: %+v", k)
 	}
 	g, err := c.GetKnowledgeBase(ctx, &bedrockagent.GetKnowledgeBaseInput{KnowledgeBaseId: k.KnowledgeBaseId})
@@ -142,8 +142,11 @@ func TestBedrockKnowledgeBase(t *testing.T) {
 		t.Fatalf("list data sources: %v %+v", err, l)
 	}
 	ij, err := c.StartIngestionJob(ctx, &bedrockagent.StartIngestionJobInput{KnowledgeBaseId: k.KnowledgeBaseId, DataSourceId: ds.DataSource.DataSourceId})
-	if err != nil || ij.IngestionJob.Status != types.IngestionJobStatusComplete {
+	if err != nil || ij.IngestionJob.Status != types.IngestionJobStatusStarting {
 		t.Fatalf("ingestion: %v %+v", err, ij)
+	}
+	if g, err := c.GetIngestionJob(ctx, &bedrockagent.GetIngestionJobInput{KnowledgeBaseId: k.KnowledgeBaseId, DataSourceId: ds.DataSource.DataSourceId, IngestionJobId: ij.IngestionJob.IngestionJobId}); err != nil || g.IngestionJob.Status != types.IngestionJobStatusComplete {
+		t.Fatalf("ingestion job after a moment: %v %+v", err, g)
 	}
 	if _, err := c.UpdateKnowledgeBase(ctx, &bedrockagent.UpdateKnowledgeBaseInput{KnowledgeBaseId: k.KnowledgeBaseId, Name: aws.String("docs2"), RoleArn: aws.String(agentRole),
 		KnowledgeBaseConfiguration: k.KnowledgeBaseConfiguration, StorageConfiguration: k.StorageConfiguration}); err != nil {

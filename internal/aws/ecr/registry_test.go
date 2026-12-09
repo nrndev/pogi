@@ -154,7 +154,7 @@ func TestRegistry(t *testing.T) {
 		t.Fatalf("catalog = %s", body)
 	}
 	img := must(c.DescribeImages(ctx, &ecr.DescribeImagesInput{RepositoryName: aws.String("app/web")})).ImageDetails
-	if len(img) != 1 || *img[0].ImageDigest != digest(man) || *img[0].ImageSizeInBytes != int64(len(layer)) || !slices.Equal(img[0].ImageTags, []string{"v1", "v2"}) {
+	if len(img) != 1 || *img[0].ImageDigest != digest(man) || *img[0].ImageSizeInBytes != int64(len(layer)+len(config)) || !slices.Equal(img[0].ImageTags, []string{"v1", "v2"}) {
 		t.Fatalf("images = %+v", img)
 	}
 

@@ -62,6 +62,18 @@ func (h pwHash) is(pw string) bool {
 // checkNewPassword is checkPolicy plus the password history: the new password
 // may not match any of the PasswordHistorySize most recent passwords, the
 // current one included.
+// rewordPolicy gives a password refusal the wording of the call: AWS words it differently per operation.
+func rewordPolicy(err error, with string) error {
+	if err == nil {
+		return nil
+	}
+	e := core.AsError(err)
+	if e == nil || !strings.HasPrefix(e.Msg, "Password does not conform to policy") {
+		return err
+	}
+	return core.Errorf(e.Status, e.Code, "%s", strings.Replace(e.Msg, "does not conform to policy", with, 1))
+}
+
 func (p *Pool) checkNewPassword(u *User, pw string) error {
 	if err := p.checkPolicy(pw); err != nil {
 		return err
@@ -90,7 +102,7 @@ func (p *Pool) checkPolicy(pw string) error {
 	default:
 		return nil
 	}
-	return core.Errorf(400, "InvalidPasswordException", "Password did not conform with policy: %s", msg)
+	return core.Errorf(400, "InvalidPasswordException", "Password does not conform to policy: %s", msg)
 }
 
 // ---- codes and the outbox ----
@@ -311,7 +323,7 @@ func (s *Service) run(t *trig, out any) error {
 	}
 	var ev struct{ Response json.RawMessage }
 	if json.Unmarshal(res, &ev) != nil || out != nil && len(ev.Response) > 0 && json.Unmarshal(ev.Response, out) != nil {
-		return core.Errorf(400, "InvalidLambdaResponseException", "Invalid %s response.", t.name)
+		return core.Errorf(400, "InvalidLambdaResponseException", "Unrecognizable lambda output")
 	}
 	return nil
 }
@@ -324,7 +336,7 @@ func (s *Service) withClientUser(in *userInput, fn func(p *Pool, cl *Client, u *
 	defer s.mu.Unlock()
 	p, cl, err := s.client(in.ClientId)
 	if err != nil {
-		return err
+		return core.Errorf(400, "ResourceNotFoundException", "Username/client id combination not found.")
 	}
 	if err := cl.checkHash(in.SecretHash, in.Username); err != nil {
 		return err
@@ -348,6 +360,9 @@ func (s *Service) withToken(token string, fn func(p *Pool, u *User, client strin
 }
 
 func (s *Service) signUp(c *core.Ctx, in *userInput) (any, error) {
+	if err := passwordShape("password", in.Password); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	p, cl, err := s.client(in.ClientId)
 	if err == nil {
@@ -357,7 +372,9 @@ func (s *Service) signUp(c *core.Ctx, in *userInput) (any, error) {
 		err = core.Errorf(400, "NotAuthorizedException", "SignUp is not permitted for this user pool")
 	}
 	if err == nil {
-		err = p.checkPolicy(in.Password)
+		if err = p.checkPolicy(in.Password); err != nil { // SignUp words this one differently
+			err = core.Errorf(400, "InvalidPasswordException", "%s", strings.Replace(core.AsError(err).Msg, "does not conform to", "did not conform with", 1))
+		}
 	}
 	var u *User
 	if err == nil {
@@ -413,7 +430,11 @@ func (s *Service) confirmSignUp(c *core.Ctx, in *userInput) (any, error) {
 		if u.Status != "UNCONFIRMED" {
 			return core.Errorf(400, "NotAuthorizedException", "User cannot be confirmed. Current status is %s", u.Status)
 		}
+		if u.SignupMisses >= 5 { // locked until a new code is asked for
+			return core.Errorf(400, "CodeMismatchException", "Exceed max confirmation code attempts. Please resend confirmation code and retry.")
+		}
 		if err := u.check("signup", in.ConfirmationCode); err != nil {
+			u.SignupMisses++
 			return err
 		}
 		if attr := u.Codes["signup"].Attr; attr != "" {
@@ -453,6 +474,7 @@ func (s *Service) resendConfirmationCode(c *core.Ctx, in *userInput) (any, error
 		case attr == "":
 			return invalid("Auto verification not turned on.")
 		}
+		u.SignupMisses = 0
 		x = p.code(u, "signup", attr, "ResendCode", cl.ClientId, in.ClientMetadata)
 		return nil
 	})
@@ -469,10 +491,16 @@ func (s *Service) forgotPassword(c *core.Ctx, in *userInput) (any, error) {
 }
 
 func (s *Service) confirmForgotPassword(c *core.Ctx, in *userInput) (any, error) {
+	if err := passwordShape("password", in.Password); err != nil {
+		return nil, err
+	}
 	var post *trig
 	err := s.withClientUser(in, func(p *Pool, cl *Client, u *User) error {
+		if u.Codes["forgot"] == nil {
+			return core.Errorf(400, "ExpiredCodeException", "Invalid code provided, please request a code again.")
+		}
 		if err := p.checkNewPassword(u, in.Password); err != nil {
-			return err
+			return rewordPolicy(err, "did not conform with policy")
 		}
 		if err := u.check("forgot", in.ConfirmationCode); err != nil {
 			return err
@@ -491,13 +519,28 @@ func (s *Service) confirmForgotPassword(c *core.Ctx, in *userInput) (any, error)
 	return nil, s.run(post, nil)
 }
 
+// passwordShape refuses a password that starts or ends with whitespace: AWS holds it to ^[\S]+.*[\S]+$, which
+// the botocore model (just [\S]+) does not say.
+func passwordShape(field, pw string) error {
+	if pw == "" {
+		return nil // the generic checks answer an empty one
+	}
+	if len([]rune(pw)) < 2 || strings.IndexFunc(pw, unicode.IsSpace) == 0 || strings.LastIndexFunc(pw, unicode.IsSpace) == len(pw)-1 {
+		return invalid(`1 validation error detected: Value at '%s' failed to satisfy constraint: Member must satisfy regular expression pattern: ^[\S]+.*[\S]+$`, field)
+	}
+	return nil
+}
+
 func (s *Service) changePassword(c *core.Ctx, in *userInput) (any, error) {
+	if err := passwordShape("proposedPassword", in.ProposedPassword); err != nil {
+		return nil, err
+	}
 	return nil, s.withToken(in.AccessToken, func(p *Pool, u *User, _ string) error {
 		if !u.passwordIs(in.PreviousPassword) {
 			return errAuth()
 		}
 		if err := p.checkNewPassword(u, in.ProposedPassword); err != nil {
-			return err
+			return rewordPolicy(err, "did not conform with policy")
 		}
 		p.setPassword(u, in.ProposedPassword)
 		return nil
@@ -565,7 +608,7 @@ func (s *Service) getUserAttributeVerificationCode(c *core.Ctx, in *userInput) (
 	var x send
 	err := s.withToken(in.AccessToken, func(p *Pool, u *User, client string) error {
 		if a := in.AttributeName; a != "email" && a != "phone_number" || u.Attrs[a] == "" {
-			return invalid("Invalid attribute name %s.", a)
+			return invalid("Invalid attribute name. Only phone_number and email can be verified.")
 		}
 		x = p.code(u, "attr:"+in.AttributeName, in.AttributeName, "VerifyUserAttribute", client, in.ClientMetadata)
 		return nil
@@ -596,8 +639,7 @@ func (s *Service) globalSignOut(c *core.Ctx, in *userInput) (any, error) {
 
 func (s *Service) setUserMFAPreference(c *core.Ctx, in *userInput) (any, error) {
 	return nil, s.withToken(in.AccessToken, func(p *Pool, u *User, _ string) error {
-		u.setMFA(in)
-		return nil
+		return u.setMFA(in)
 	})
 }
 
@@ -613,7 +655,7 @@ func (s *Service) revokeToken(c *core.Ctx, in *userInput) (any, error) {
 		return nil, core.Errorf(400, "NotAuthorizedException", "Client authentication failed.")
 	}
 	if x, jti, err := p.session(cl, in.Token); err == nil && x != nil {
-		delete(p.Sessions, jti)
+		p.revoke(jti, x.Username)
 	}
 	return nil, nil
 }
@@ -639,6 +681,8 @@ type tokens struct {
 	TokenType    string
 	RefreshToken string `json:",omitempty"`
 	IdToken      string `json:",omitempty"`
+
+	NewDeviceMetadata map[string]string `json:",omitempty"` // a pool with device tracking hands out a device on sign-in
 }
 
 // grant says who gets tokens, through which client and with which scope; jti
@@ -688,7 +732,7 @@ func (cl *Client) checkHash(hash string, names ...string) error {
 		return nil
 	}
 	if hash == "" {
-		return core.Errorf(400, "NotAuthorizedException", "Client %s is configured for secret but secret was not received", cl.ClientId)
+		return core.Errorf(400, "NotAuthorizedException", "Client %s is configured with secret but SECRET_HASH was not received", cl.ClientId)
 	}
 	for _, n := range names {
 		m := hmac.New(sha256.New, []byte(cl.ClientSecret))
@@ -733,6 +777,9 @@ func (s *Service) initiate(c *core.Ctx, in *authInput, admin bool) (any, error) 
 	case "ADMIN_NO_SRP_AUTH":
 		flow = "ADMIN_USER_PASSWORD_AUTH"
 	case "USER_PASSWORD_AUTH", "ADMIN_USER_PASSWORD_AUTH", "USER_SRP_AUTH", "CUSTOM_AUTH", "USER_AUTH":
+		if flow == "ADMIN_USER_PASSWORD_AUTH" && !admin {
+			return nil, invalid("Initiate Auth method not supported.")
+		}
 	default:
 		return nil, invalid("Initiate Auth method not supported.")
 	}
@@ -747,12 +794,18 @@ func (s *Service) initiate(c *core.Ctx, in *authInput, admin bool) (any, error) 
 	case "USER_AUTH":
 		return s.userAuth(c, ch, in.AuthParameters)
 	case "USER_SRP_AUTH":
+		if ch.srpA == "" {
+			return nil, invalid("Missing required parameter SRP_A")
+		}
 		return s.srpChallenge(ch)
 	case "CUSTOM_AUTH":
 		if in.AuthParameters["CHALLENGE_NAME"] == "SRP_A" {
 			ch.history = append(ch.history, map[string]any{"challengeName": "SRP_A", "challengeResult": true, "challengeMetadata": nil})
 		}
 		return s.define(c, ch)
+	}
+	if in.AuthParameters["PASSWORD"] == "" {
+		return nil, invalid("Missing required parameter PASSWORD")
 	}
 	if err := s.password(ch, in.AuthParameters["PASSWORD"]); err != nil {
 		return nil, err
@@ -775,6 +828,12 @@ func (s *Service) start(in *authInput, flow string, admin bool) (*challenge, *tr
 		case admin && in.UserPoolId != p.ID:
 			return nil, nil, errNoClient(in.ClientId)
 		case !cl.allows(flow) || flow == "ADMIN_USER_PASSWORD_AUTH" && !admin:
+			switch {
+			case admin:
+				return nil, nil, invalid("Auth flow not enabled for this client")
+			case flow == "USER_SRP_AUTH" || flow == "CUSTOM_AUTH":
+				return nil, nil, invalid("%s is not enabled for the client.", flow)
+			}
 			return nil, nil, invalid("%s flow not enabled for this client", flow)
 		case name == "":
 			return nil, nil, invalid("Missing required parameter USERNAME")
@@ -814,6 +873,7 @@ func (s *Service) password(ch *challenge, pw string) error {
 	case err != nil:
 		return err
 	case !u.passwordIs(pw):
+		s.st.Pools[ch.pool].event(u, "SignIn", "Fail", "Failure")
 		return errAuth()
 	case u.Status == "UNCONFIRMED":
 		return core.Errorf(400, "UserNotConfirmedException", "User is not confirmed.")
@@ -916,6 +976,12 @@ func (s *Service) finish(c *core.Ctx, ch *challenge) (*authResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	if p, u, _, err := s.grantee(ch.grant); err == nil && ch.source != "TokenGeneration_RefreshTokens" {
+		t.NewDeviceMetadata = p.newDevice(u)
+		p.event(u, "SignIn", "Pass", "Success")
+	}
+	s.mu.Unlock()
 	return &authResult{ChallengeParameters: map[string]string{}, AuthenticationResult: t}, nil
 }
 
@@ -956,13 +1022,31 @@ func (s *Service) respond(c *core.Ctx, in *authInput, admin bool) (any, error) {
 		ch = s.pending[key]
 	}
 	delete(s.pending, key)
+	if ch != nil {
+		if s.spent == nil || len(s.spent) > 10000 {
+			s.spent = map[string]bool{}
+		}
+		s.spent[key] = true
+	}
 	_, cl, err := s.client(in.ClientId)
 	switch {
 	case err != nil:
+		err = core.Errorf(400, "ResourceNotFoundException", "Username/client id combination not found.")
+	case ch == nil && s.spent[key]:
+		err = core.Errorf(400, "NotAuthorizedException", "Invalid session for the user, session can only be used once.")
 	case ch == nil || time.Now().After(ch.exp) || ch.client != cl.ClientId || admin && in.UserPoolId != ch.pool:
 		err = core.Errorf(400, "NotAuthorizedException", "Invalid session for the user, session is expired.")
 	case in.ChallengeName != ch.name:
-		err = invalid("Invalid challenge name %s, expected %s.", in.ChallengeName, ch.name)
+		switch in.ChallengeName {
+		case "DEVICE_SRP_AUTH":
+			err = core.Errorf(400, "NotAuthorizedException", "Cannot initiate DEVICE_SRP_AUTH flow without first authenticating")
+		case "MFA_SETUP":
+			err = core.Errorf(400, "NotAuthorizedException", "Invalid session for the user.")
+		case "SELECT_MFA_TYPE":
+			err = core.Errorf(400, "NotAuthorizedException", "The chosen MFA method cannnot be triggered.")
+		default:
+			err = core.Errorf(400, "CodeMismatchException", "Invalid code or auth state for the user.")
+		}
 	default:
 		err = cl.checkHash(r["SECRET_HASH"], r["USERNAME"], ch.user)
 	}
@@ -1002,7 +1086,7 @@ func (s *Service) answer(c *core.Ctx, ch *challenge, r map[string]string) (any, 
 		return s.mfa(c, ch)
 	case "SMS_MFA", "SOFTWARE_TOKEN_MFA":
 		if !s.mfaCodeOK(ch, r[ch.name+"_CODE"]) {
-			return nil, core.Errorf(400, "CodeMismatchException", "Invalid code or auth state for the user.")
+			return nil, core.Errorf(400, "CodeMismatchException", "Invalid code received for user")
 		}
 		return s.finish(c, ch)
 	case "MFA_SETUP":
@@ -1155,20 +1239,53 @@ func (s *Service) refresh(c *core.Ctx, in *authInput, admin bool) (any, error) {
 	return &authResult{ChallengeParameters: map[string]string{}, AuthenticationResult: t}, nil
 }
 
+// revoke ends a session and remembers it, so its refresh token answers "revoked" rather than "invalid".
+func (p *Pool) revoke(jti, user string) {
+	if p.Revoked == nil {
+		p.Revoked = map[string]string{}
+	}
+	p.Revoked[jti] = user
+	delete(p.Sessions, jti)
+}
+
 // session finds the live session of a refresh token; lock held. Sessions are
 // immutable once created, so callers may read them after unlocking.
 func (p *Pool) session(cl *Client, refresh string) (*Session, string, error) {
 	jti := originJTI(refresh)
 	x := p.Sessions[jti]
+	if x == nil {
+		if name, gone := p.Revoked[jti]; gone {
+			if u := p.Users[p.key(name)]; u != nil && !u.Enabled {
+				return nil, "", core.Errorf(400, "NotAuthorizedException", "User is disabled.")
+			}
+			return nil, "", core.Errorf(400, "NotAuthorizedException", "Refresh Token has been revoked")
+		}
+	}
 	switch {
-	case x == nil || x.Client != cl.ClientId:
+	case x == nil:
 		return nil, "", core.Errorf(400, "NotAuthorizedException", "Invalid Refresh Token")
+	case x.Client != cl.ClientId:
+		return nil, "", core.Errorf(400, "NotAuthorizedException", "Refresh Token has different Client")
 	case time.Now().After(x.Exp):
 		return nil, "", core.Errorf(400, "NotAuthorizedException", "Refresh Token has expired")
 	case !x.Rotated.IsZero() && time.Now().After(x.Rotated.Add(time.Duration(x.Grace)*time.Second)):
 		return nil, "", core.Errorf(400, "NotAuthorizedException", "Invalid Refresh Token")
 	}
+	if u := p.Users[p.key(x.Username)]; u != nil && u.Status == "RESET_REQUIRED" {
+		return nil, "", core.Errorf(400, "PasswordResetRequiredException", "Password reset required for the user")
+	}
 	return x, jti, nil
+}
+
+// newRefreshToken is shaped like Cognito's: five dot-separated base64url parts (an encrypted JWT, in AWS).
+// The parts are random: pogi keeps no token, only the session its hash names.
+func newRefreshToken() string {
+	part := func(n int) string {
+		b := make([]byte, n)
+		rand.Read(b)
+		return b64.EncodeToString(b)
+	}
+	return "eyJjdHkiOiJKV1QiLCJlbmMiOiJBMjU2R0NNIiwiYWxnIjoiUlNBLU9BRVAifQ." + part(256) + "." + part(12) + "." + part(512) + "." + part(16)
 }
 
 // originJTI derives a session id from its refresh token, so refresh tokens are never stored.
@@ -1317,7 +1434,7 @@ func (s *Service) issue(c *core.Ctx, g grant) (*tokens, error) {
 	case jti != "" && x == nil:
 		return nil, core.Errorf(400, "NotAuthorizedException", "Refresh Token has been revoked")
 	case x == nil:
-		refresh = core.RandHex(48)
+		refresh = newRefreshToken()
 		jti = originJTI(refresh)
 		x = &Session{Username: u.Username, Client: cl.ClientId, Scope: g.scope, AuthTime: now, Exp: now.Add(cl.ttl("refresh"))}
 		for k, old := range p.Sessions { // ponytail: O(n) prune per sign-in
@@ -1517,7 +1634,11 @@ func (s *Service) verify(token string) (*Pool, map[string]any, error) {
 		return nil, nil, bad
 	}
 	iss, _ := claims["iss"].(string)
-	p := s.st.Pools[iss[strings.LastIndexByte(iss, '/')+1:]]
+	id := iss[strings.LastIndexByte(iss, '/')+1:]
+	p := s.st.Pools[id]
+	if p == nil && strings.Contains(id, "_") && claims["token_use"] == "access" { // the pool of a once-valid token is gone
+		return nil, nil, errNoPool(id)
+	}
 	sum := sha256.Sum256([]byte(part[0] + "." + part[1]))
 	if p == nil || rsa.VerifyPKCS1v15(&p.priv.PublicKey, crypto.SHA256, sum[:], sig) != nil {
 		return nil, nil, bad
@@ -1539,6 +1660,12 @@ func (s *Service) authed(token string, scopes ...string) (*Pool, *User, string, 
 	client, _ := claims["client_id"].(string)
 	jti, _ := claims["origin_jti"].(string)
 	x := p.Sessions[jti]
+	if claims["token_use"] == "access" && p.Users[p.key(name)] == nil { // a deleted user: AWS names the user, not the token
+		return nil, nil, "", errNoUser()
+	}
+	if u := p.Users[p.key(name)]; u != nil && !u.Enabled && claims["token_use"] == "access" {
+		return nil, nil, "", core.Errorf(400, "NotAuthorizedException", "User is disabled.")
+	}
 	switch {
 	case claims["token_use"] != "access":
 		return nil, nil, "", core.Errorf(400, "NotAuthorizedException", "Invalid Access Token")
@@ -1553,6 +1680,8 @@ func (s *Service) authed(token string, scopes ...string) (*Pool, *User, string, 
 		return nil, nil, "", errNoUser()
 	case !u.Enabled:
 		return nil, nil, "", core.Errorf(400, "NotAuthorizedException", "User is disabled.")
+	case u.Status == "RESET_REQUIRED":
+		return nil, nil, "", core.Errorf(400, "PasswordResetRequiredException", "Password reset required for the user")
 	}
 	return p, u, client, nil
 }

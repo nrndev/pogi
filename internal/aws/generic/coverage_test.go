@@ -140,7 +140,8 @@ const accountA, accountB = "111111111111", "222222222222"
 // elsewhere are services whose resources live in other services, so a
 // one-service walk can't create them; their own tests cover them.
 var elsewhere = map[string]string{
-	"cloudcontrol": "provisions through other services (cloudcontrol_test.go)",
+	"bedrock-agent-runtime": "AWS refuses to delete an active session, so the walk ends it first (bedrockagentruntimesession_test.go)",
+	"cloudcontrol":          "provisions through other services (cloudcontrol_test.go)",
 	// safety rules hang off a control panel, so a one-type walk can't list them
 	"route53-recovery-control-config": "main resources are clusters and control panels (route53recoverycontrolconfig_test.go)",
 	"appstream":                       "the walk picks the account's usage report subscription, which has no identifier to look for (appstream_test.go drives stacks)",

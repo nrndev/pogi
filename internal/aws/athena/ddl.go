@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // job is one query execution being run.
@@ -18,6 +21,8 @@ type job struct {
 	ctx                 context.Context
 	account, region, id string
 	db                  string // the query's database
+	catalog             string // the query's catalog when it is not the default, lower case
+	dry                 bool   // only parse: Glue is not called (StartQueryExecution checks a CREATE's syntax)
 }
 
 // result is what a statement returns.
@@ -44,6 +49,8 @@ type (
 		InputFormat  string `json:",omitempty"`
 		OutputFormat string `json:",omitempty"`
 		SerdeInfo    gSerde
+		// Members Hive writes for every table; Athena's DDL sets them (any, so a zero value still shows).
+		BucketColumns, SortColumns, NumberOfBuckets, Parameters, SkewedInfo, Compressed, StoredAsSubDirectories any `json:",omitempty"`
 	}
 	gTable struct {
 		Name              string
@@ -52,6 +59,8 @@ type (
 		TableType         string `json:",omitempty"`
 		CreateTime        any    `json:",omitempty"`
 		LastAccessTime    any    `json:",omitempty"`
+		Owner             string `json:",omitempty"`
+		Retention         any    `json:",omitempty"`
 		Parameters        map[string]string
 		PartitionKeys     []gColumn
 		StorageDescriptor gSD
@@ -67,6 +76,9 @@ type (
 )
 
 func (j *job) glue(op string, in, out any) error {
+	if j.dry {
+		return nil
+	}
 	return j.s.hub.Call(j.account, j.region, "AWSGlue", op, in, out)
 }
 
@@ -234,11 +246,66 @@ func (p *parser) accept(ws ...string) bool {
 	return false
 }
 
+// parseErr is a syntax error: the token that did not fit, and where it starts.
+type parseErr struct {
+	msg string
+	i   int // the token's index; len(tokens) at the end
+	pos int
+}
+
+func (e *parseErr) Error() string { return e.msg }
+
 func (p *parser) fail() error {
 	if p.i >= len(p.t) {
-		return fmt.Errorf("line %s: mismatched input '<EOF>'", where(p.sql, len(p.sql)))
+		return &parseErr{fmt.Sprintf("line %s: mismatched input '<EOF>'", where(p.sql, len(p.sql))), p.i, len(p.sql)}
 	}
-	return fmt.Errorf("line %s: mismatched input '%s'", where(p.sql, p.t[p.i].pos), p.t[p.i].s)
+	return &parseErr{fmt.Sprintf("line %s: mismatched input '%s'", where(p.sql, p.t[p.i].pos), p.t[p.i].s), p.i, p.t[p.i].pos}
+}
+
+// isName reports whether the tokens are one name, name or db.name.
+func isName(t []tok) bool {
+	if len(t) == 0 || len(t)%2 == 0 {
+		return false
+	}
+	for i, x := range t {
+		if i%2 == 0 && !x.ident() || i%2 == 1 && !x.is(".") {
+			return false
+		}
+	}
+	return true
+}
+
+// malformed is a statement Athena refuses when it is submitted (MALFORMED_QUERY), not when it runs.
+type malformed struct{ msg string }
+
+func (e *malformed) Error() string { return e.msg }
+
+// checkCreate parses a CREATE statement without running it. A syntax error is worded as Athena words it:
+// Athena tries Hive's grammar and, when that fails, answers with the error of Trino's.
+func (s *Service) checkCreate(sql string) error {
+	_, err := (&job{s: s, dry: true}).ddl(strings.TrimSuffix(strings.TrimSpace(sql), ";"))
+	var pe *parseErr
+	var mf *malformed
+	switch {
+	case errors.As(err, &mf):
+		return mf
+	case !errors.As(err, &pe):
+		return nil
+	}
+	toks, _ := lex(sql, true)
+	word := func(i int) string {
+		if i < len(toks) && toks[i].k == 'w' {
+			return strings.ToUpper(toks[i].s)
+		}
+		return ""
+	}
+	switch {
+	case len(toks) > 1 && (word(1) == "EXTERNAL" || word(1) == "DATABASE"):
+		return &malformed{fmt.Sprintf("line %s: mismatched input '%s'. Expecting: 'MATERIALIZED', 'MULTI', 'OR', 'PROTECTED', 'ROLE', 'SCHEMA', 'TABLE', 'VIEW'", where(sql, toks[1].pos), toks[1].s)}
+	case word(1) == "TABLE" && pe.i < len(toks) && isName(toks[2:pe.i]): // the table's name ends where the token does not fit (db.name-x)
+		return &malformed{pe.msg + ". Expecting: '(', '.', 'AS', 'COMMENT', 'WITH'"}
+	}
+	return &malformed{pe.msg}
 }
 
 func (p *parser) expect(ws ...string) error {
@@ -491,7 +558,8 @@ func (j *job) createDatabase(p *parser) (*result, error) {
 	if code(err) == "AlreadyExistsException" {
 		err = nil
 		if !ifNot {
-			err = fmt.Errorf("FAILED: AlreadyExistsException: Database %s already exists", in["Name"])
+			err = &userErr{fmt.Sprintf("FAILED: Execution Error, return code 1 from org.apache.hadoop.hive.ql.exec.DDLTask. Database %s already exists", in["Name"]),
+				fmt.Sprintf("Database %s already exists.", in["Name"]), 1006}
 		}
 	}
 	return &result{}, err
@@ -551,6 +619,12 @@ func (j *job) createTable(p *parser) (*result, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p.t[1].is("EXTERNAL") && sd.Location == "" {
+		return nil, &malformed{"No location was specified for table. An S3 location must be specified"}
+	}
+	if err := j.checkLocation(sd.Location); err != nil {
+		return nil, err
+	}
 	if f, ok := formats[stored]; ok {
 		sd.InputFormat, sd.OutputFormat, serde = f[0], f[1], cmp.Or(serde, f[2])
 	}
@@ -559,17 +633,41 @@ func (j *job) createTable(p *parser) (*result, error) {
 		params["serialization.format"] = "1"
 	}
 	sd.SerdeInfo = gSerde{SerializationLibrary: serde, Parameters: params}
+	sd.BucketColumns, sd.SortColumns, sd.NumberOfBuckets, sd.Parameters, sd.Compressed, sd.StoredAsSubDirectories = []string{}, []string{}, -1, map[string]string{}, false, false
+	sd.SkewedInfo = obj{"SkewedColumnNames": []string{}, "SkewedColumnValueLocationMaps": obj{}, "SkewedColumnValues": []string{}}
+	t.Owner, t.Retention, t.LastAccessTime = "hadoop", 0, 0.0
+	t.Parameters["transient_lastDdlTime"] = strconv.FormatInt(time.Now().Unix(), 10)
 	err = j.glue("CreateTable", obj{"DatabaseName": db, "TableInput": t}, nil)
 	switch code(err) {
 	case "AlreadyExistsException":
 		err = nil
 		if !ifNot {
-			err = fmt.Errorf("FAILED: AlreadyExistsException: Table %s.%s already exists", db, name)
+			err = &userErr{fmt.Sprintf("FAILED: Execution Error, return code 1 from org.apache.hadoop.hive.ql.exec.DDLTask. AlreadyExistsException(message:Table %s already exist)", name),
+				fmt.Sprintf("Table %s already exists.", name), 1006}
 		}
 	case "EntityNotFoundException":
-		err = fmt.Errorf("FAILED: SemanticException [Error 10072]: Database does not exist: %s", db)
+		err = &userErr{fmt.Sprintf("FAILED: SemanticException [Error 10072]: Database does not exist: %s", db), fmt.Sprintf("Database %s not found.", db), 1301}
 	}
 	return &result{}, err
+}
+
+// checkLocation fails a table whose S3 location names a missing bucket or a file instead of a folder.
+func (j *job) checkLocation(loc string) error {
+	if j.dry || !strings.HasPrefix(loc, "s3://") {
+		return nil
+	}
+	bucket, prefix := splitS3(loc)
+	if st, _, _ := j.s.hub.Do(j.account, j.region, "s3", http.MethodGet, "/"+bucket+"?list-type=2&max-keys=1", nil, nil); st == http.StatusNotFound {
+		const m = "The bucket specified in the ddl statement does not exist"
+		return &userErr{m, m, 1306}
+	}
+	if key := strings.TrimSuffix(prefix, "/"); key != "" && !strings.HasSuffix(loc, "/") {
+		if st, _, _ := j.s.hub.Do(j.account, j.region, "s3", http.MethodHead, (&url.URL{Path: "/" + bucket + "/" + key}).EscapedPath(), nil, nil); st == http.StatusOK {
+			const m = "Cannot create table on file, please specify a directory"
+			return &userErr{m, m, 1100}
+		}
+	}
+	return nil
 }
 
 func (j *job) dropTable(p *parser) (*result, error) {
@@ -607,13 +705,15 @@ func (j *job) dropDatabase(p *parser) (*result, error) {
 		return nil, err
 	}
 	if tables, err := j.tables(name, ""); err == nil && len(tables) > 0 && !cascade {
-		return nil, fmt.Errorf("FAILED: InvalidOperationException(message:Database %s is not empty. One or more tables exist.)", name)
+		return nil, &userErr{fmt.Sprintf("FAILED: Execution Error, return code 1 from org.apache.hadoop.hive.ql.exec.DDLTask. MetaException(message:Unable to drop database: InvalidOperationException(message:Database %s is not empty. One or more tables exist.))", name),
+			fmt.Sprintf("Cannot drop database %s as its not empty.", name), 1006}
 	}
 	err = j.glue("DeleteDatabase", obj{"Name": name}, nil)
 	if code(err) == "EntityNotFoundException" {
 		err = nil
 		if !ifExists {
-			err = fmt.Errorf("FAILED: SemanticException [Error 10072]: Database does not exist: %s", name)
+			err = &userErr{fmt.Sprintf("FAILED: SemanticException [Error 10072]: Database does not exist: %s", name),
+				fmt.Sprintf("Cannot drop database %s, as it does not exist.", name), 1301}
 		}
 	}
 	return &result{}, err
@@ -773,7 +873,7 @@ func (j *job) alterTable(p *parser) (*result, error) {
 
 // lines is a utility statement's result: one string column, no header row.
 func lines(name string, values []string) *result {
-	r := &result{cols: []column{{CatalogName: "hive", Name: name, Label: name, Type: "string", Nullable: "UNKNOWN", CaseSensitive: true}}}
+	r := &result{cols: []column{{CatalogName: "hive", Name: name, Label: name, Type: "string", Nullable: "UNKNOWN"}}}
 	for _, v := range values {
 		r.rows = append(r.rows, []*string{&v})
 	}

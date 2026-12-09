@@ -1,6 +1,8 @@
 package s3
 
 import (
+	"cmp"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -8,6 +10,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +23,9 @@ var regionName = regexp.MustCompile(`^[a-z]{2}(-gov|-iso[a-z]?)?-[a-z]+-[0-9]+$`
 
 var bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 
+// bucketsCursor starts every ListBuckets continuation token (the token is long and opaque, as S3's is).
+const bucketsCursor = "pogi-list-buckets-cursor-v1:"
+
 func (s *Service) listBuckets(w http.ResponseWriter, r *http.Request, c *core.Ctx, _, _ string) error {
 	q := r.URL.Query()
 	prefix, region, token := q.Get("prefix"), q.Get("bucket-region"), q.Get("continuation-token")
@@ -31,6 +37,17 @@ func (s *Service) listBuckets(w http.ResponseWriter, r *http.Request, c *core.Ct
 		Name         string `xml:"Name"`
 		CreationDate string `xml:"CreationDate"`
 		BucketRegion string `xml:"BucketRegion"`
+		BucketArn    string `xml:"BucketArn"`
+	}
+	if q.Has("bucket-region") && !regionName.MatchString(region) {
+		return withExtra(core.Errorf(400, "InvalidArgument", "Argument value %s is not a valid AWS Region", region), "ArgumentName", "bucket-region")
+	}
+	if token != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(token)
+		if err != nil || !strings.HasPrefix(string(raw), bucketsCursor) {
+			return core.Errorf(400, "InvalidArgument", "Invalid continuation token")
+		}
+		token = strings.TrimPrefix(string(raw), bucketsCursor)
 	}
 	out := struct {
 		XMLName           xml.Name    `xml:"ListAllMyBucketsResult"`
@@ -43,14 +60,14 @@ func (s *Service) listBuckets(w http.ResponseWriter, r *http.Request, c *core.Ct
 	s.mu.RLock()
 	for _, name := range core.SortedKeys(s.st.Buckets) {
 		b := s.st.Buckets[name]
-		if b.Account != c.Account || !strings.HasPrefix(name, prefix) || region != "" && b.Region != region || name <= token {
+		if b.Account != c.Account || isDirectoryName(name) || !strings.HasPrefix(name, prefix) || region != "" && b.Region != region || name <= token {
 			continue
 		}
 		if len(out.Buckets) == maxBuckets {
-			out.ContinuationToken = out.Buckets[len(out.Buckets)-1].Name
+			out.ContinuationToken = base64.RawURLEncoding.EncodeToString([]byte(bucketsCursor + out.Buckets[len(out.Buckets)-1].Name))
 			break
 		}
-		out.Buckets = append(out.Buckets, bucketXML{name, b.Created.Format(core.ISO), b.Region})
+		out.Buckets = append(out.Buckets, bucketXML{name, b.Created.Truncate(time.Second).Format(core.ISO), b.Region, core.GlobalARN("s3", b.Region, "", name)})
 	}
 	s.mu.RUnlock()
 	return writeXML(w, 200, out)
@@ -58,26 +75,53 @@ func (s *Service) listBuckets(w http.ResponseWriter, r *http.Request, c *core.Ct
 
 func (s *Service) headBucket(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, _ string) error {
 	return s.withBucket(bucket, false, func(b *Bucket) error {
-		w.Header().Set("x-amz-bucket-region", b.Region)
+		h := w.Header()
+		h.Set("x-amz-bucket-region", b.Region)
+		h.Set("x-amz-bucket-arn", core.GlobalARN("s3", b.Region, "", b.Name))
+		h.Set("x-amz-access-point-alias", "false")
+		h.Set("Content-Type", "application/xml")
 		w.WriteHeader(http.StatusOK)
 		return nil
 	})
 }
 
 func (s *Service) createBucket(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, _ string) error {
-	if !bucketName.MatchString(bucket) || strings.Contains(bucket, "..") {
-		return core.Errorf(400, "InvalidBucketName", "The specified bucket is not valid: %s", bucket)
+	directory := isDirectoryName(bucket)
+	if !directory && (!bucketName.MatchString(bucket) || strings.Contains(bucket, "..")) {
+		return withExtra(core.Errorf(400, "InvalidBucketName", "The specified bucket is not valid."), "BucketName", bucket)
+	}
+	ownership := r.Header.Get("x-amz-object-ownership")
+	if ownership != "" && !slices.Contains([]string{"BucketOwnerPreferred", "ObjectWriter", "BucketOwnerEnforced"}, ownership) {
+		return withExtra(core.Errorf(400, "InvalidArgument", "Invalid x-amz-object-ownership header: %s", ownership), "ArgumentName", "x-amz-object-ownership")
+	}
+	if ownership == "" || ownership == "BucketOwnerEnforced" {
+		for h := range r.Header {
+			l := strings.ToLower(h)
+			if l == "x-amz-acl" && r.Header.Get(h) == "private" || l == "x-amz-grant-full-control" { // the owner's own full control is allowed
+				continue
+			}
+			if l == "x-amz-acl" || strings.HasPrefix(l, "x-amz-grant-") {
+				return core.Errorf(400, "InvalidBucketAclWithObjectOwnership", "Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting")
+			}
+		}
 	}
 	body, _, err := readBody(r)
 	if err != nil {
 		return err
 	}
-	var cfg struct {
-		LocationConstraint string `xml:"LocationConstraint"`
-	}
+	var cfg createConfig
 	if len(strings.TrimSpace(string(body))) > 0 {
 		if err := xml.Unmarshal(body, &cfg); err != nil {
 			return core.Errorf(400, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
+		}
+	}
+	if directory { // a directory bucket takes its zone from Location; the region is the endpoint's
+		if _, err := checkDirectory(bucket, cfg); err != nil {
+			return err
+		}
+		cfg.LocationConstraint = c.Region
+		if c.Region == "us-east-1" {
+			cfg.LocationConstraint = ""
 		}
 	}
 	region := cfg.LocationConstraint
@@ -86,7 +130,11 @@ func (s *Service) createBucket(w http.ResponseWriter, r *http.Request, c *core.C
 	}
 	// us-east-1 is the default, so naming it is an error on S3
 	if region == "us-east-1" || region != "" && !regionName.MatchString(region) {
-		return core.Errorf(400, "InvalidLocationConstraint", "The specified location-constraint is not valid")
+		return withExtra(core.Errorf(400, "InvalidLocationConstraint", "The specified location-constraint is not valid"), "LocationConstraint", region)
+	}
+	// The endpoint of another region than us-east-1 takes only its own region as the constraint.
+	if c.Region != "us-east-1" && region != c.Region {
+		return core.Errorf(400, "IllegalLocationConstraintException", "The %s location constraint is incompatible for the region specific endpoint this request was sent to.", map[bool]string{true: "unspecified", false: region}[region == ""])
 	}
 	if region == "" {
 		region = c.Region
@@ -97,11 +145,14 @@ func (s *Service) createBucket(w http.ResponseWriter, r *http.Request, c *core.C
 		if b.Account != c.Account {
 			return core.Errorf(409, "BucketAlreadyExists", "The requested bucket name is not available. The bucket namespace is shared by all users of the system.")
 		}
-		if region != "us-east-1" {
+		if region != "us-east-1" || isDirectoryName(bucket) { // directory buckets are always refused
 			return core.Errorf(409, "BucketAlreadyOwnedByYou", "Your previous request to create the named bucket succeeded and you already own it.")
 		}
 	} else {
 		b := &Bucket{Name: bucket, Account: c.Account, Region: region, Created: time.Now().UTC(), Objects: map[string][]*Object{}, Config: defaultConfig()}
+		if ownership != "" && ownership != "BucketOwnerEnforced" {
+			b.Config["ownershipControls"] = `<OwnershipControls xmlns="` + xmlns + `"><Rule><ObjectOwnership>` + ownership + `</ObjectOwnership></Rule></OwnershipControls>`
+		}
 		if strings.EqualFold(r.Header.Get("x-amz-bucket-object-lock-enabled"), "true") {
 			b.Versioning = "Enabled"
 			b.Config["object-lock"] = `<ObjectLockConfiguration xmlns="` + xmlns + `"><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>`
@@ -109,7 +160,13 @@ func (s *Service) createBucket(w http.ResponseWriter, r *http.Request, c *core.C
 		s.st.Buckets[bucket] = b
 		s.journalBucket(b)
 	}
-	w.Header().Set("Location", "/"+bucket)
+	w.Header().Set("Location", "http://"+bucket+".s3.amazonaws.com/")
+	w.Header().Set("x-amz-bucket-arn", core.GlobalARN("s3", region, "", bucket))
+	if directory {
+		zone := directoryName.FindStringSubmatch(bucket)[2]
+		w.Header().Set("Location", "https://"+bucket+".s3express-"+zone+"."+region+".amazonaws.com/")
+		w.Header().Set("x-amz-bucket-arn", "arn:aws:s3express:"+region+":"+c.Account+":bucket/"+bucket)
+	}
 	w.WriteHeader(http.StatusOK)
 	return nil
 }
@@ -122,6 +179,9 @@ func (s *Service) deleteBucket(w http.ResponseWriter, r *http.Request, c *core.C
 		return errNoBucket(bucket)
 	}
 	if len(b.Objects) > 0 {
+		if b.Versioning != "" {
+			return core.Errorf(409, "BucketNotEmpty", "The bucket you tried to delete is not empty. You must delete all versions in the bucket.")
+		}
 		return core.Errorf(409, "BucketNotEmpty", "The bucket you tried to delete is not empty")
 	}
 	delete(s.st.Buckets, bucket)
@@ -167,18 +227,32 @@ var configs = map[string]struct{ missing, def string }{
 	"publicAccessBlock": {"NoSuchPublicAccessBlockConfiguration", ""}, // new buckets start with defaultPublicAccessBlock
 	"tagging":           {"NoSuchTagSet", ""},
 	"ownershipControls": {"OwnershipControlsNotFoundError", ""}, // new buckets start with defaultOwnership; deleting it makes this error
-	"encryption":        {"", `<ServerSideEncryptionConfiguration xmlns="` + xmlns + `"><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault><BucketKeyEnabled>false</BucketKeyEnabled></Rule></ServerSideEncryptionConfiguration>`},
+	"encryption":        {"", `<ServerSideEncryptionConfiguration xmlns="` + xmlns + `"><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault><BucketKeyEnabled>false</BucketKeyEnabled><BlockedEncryptionTypes><EncryptionType>SSE-C</EncryptionType></BlockedEncryptionTypes></Rule></ServerSideEncryptionConfiguration>`},
 	"logging":           {"", `<BucketLoggingStatus xmlns="` + xmlns + `"></BucketLoggingStatus>`},
 	"accelerate":        {"", `<AccelerateConfiguration xmlns="` + xmlns + `"></AccelerateConfiguration>`},
 	"requestPayment":    {"", `<RequestPaymentConfiguration xmlns="` + xmlns + `"><Payer>BucketOwner</Payer></RequestPaymentConfiguration>`},
 	"notification":      {"", `<NotificationConfiguration xmlns="` + xmlns + `"></NotificationConfiguration>`},
 	"versioning":        {"", ""},
 	"acl":               {"", ""},
+	"abac":              {"", `<AbacStatus xmlns="` + xmlns + `"><Status>Disabled</Status></AbacStatus>`},
+}
+
+// missingMsg is the text of the 404 answer for a configuration that is not set.
+var missingMsg = map[string]string{
+	"cors":              "The CORS configuration does not exist",
+	"policy":            "The bucket policy does not exist",
+	"lifecycle":         "The lifecycle configuration does not exist",
+	"website":           "The specified bucket does not have a website configuration",
+	"replication":       "The replication configuration was not found",
+	"object-lock":       "Object Lock configuration does not exist for this bucket",
+	"publicAccessBlock": "The public access block configuration was not found",
+	"tagging":           "The TagSet does not exist",
+	"ownershipControls": "The bucket ownership controls were not found",
 }
 
 var subresources = []string{"versioning", "acl", "cors", "policy", "lifecycle", "website", "replication", "object-lock",
 	"publicAccessBlock", "tagging", "ownershipControls", "encryption", "logging", "accelerate", "requestPayment", "notification",
-	"retention", "legal-hold"}
+	"retention", "legal-hold", "abac"}
 
 func subresource(q url.Values) string {
 	for _, s := range subresources {
@@ -198,6 +272,26 @@ func opName(sub string) string {
 		return ""
 	}
 	return strings.ToUpper(sub[:1]) + sub[1:]
+}
+
+// The lifecycle minimum object size for transitions is kept beside the lifecycle document.
+const (
+	minSizeHeader = "x-amz-transition-default-minimum-object-size"
+	minSizeKey    = "x-lifecycle-min-size"
+)
+
+func minSizeOf(b *Bucket) string { return cmp.Or(b.Config[minSizeKey], "all_storage_classes_128K") }
+
+// filterName matches the name of a notification filter rule; S3 keeps it as Prefix or Suffix whatever the case sent.
+var filterName = regexp.MustCompile(`(?i)<Name>\s*(prefix|suffix)\s*</Name>`)
+
+func normalizeFilterNames(doc []byte) []byte {
+	return filterName.ReplaceAllFunc(doc, func(m []byte) []byte {
+		if strings.Contains(strings.ToLower(string(m)), "prefix") {
+			return []byte("<Name>Prefix</Name>")
+		}
+		return []byte("<Name>Suffix</Name>")
+	})
 }
 
 func (s *Service) getConfig(sub string) handler {
@@ -220,11 +314,16 @@ func (s *Service) getConfig(sub string) handler {
 				return nil
 			}
 			doc = b.Config[sub]
+			if sub == "lifecycle" && doc != "" {
+				w.Header().Set(minSizeHeader, minSizeOf(b))
+			}
 			if doc == "" && spec.missing != "" {
-				return core.Errorf(404, spec.missing, "The %s configuration does not exist", sub)
+				return core.Errorf(404, spec.missing, "%s", missingMsg[sub])
 			}
 			if doc == "" {
 				doc = spec.def
+			} else if sub == "encryption" {
+				doc = encryptionDoc(doc)
 			}
 			return nil
 		})
@@ -258,37 +357,78 @@ func (s *Service) putConfig(sub string) handler {
 				return core.Errorf(400, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
 			}
 			return s.withBucket(bucket, true, func(b *Bucket) error {
+				if v.Status == "Suspended" && b.Config["replication"] != "" {
+					return core.Errorf(409, "InvalidBucketState", "A replication configuration is present on this bucket, so you cannot change the versioning state. To change the versioning state, first delete the replication configuration.")
+				}
 				b.Versioning = v.Status
 				s.journalBucket(b)
 				return nil
 			})
+		case "abac":
+			var v struct {
+				Status string `xml:"Status"`
+			}
+			if err := xml.Unmarshal(body, &v); err != nil || v.Status != "Enabled" && v.Status != "Disabled" {
+				return errMalformed()
+			}
 		case "notification":
+			if err := checkNotification(body); err != nil {
+				return err
+			}
 			if err := s.validateNotification(c, bucket, body); err != nil {
 				return err
 			}
-		case "lifecycle":
-			var cfg struct {
-				Rules []lifecycleRule `xml:"Rule"`
+		case "tagging":
+			if err := validateTagging(body, 50); err != nil {
+				return err
 			}
-			if err := xml.Unmarshal(body, &cfg); err != nil || len(cfg.Rules) == 0 {
-				return core.Errorf(400, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
+		case "cors":
+			if err := validateCORS(body); err != nil {
+				return err
+			}
+		case "replication":
+			if err := validateReplication(body); err != nil {
+				return err
+			}
+		case "website":
+			if err := validateWebsite(body); err != nil {
+				return err
+			}
+		case "lifecycle":
+			if v := r.Header.Get(minSizeHeader); v != "" && v != "varies_by_storage_class" && v != "all_storage_classes_128K" {
+				return core.Errorf(400, "InvalidRequest", "Invalid value for %s: %s", minSizeHeader, v)
+			}
+			if err := validateLifecycle(body); err != nil {
+				return err
 			}
 		case "policy":
-			if !json.Valid(body) {
-				return core.Errorf(400, "MalformedPolicy", "Policies must be valid JSON and the first byte must be '{'")
+			if err := validatePolicy(body); err != nil {
+				return err
 			}
 		default:
 			if _, ok := configs[sub]; !ok {
 				return core.Errorf(501, "NotImplemented", "pogi does not implement PutBucket%s", opName(sub))
 			}
 		}
+		if sub == "notification" {
+			body = normalizeFilterNames(body)
+		}
 		err = s.withBucket(bucket, true, func(b *Bucket) error {
+			if sub == "tagging" && strings.Contains(b.Config["abac"], "<Status>Enabled</Status>") {
+				return core.Errorf(400, "BadRequest", "This S3 general purpose bucket has attribute-based access control (ABAC) enabled. To add tags to this bucket, initiate a TagResource request. To delete tags from this bucket, initiate an UntagResource request.")
+			}
 			b.Config[sub] = string(body)
+			if sub == "lifecycle" {
+				b.Config[minSizeKey] = cmp.Or(r.Header.Get(minSizeHeader), "all_storage_classes_128K")
+			}
 			s.journalBucket(b)
 			return nil
 		})
 		if err != nil {
 			return err
+		}
+		if sub == "lifecycle" {
+			w.Header().Set(minSizeHeader, cmp.Or(r.Header.Get(minSizeHeader), "all_storage_classes_128K"))
 		}
 		w.WriteHeader(map[bool]int{true: http.StatusNoContent, false: http.StatusOK}[sub == "policy" || sub == "tagging"])
 		return nil
@@ -299,6 +439,9 @@ func (s *Service) deleteConfig(sub string) handler {
 	return func(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, _ string) error {
 		return s.withBucket(bucket, true, func(b *Bucket) error {
 			delete(b.Config, sub)
+			if sub == "lifecycle" {
+				delete(b.Config, minSizeKey)
+			}
 			s.journalBucket(b)
 			w.WriteHeader(http.StatusNoContent)
 			return nil
@@ -342,7 +485,7 @@ func (s *Service) validateNotification(c *core.Ctx, bucket string, body []byte) 
 		test, _ := json.Marshal(map[string]string{"Service": "Amazon S3", "Event": "s3:TestEvent",
 			"Time": time.Now().UTC().Format(core.ISO), "Bucket": bucket, "RequestId": c.RequestID, "HostId": c.RequestID})
 		if err := s.hub.Deliver(q.Queue, &core.Message{Body: string(test)}); err != nil {
-			return core.Errorf(400, "InvalidArgument", "Unable to validate the following destination configurations: %s (%v)", q.Queue, err)
+			return withExtra(core.Errorf(400, "InvalidArgument", "Unable to validate the following destination configurations"), "ArgumentName1", q.Queue, "ArgumentValue1", "The destination queue does not exist")
 		}
 	}
 	return nil
@@ -619,4 +762,60 @@ func (s *Service) DeleteBucket(name string) error {
 	delete(s.st.Buckets, name)
 	s.j.Delete("b/" + name)
 	return nil
+}
+
+// policyStatus answers GetBucketPolicyStatus. The bucket is public when its policy allows everyone, with no condition.
+func (s *Service) policyStatus(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, _ string) error {
+	public := false
+	err := s.withBucket(bucket, false, func(b *Bucket) error {
+		if b.Config["policy"] == "" {
+			return core.Errorf(404, "NoSuchBucketPolicy", "The bucket policy does not exist")
+		}
+		public = policyIsPublic(b.Config["policy"])
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return writeXML(w, 200, struct {
+		XMLName  xml.Name `xml:"PolicyStatus"`
+		Xmlns    string   `xml:"xmlns,attr"`
+		IsPublic bool     `xml:"IsPublic"`
+	}{Xmlns: xmlns, IsPublic: public})
+}
+
+// policyIsPublic is true when a statement allows every principal and has no condition.
+func policyIsPublic(doc string) bool {
+	var p struct {
+		Statement json.RawMessage
+	}
+	if json.Unmarshal([]byte(doc), &p) != nil {
+		return false
+	}
+	var list []struct {
+		Effect    string
+		Principal json.RawMessage
+		Condition json.RawMessage
+	}
+	if json.Unmarshal(p.Statement, &list) != nil {
+		var one struct {
+			Effect    string
+			Principal json.RawMessage
+			Condition json.RawMessage
+		}
+		if json.Unmarshal(p.Statement, &one) != nil {
+			return false
+		}
+		list = append(list, one)
+	}
+	for _, st := range list {
+		if st.Effect != "Allow" || len(st.Condition) > 2 {
+			continue
+		}
+		pr := strings.ReplaceAll(strings.TrimSpace(string(st.Principal)), " ", "")
+		if pr == `"*"` || pr == `{"AWS":"*"}` || pr == `{"AWS":["*"]}` {
+			return true
+		}
+	}
+	return false
 }

@@ -1,10 +1,12 @@
 package kinesis
 
 import (
-	"encoding/binary"
 	"encoding/json"
-	"hash/crc32"
+	"fmt"
 	"net/http"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/nrndev/pogi/internal/core"
@@ -24,32 +26,46 @@ const (
 // ponytail: polling; a notify channel per shard if the delay matters.
 var pollEvery = 100 * time.Millisecond
 
-// eventFrame is one event-stream message: prelude, headers, JSON payload, CRCs.
-func eventFrame(kind string, payload []byte) []byte {
-	var hdr []byte
-	for _, h := range [][2]string{{":event-type", kind}, {":content-type", "application/json"}, {":message-type", "event"}} {
-		hdr = append(hdr, byte(len(h[0])))
-		hdr = append(hdr, h[0]...)
-		hdr = append(hdr, 7) // string
-		hdr = binary.BigEndian.AppendUint16(hdr, uint16(len(h[1])))
-		hdr = append(hdr, h[1]...)
-	}
-	b := binary.BigEndian.AppendUint32(nil, uint32(12+len(hdr)+len(payload)+4))
-	b = binary.BigEndian.AppendUint32(b, uint32(len(hdr)))
-	b = binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
-	b = append(b, hdr...)
-	b = append(b, payload...)
-	return binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
-}
-
 type subscribeInput struct {
 	ConsumerARN      string
 	ShardId          string
+	DryRun           bool
 	StartingPosition struct {
 		Type           string
 		SequenceNumber string
 		Timestamp      *float64
 	}
+}
+
+// sub is one open subscription; a second one for the same consumer and
+// shard ends both (AWS allows one), each with a ResourceInUseException event.
+type sub struct {
+	conflict chan struct{}
+	once     sync.Once
+}
+
+func (b *sub) stop() { b.once.Do(func() { close(b.conflict) }) }
+
+// join registers a subscription and returns it; lock held.
+func (s *Service) join(key string) *sub {
+	if s.subs == nil {
+		s.subs = map[string][]*sub{}
+	}
+	me := &sub{conflict: make(chan struct{})}
+	if others := s.subs[key]; len(others) > 0 {
+		for _, o := range others {
+			o.stop()
+		}
+		me.stop()
+	}
+	s.subs[key] = append(s.subs[key], me)
+	return me
+}
+
+func (s *Service) leave(key string, me *sub) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.subs[key] = slices.DeleteFunc(s.subs[key], func(o *sub) bool { return o == me })
 }
 
 // subscribe checks the request like any operation (errors are plain JSON),
@@ -66,9 +82,22 @@ func (s *Service) subscribe(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		err = c.Intercept()
 	}
+	var me *sub
+	var key string
+	var shardName, streamName string
 	if err == nil {
 		s.mu.Lock()
 		err = s.begin(c, &in, &it)
+		if err == nil && in.DryRun {
+			err = dryRun(c)
+		}
+		if err == nil {
+			key = in.ConsumerARN + "|" + in.ShardId
+			me = s.join(key)
+			_, _, acct, res, _ := core.ParseARN(in.ConsumerARN)
+			streamName, _, _ = strings.Cut(strings.TrimPrefix(res, "stream/"), "/consumer/")
+			shardName = fmt.Sprintf("%s:%s:%s:%s", acct, streamName, in.ShardId, consumerName(in.ConsumerARN))
+		}
 		s.mu.Unlock()
 	}
 	if err != nil {
@@ -84,13 +113,21 @@ func (s *Service) subscribe(w http.ResponseWriter, r *http.Request) {
 	flush, _ := w.(http.Flusher)
 	write := func(kind string, ev any) bool {
 		b, _ := json.Marshal(ev)
-		if _, err := w.Write(eventFrame(kind, b)); err != nil {
+		if _, err := w.Write(core.EventFrame(kind, "application/x-amz-json-1.1", b)); err != nil {
 			return false
 		}
 		if flush != nil {
 			flush.Flush()
 		}
 		return true
+	}
+	defer s.leave(key, me)
+	fail := func(code, msg string) {
+		b, _ := json.Marshal(map[string]string{"message": msg})
+		w.Write(core.ExceptionFrame(strings.ToLower(code[:1])+code[1:], b))
+		if flush != nil {
+			flush.Flush()
+		}
 	}
 	if !write("initial-response", struct{}{}) { // the SDK reads this first; it also flushes the headers
 		return
@@ -105,14 +142,26 @@ func (s *Service) subscribe(w http.ResponseWriter, r *http.Request) {
 		if !first {
 			select {
 			case <-tick.C:
+			case <-me.conflict:
+				fail("ResourceInUseException", "Another active subscription exists for this consumer: "+shardName)
+				return
 			case <-r.Context().Done():
 				return
+			}
+		} else {
+			select {
+			case <-me.conflict:
+				fail("ResourceInUseException", "Another active subscription exists for this consumer: "+shardName)
+				return
+			default:
 			}
 		}
 		s.mu.Lock()
 		st, sh, err := s.shardOf(c, &in)
 		if err != nil { // the stream or shard was deleted
 			s.mu.Unlock()
+			e := core.AsError(err)
+			fail(e.Code, e.Msg)
 			return
 		}
 		st.trim(sh)
@@ -146,7 +195,8 @@ func (s *Service) subscribe(w http.ResponseWriter, r *http.Request) {
 			cont = sh.StartSeq
 		}
 		ev := map[string]any{"Records": recs, "ContinuationSequenceNumber": cont, "MillisBehindLatest": behind}
-		if finished {
+		if finished { // a closed shard's end has nowhere to continue
+			delete(ev, "ContinuationSequenceNumber")
 			ev["ChildShards"] = children
 		}
 		if !send(ev) || finished {
@@ -163,16 +213,26 @@ func (s *Service) subscribe(w http.ResponseWriter, r *http.Request) {
 func (s *Service) shardOf(c *core.Ctx, in *subscribeInput) (*Stream, *Shard, error) {
 	st, _, err := s.consumer(c, "", "", in.ConsumerARN)
 	if err != nil {
+		if e := core.AsError(err); strings.HasPrefix(e.Msg, "Consumer ") { // SubscribeToShard names the creation timestamp
+			name, ts := consumerName(in.ConsumerARN), in.ConsumerARN[strings.LastIndex(in.ConsumerARN, ":")+1:]
+			e.Msg = strings.Replace(e.Msg, "Consumer "+name+" under", "Consumer "+name+" with creation timestamp "+ts+" under", 1)
+		}
 		return nil, nil, err
 	}
 	sh, err := st.shard(in.ShardId)
-	return st, sh, err
+	if err != nil { // SubscribeToShard words this one differently from the other calls
+		return nil, nil, core.Errorf(400, "ResourceNotFoundException", "Shard %s in stream %s under account %s does not exist", in.ShardId, st.Name, st.Account)
+	}
+	return st, sh, nil
 }
 
 // begin checks a subscription and sets its starting position; lock held.
 func (s *Service) begin(c *core.Ctx, in *subscribeInput, it *iterator) error {
 	if in.ConsumerARN == "" || in.ShardId == "" || in.StartingPosition.Type == "" {
 		return validation("ConsumerARN, ShardId and StartingPosition are required.")
+	}
+	if n := in.StartingPosition.SequenceNumber; n != "" && !seqRe.MatchString(n) {
+		return validation("1 validation error detected: Value '%s' at 'startingPosition.sequenceNumber' failed to satisfy constraint: Member must satisfy regular expression pattern: %s", n, seqRe)
 	}
 	st, sh, err := s.shardOf(c, in)
 	if err != nil {

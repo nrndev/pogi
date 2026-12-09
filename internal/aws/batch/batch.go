@@ -54,10 +54,16 @@ type state struct {
 	Policies map[string]*Policy `json:"schedulingPolicies"`  // account/region/name
 	Defs     map[string]*Def    `json:"jobDefinitions"`      // account/region/name:revision
 	Jobs     map[string]*Job    `json:"jobs"`                // account/region/id
+
+	SvcEnvs     map[string]*SvcEnv     `json:"serviceEnvironments,omitempty"` // account/region/name
+	Quotas      map[string]*Quota      `json:"quotaShares,omitempty"`         // account/region/queue/name
+	Consumables map[string]*Consumable `json:"consumableResources,omitempty"` // account/region/name
+	SvcJobs     map[string]*SvcJob     `json:"serviceJobs,omitempty"`         // account/region/id
 }
 
 func newState() state {
-	return state{Envs: map[string]*Env{}, Queues: map[string]*Queue{}, Policies: map[string]*Policy{}, Defs: map[string]*Def{}, Jobs: map[string]*Job{}}
+	return state{Envs: map[string]*Env{}, Queues: map[string]*Queue{}, Policies: map[string]*Policy{}, Defs: map[string]*Def{}, Jobs: map[string]*Job{},
+		SvcEnvs: map[string]*SvcEnv{}, Quotas: map[string]*Quota{}, Consumables: map[string]*Consumable{}, SvcJobs: map[string]*SvcJob{}}
 }
 
 // Env is a compute environment; its compute resources are kept as given.
@@ -89,6 +95,8 @@ type Queue struct {
 	StatusReason string            `json:"statusReason,omitempty"`
 	Priority     int               `json:"priority"`
 	Order        []Order           `json:"computeEnvironmentOrder"`
+	SvcOrder     []SvcOrder        `json:"serviceEnvironmentOrder"`
+	Type         string            `json:"jobQueueType,omitempty"`
 	Policy       string            `json:"schedulingPolicyArn,omitempty"`
 	TimeLimits   []any             `json:"jobStateTimeLimitActions,omitempty"`
 	Tags         map[string]string `json:"tags,omitempty"`
@@ -100,12 +108,19 @@ type Order struct {
 	Env   string `json:"computeEnvironment"`
 }
 
+// SvcOrder places a service environment in a queue.
+type SvcOrder struct {
+	Order int    `json:"order"`
+	Env   string `json:"serviceEnvironment"`
+}
+
 // Policy is a scheduling policy, kept as given.
 type Policy struct {
-	Name      string            `json:"name"`
-	Arn       string            `json:"arn"`
-	Fairshare map[string]any    `json:"fairsharePolicy,omitempty"`
-	Tags      map[string]string `json:"tags,omitempty"`
+	Name       string            `json:"name"`
+	Arn        string            `json:"arn"`
+	Fairshare  map[string]any    `json:"fairsharePolicy,omitempty"`
+	QuotaShare map[string]any    `json:"quotaSharePolicy,omitempty"`
+	Tags       map[string]string `json:"tags"`
 }
 
 // Def is one revision of a job definition; its container, node, EKS and ECS
@@ -116,17 +131,19 @@ type Def struct {
 	Revision      int               `json:"revision"`
 	Status        string            `json:"status"`
 	Type          string            `json:"type"`
-	Parameters    map[string]string `json:"parameters,omitempty"`
+	Parameters    map[string]string `json:"parameters"`
 	Retry         *Retry            `json:"retryStrategy,omitempty"`
 	Timeout       *Timeout          `json:"timeout,omitempty"`
+	Orchestration string            `json:"containerOrchestrationType,omitempty"`
 	Container     json.RawMessage   `json:"containerProperties,omitempty"`
 	Node          json.RawMessage   `json:"nodeProperties,omitempty"`
 	Eks           json.RawMessage   `json:"eksProperties,omitempty"`
 	Ecs           json.RawMessage   `json:"ecsProperties,omitempty"`
+	Consumables   json.RawMessage   `json:"consumableResourceProperties,omitempty"`
 	Platform      []string          `json:"platformCapabilities,omitempty"`
 	PropagateTags bool              `json:"propagateTags,omitempty"`
 	Priority      *int              `json:"schedulingPriority,omitempty"`
-	Tags          map[string]string `json:"tags,omitempty"`
+	Tags          map[string]string `json:"tags"`
 }
 
 // Retry is a retry strategy.
@@ -174,6 +191,7 @@ type Job struct {
 	Cancelled     bool              `json:"isCancelled,omitempty"`
 	Terminated    bool              `json:"isTerminated,omitempty"`
 	Tags          map[string]string `json:"tags,omitempty"`
+	Consumables   json.RawMessage   `json:"-"` // consumableResourcePropertiesOverride of the submission
 	attempt       int64             // when the running attempt's container started
 }
 
@@ -254,6 +272,7 @@ func New(hub *core.Hub) *Service {
 		"CancelJob":                   core.H(s.cancelJob),
 		"TerminateJob":                core.H(s.terminateJob),
 	}
+	s.addServiceOps()
 	s.stop = core.Every(time.Second, s.Tick)
 	return s
 }
@@ -267,6 +286,11 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out, err := s.serve(c, r)
 	if err != nil {
 		core.RESTJSONError(w, c, err)
+		return
+	}
+	if c.Op == "TagResource" || c.Op == "UntagResource" {
+		w.Header().Set("x-amzn-RequestId", c.RequestID)
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if out == nil {
@@ -294,7 +318,7 @@ func (s *Service) serve(c *core.Ctx, r *http.Request) (any, error) {
 				return nil, clientErr("%v", err)
 			}
 			arn, _ = url.PathUnescape(arn)
-			return s.tag(arn, in.Tags, r.URL.Query()["tagKeys"])
+			return s.tag(c.Op, arn, in.Tags, r.URL.Query()["tagKeys"])
 		}
 	}
 	for op, h := range s.ops {
@@ -359,9 +383,14 @@ func pick[T any](m map[string]*T, c *core.Ctx, kind string, refs []string) []*T 
 
 // paged is a list response: up to n items (default 100) after the offset
 // in token, and the next token when more remain.
-func paged[T any](name string, items []T, token string, n int) map[string]any {
-	start, _ := strconv.Atoi(token)
-	start = min(max(start, 0), len(items))
+func paged[T any](name string, items []T, token string, n int) (any, error) {
+	start := 0
+	if token != "" {
+		var err error
+		if start, err = strconv.Atoi(token); err != nil || start < 0 || start > len(items) {
+			return nil, clientErr("Error processing next token")
+		}
+	}
 	if n <= 0 {
 		n = 100
 	}
@@ -370,7 +399,7 @@ func paged[T any](name string, items []T, token string, n int) map[string]any {
 	if end < len(items) {
 		out["nextToken"] = strconv.Itoa(end)
 	}
-	return out
+	return out, nil
 }
 
 // ---- compute environments ----
@@ -383,7 +412,15 @@ func (s *Service) createEnv(c *core.Ctx, e *Env) (any, error) {
 		return nil, clientErr("type must be MANAGED or UNMANAGED")
 	}
 	if e.Type == "MANAGED" && e.Resources == nil {
-		return nil, clientErr("computeResources is required for a MANAGED compute environment")
+		return nil, execErr(c, "computeResources must be provided for a MANAGED compute environment")
+	}
+	if kind, _ := e.Resources["type"].(string); strings.HasPrefix(kind, "FARGATE") {
+		if e.Type == "UNMANAGED" {
+			return nil, execErr(c, "Cannot create an UNMANAGED Fargate Compute Environment.")
+		}
+		if len(batchSubnets(e)) == 0 {
+			return nil, execErr(c, "Resource subnets are required.")
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -391,8 +428,18 @@ func (s *Service) createEnv(c *core.Ctx, e *Env) (any, error) {
 	if s.st.Envs[k] != nil {
 		return nil, clientErr("Object already exists")
 	}
+	if e.Resources != nil { // Batch fills in what a request leaves out
+		for _, k := range []string{"instanceTypes", "ec2Configuration"} {
+			if e.Resources[k] == nil {
+				e.Resources[k] = []any{}
+			}
+		}
+		if e.ServiceRole == "" {
+			e.ServiceRole = core.GlobalARN("iam", "", c.Account, "role/aws-service-role/batch.amazonaws.com/AWSServiceRoleForBatch")
+		}
+	}
 	e.Arn, e.UUID = c.ARN("batch", "compute-environment/"+e.Name), core.UUID()
-	e.State, e.Status, e.StatusReason = cmp.Or(e.State, "ENABLED"), "CREATING", ""
+	e.State, e.Status, e.StatusReason = cmp.Or(e.State, "ENABLED"), "VALID", "ComputeEnvironment Healthy"
 	e.Cluster, e.Orchestration = c.ARN("ecs", "cluster/AWSBatch-"+e.Name+"-"+e.UUID), "ECS"
 	if e.Eks != nil {
 		e.Cluster, e.Orchestration = "", "EKS"
@@ -406,7 +453,7 @@ func (s *Service) env(c *core.Ctx, r string) (*Env, error) {
 	if e := s.st.Envs[ref(c.Account, c.Region, "compute-environment", r)]; e != nil && e.Status != "DELETING" {
 		return e, nil
 	}
-	return nil, clientErr("Compute environment %s does not exist", r)
+	return nil, clientErr("%s does not exist", c.ARN("batch", "compute-environment/"+lastPart(r)))
 }
 
 func (s *Service) describeEnvs(c *core.Ctx, in *struct {
@@ -414,9 +461,12 @@ func (s *Service) describeEnvs(c *core.Ctx, in *struct {
 	MaxResults          int
 	NextToken           string
 }) (any, error) {
+	if len(in.ComputeEnvironments) > 100 {
+		return nil, execErr(c, "Number of compute environments should be between 1 and 100.")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return paged("computeEnvironments", pick(s.st.Envs, c, "compute-environment", in.ComputeEnvironments), in.NextToken, in.MaxResults), nil
+	return paged("computeEnvironments", pick(s.st.Envs, c, "compute-environment", in.ComputeEnvironments), in.NextToken, in.MaxResults)
 }
 
 func (s *Service) updateEnv(c *core.Ctx, in *struct {
@@ -434,6 +484,16 @@ func (s *Service) updateEnv(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	if in.ComputeResources != nil && e.Type == "UNMANAGED" {
+		return nil, clientErr("Cannot update, compute resources not supported on unmanaged compute environment %s.", e.Arn)
+	}
+	if kind, _ := e.Resources["type"].(string); strings.HasPrefix(kind, "FARGATE") {
+		for k := range in.ComputeResources {
+			if slices.Contains(fargateFixed, k) {
+				return nil, clientErr("The following parameters can\\'t be updated for Fargate compute environment: %s.", strings.Join(fargateFixed, ", "))
+			}
+		}
+	}
 	e.State, e.Unmanaged, e.ServiceRole = cmp.Or(in.State, e.State), cmp.Or(in.UnmanagedvCpus, e.Unmanaged), cmp.Or(in.ServiceRole, e.ServiceRole)
 	if in.ComputeResources != nil {
 		if e.Resources == nil {
@@ -447,26 +507,29 @@ func (s *Service) updateEnv(c *core.Ctx, in *struct {
 	if in.Context != nil {
 		e.Context = *in.Context
 	}
-	e.Status = "UPDATING"
+	e.Status, e.StatusReason = "VALID", "ComputeEnvironment Healthy"
 	return map[string]string{"computeEnvironmentName": e.Name, "computeEnvironmentArn": e.Arn}, nil
 }
+
+// fargateFixed are the compute resource members a Fargate environment cannot change.
+var fargateFixed = []string{"allocationStrategy", "bidPercentage", "ec2Configuration", "ec2KeyPair", "imageId", "instanceRole", "instanceTypes", "launchTemplate", "placementGroup", "tags", "type", "updatePolicy", "updateToLatestImageVersion"}
 
 func (s *Service) deleteEnv(c *core.Ctx, in *struct{ ComputeEnvironment string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, err := s.env(c, in.ComputeEnvironment)
 	if err != nil {
-		return nil, err
+		return nil, nil // deleting what is gone succeeds
 	}
 	if e.State != "DISABLED" {
-		return nil, clientErr("Cannot delete compute environment %s while it is ENABLED: disable it first", e.Name)
+		return nil, clientErr("Cannot delete an enabled compute environment, set the state to DISABLED first.")
 	}
 	for _, q := range s.st.Queues {
 		if q.Status != "DELETING" && slices.ContainsFunc(q.Order, func(o Order) bool { return o.Env == e.Arn }) {
-			return nil, clientErr("Cannot delete, found existing JobQueue relationship")
+			return nil, clientErr("Cannot delete, found existing JobQueue relationship.")
 		}
 	}
-	e.Status = "DELETING"
+	delete(s.st.Envs, prefix(c)+e.Name)
 	return nil, nil
 }
 
@@ -482,11 +545,20 @@ func (s *Service) createQueue(c *core.Ctx, q *Queue) (any, error) {
 	if s.st.Queues[k] != nil {
 		return nil, clientErr("Object already exists")
 	}
+	if err := checkQueue(c, q); err != nil {
+		return nil, err
+	}
 	if err := s.resolve(c, q); err != nil {
 		return nil, err
 	}
+	if q.Order == nil {
+		q.Order = []Order{}
+	}
+	if q.SvcOrder == nil {
+		q.SvcOrder = []SvcOrder{}
+	}
 	q.Arn = c.ARN("batch", "job-queue/"+q.Name)
-	q.State, q.Status, q.StatusReason = cmp.Or(q.State, "ENABLED"), "CREATING", ""
+	q.State, q.Status, q.StatusReason = cmp.Or(q.State, "ENABLED"), "VALID", "JobQueue Healthy"
 	s.st.Queues[k] = q
 	return map[string]string{"jobQueueName": q.Name, "jobQueueArn": q.Arn}, nil
 }
@@ -497,12 +569,45 @@ func (s *Service) resolve(c *core.Ctx, q *Queue) error {
 	for i, o := range q.Order {
 		e, err := s.env(c, o.Env)
 		if err != nil {
-			return err
+			return clientErr("Compute Environments must be created and valid before attaching them to a job queue")
 		}
 		q.Order[i].Env = e.Arn
+		if i == 0 && q.Type == "" { // the type follows from the first environment
+			q.Type = "ECS"
+			if k, _ := e.Resources["type"].(string); strings.HasPrefix(k, "FARGATE") {
+				q.Type = "ECS_FARGATE"
+			} else if e.Orchestration == "EKS" {
+				q.Type = "EKS"
+			}
+		}
+	}
+	for i, o := range q.SvcOrder {
+		e := s.svcEnv(c, o.Env)
+		if e == nil {
+			return clientErr("Service environments must be created and valid before attaching them to a job queue.")
+		}
+		q.SvcOrder[i].Env = e.Arn
 	}
 	if q.Policy != "" && s.st.Policies[ref(c.Account, c.Region, "scheduling-policy", q.Policy)] == nil {
-		return clientErr("Scheduling policy %s does not exist", q.Policy)
+		return clientErr("SchedulingPolicy %s not found.", q.Policy)
+	}
+	return nil
+}
+
+// checkQueue validates what a queue's request must hold before anything is looked up.
+func checkQueue(c *core.Ctx, q *Queue) error {
+	if q.Type == "SAGEMAKER_TRAINING" {
+		if len(q.Order) > 0 || len(q.SvcOrder) == 0 {
+			return execErr(c, "Job queues of type SAGEMAKER_TRAINING must have serviceEnvironmentOrder.")
+		}
+	} else if len(q.Order) == 0 {
+		return execErr(c, "computeEnvironmentOrder is required.")
+	}
+	for _, a := range q.TimeLimits {
+		m, _ := a.(map[string]any)
+		if t, _ := m["maxTimeSeconds"].(float64); t < 600 || t > 86400 {
+			return clientErr("Invalid job action wait time. Value must be in range: [600..86400]")
+		}
 	}
 	return nil
 }
@@ -512,7 +617,7 @@ func (s *Service) queue(c *core.Ctx, r string) (*Queue, error) {
 	if q := s.st.Queues[ref(c.Account, c.Region, "job-queue", r)]; q != nil && q.Status != "DELETING" {
 		return q, nil
 	}
-	return nil, clientErr("Job queue %s does not exist", r)
+	return nil, clientErr("%s does not exist.", c.ARN("batch", "job-queue/"+lastPart(r)))
 }
 
 func (s *Service) describeQueues(c *core.Ctx, in *struct {
@@ -522,7 +627,7 @@ func (s *Service) describeQueues(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return paged("jobQueues", pick(s.st.Queues, c, "job-queue", in.JobQueues), in.NextToken, in.MaxResults), nil
+	return paged("jobQueues", pick(s.st.Queues, c, "job-queue", in.JobQueues), in.NextToken, in.MaxResults)
 }
 
 func (s *Service) updateQueue(c *core.Ctx, in *struct {
@@ -530,6 +635,7 @@ func (s *Service) updateQueue(c *core.Ctx, in *struct {
 	State                    string
 	Priority                 *int
 	ComputeEnvironmentOrder  []Order
+	ServiceEnvironmentOrder  []SvcOrder
 	SchedulingPolicyArn      string
 	JobStateTimeLimitActions []any
 }) (any, error) {
@@ -547,13 +653,19 @@ func (s *Service) updateQueue(c *core.Ctx, in *struct {
 	if in.ComputeEnvironmentOrder != nil {
 		next.Order = in.ComputeEnvironmentOrder
 	}
+	if in.ServiceEnvironmentOrder != nil {
+		next.SvcOrder = in.ServiceEnvironmentOrder
+	}
 	if in.JobStateTimeLimitActions != nil {
 		next.TimeLimits = in.JobStateTimeLimitActions
+	}
+	if err := checkQueue(c, &next); err != nil {
+		return nil, err
 	}
 	if err := s.resolve(c, &next); err != nil {
 		return nil, err
 	}
-	next.Status = "UPDATING"
+	next.Status, next.StatusReason = "VALID", "JobQueue Healthy"
 	*q = next
 	return map[string]string{"jobQueueName": q.Name, "jobQueueArn": q.Arn}, nil
 }
@@ -563,12 +675,12 @@ func (s *Service) deleteQueue(c *core.Ctx, in *struct{ JobQueue string }) (any, 
 	defer s.mu.Unlock()
 	q, err := s.queue(c, in.JobQueue)
 	if err != nil {
-		return nil, err
+		return nil, nil // deleting what is gone succeeds
 	}
 	if q.State != "DISABLED" {
-		return nil, clientErr("Cannot delete job queue %s while it is ENABLED: disable it first", q.Name)
+		return nil, clientErr("Cannot delete an enabled job queue, set the state to DISABLED first.")
 	}
-	q.Status = "DELETING"
+	delete(s.st.Queues, prefix(c)+q.Name)
 	now := time.Now().UnixMilli()
 	for k, j := range s.st.Jobs {
 		if j.Queue == q.Arn {
@@ -582,47 +694,104 @@ func (s *Service) createPolicy(c *core.Ctx, p *Policy) (any, error) {
 	if err := validName("name", p.Name); err != nil {
 		return nil, err
 	}
+	if p.Fairshare != nil && p.QuotaShare != nil {
+		return nil, execErr(c, "A scheduling policy can have either fairsharePolicy or quotaSharePolicy, but not both.")
+	}
+	if err := checkPolicy(c, p.Fairshare, p.QuotaShare); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := prefix(c) + p.Name
 	if s.st.Policies[k] != nil {
-		return nil, clientErr("Object already exists")
+		return nil, core.Errorf(http.StatusConflict, "ClientException", "Object already exists")
+	}
+	if p.QuotaShare == nil {
+		p.Fairshare = fairshareDefaults(p.Fairshare)
+	}
+	if p.Tags == nil {
+		p.Tags = map[string]string{}
 	}
 	p.Arn = c.ARN("batch", "scheduling-policy/"+p.Name)
 	s.st.Policies[k] = p
 	return map[string]string{"name": p.Name, "arn": p.Arn}, nil
 }
 
+// checkPolicy validates the ranges of a fair share or quota share policy.
+func checkPolicy(c *core.Ctx, fair, quota map[string]any) error {
+	if r, ok := fair["computeReservation"].(float64); ok && (r < 0 || r > 99) {
+		return execErr(c, "Scheduling policy compute reservation must be within valid range [0, 99].")
+	}
+	if st, ok := quota["idleResourceAssignmentStrategy"].(string); quota != nil && (!ok || st != "FIFO") {
+		return execErr(c, "Idle resource assignment strategy must be one of [FIFO].")
+	}
+	return nil
+}
+
+// fairshareDefaults fills what Batch fills into a fair share policy.
+func fairshareDefaults(m map[string]any) map[string]any {
+	out := map[string]any{"shareDecaySeconds": 0, "computeReservation": 0, "shareDistribution": []any{}}
+	maps.Copy(out, m)
+	return out
+}
+
 func (s *Service) describePolicies(c *core.Ctx, in *struct{ Arns []string }) (any, error) {
+	if len(in.Arns) == 0 || len(in.Arns) > 100 {
+		return nil, execErr(c, "Number of scheduling policies should be between 1 and 100.")
+	}
+	for _, a := range in.Arns {
+		if _, _, _, res, ok := core.ParseARN(a); !ok || !strings.HasPrefix(res, "scheduling-policy/") {
+			return nil, execErr(c, "Only scheduling policy Arn is allowed.")
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return map[string]any{"schedulingPolicies": snap(pick(s.st.Policies, c, "scheduling-policy", in.Arns))}, nil
 }
 
 func (s *Service) listPolicies(c *core.Ctx, in *struct {
-	MaxResults int
+	MaxResults *int
 	NextToken  string
 }) (any, error) {
+	n := 0
+	if in.MaxResults != nil {
+		if n = *in.MaxResults; n < 1 || n > 100 {
+			return nil, execErr(c, "Max Results should be greater than 1 and less than 100.")
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	arns := []map[string]string{}
 	for _, p := range pick(s.st.Policies, c, "", nil) {
 		arns = append(arns, map[string]string{"arn": p.Arn})
 	}
-	return paged("schedulingPolicies", arns, in.NextToken, in.MaxResults), nil
+	return paged("schedulingPolicies", arns, in.NextToken, n)
 }
 
 func (s *Service) updatePolicy(c *core.Ctx, in *struct {
-	Arn             string
-	FairsharePolicy map[string]any
+	Arn              string
+	FairsharePolicy  map[string]any
+	QuotaSharePolicy map[string]any
 }) (any, error) {
+	if err := checkPolicy(c, in.FairsharePolicy, in.QuotaSharePolicy); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.st.Policies[ref(c.Account, c.Region, "scheduling-policy", in.Arn)]
 	if p == nil {
-		return nil, clientErr("Scheduling policy %s does not exist", in.Arn)
+		return nil, clientErr("%s does not exist.", in.Arn)
 	}
-	p.Fairshare = in.FairsharePolicy
+	switch {
+	case in.FairsharePolicy != nil && p.QuotaShare != nil:
+		return nil, clientErr("Cannot change scheduling policy type from quotaSharePolicy to fairsharePolicy. Create a new scheduling policy instead.")
+	case in.QuotaSharePolicy != nil && p.QuotaShare == nil:
+		return nil, clientErr("Cannot change scheduling policy type from fairsharePolicy to quotaSharePolicy. Create a new scheduling policy instead.")
+	case in.QuotaSharePolicy != nil:
+		p.QuotaShare = in.QuotaSharePolicy
+	case in.FairsharePolicy != nil:
+		p.Fairshare = fairshareDefaults(in.FairsharePolicy)
+	}
 	return nil, nil
 }
 
@@ -630,8 +799,14 @@ func (s *Service) deletePolicy(c *core.Ctx, in *struct{ Arn string }) (any, erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := ref(c.Account, c.Region, "scheduling-policy", in.Arn)
-	if s.st.Policies[k] == nil {
-		return nil, clientErr("Scheduling policy %s does not exist", in.Arn)
+	p := s.st.Policies[k]
+	if p == nil {
+		return nil, nil // deleting what is gone succeeds
+	}
+	for _, q := range s.st.Queues {
+		if q.Status != "DELETING" && q.Policy == p.Arn {
+			return nil, clientErr("Cannot delete, found existing JobQueue relationship")
+		}
 	}
 	delete(s.st.Policies, k)
 	return nil, nil
@@ -646,6 +821,9 @@ func (s *Service) registerDef(c *core.Ctx, d *Def) (any, error) {
 	if d.Type != "container" && d.Type != "multinode" {
 		return nil, clientErr("type must be container or multinode")
 	}
+	if err := checkDef(c, d); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := prefix(c) + d.Name + ":"
@@ -658,6 +836,128 @@ func (s *Service) registerDef(c *core.Ctx, d *Def) (any, error) {
 	d.Status, d.Arn = "ACTIVE", c.ARN("batch", "job-definition/"+d.Name+":"+strconv.Itoa(d.Revision))
 	s.st.Defs[p+strconv.Itoa(d.Revision)] = d
 	return map[string]any{"jobDefinitionName": d.Name, "jobDefinitionArn": d.Arn, "revision": d.Revision}, nil
+}
+
+var logDrivers = []string{"awslogs", "fluentd", "gelf", "json-file", "journald", "logentries", "syslog", "splunk"}
+
+// fargateSizes maps a Fargate vCPU value to its allowed memory (MiB): from, to, step.
+var fargateSizes = map[string][3]int{"0.25": {512, 2048, 512}, "0.5": {1024, 4096, 1024}, "1": {2048, 8192, 1024}, "2": {4096, 16384, 1024},
+	"4": {8192, 30720, 1024}, "8": {16384, 61440, 4096}, "16": {32768, 122880, 8192}}
+
+// checkDef validates a job definition's request, and drops the environment variables with an empty value as Batch does.
+func checkDef(c *core.Ctx, d *Def) error {
+	if n := len(d.Container) + len(d.Node) + len(d.Eks) + len(d.Ecs); n > 24*1024 {
+		return execErr(c, "JobDefinition size must be less than 24 KB, got %d KB.", n/1024)
+	}
+	if d.Retry != nil && (d.Retry.Attempts < 1 || d.Retry.Attempts > 10) {
+		return execErr(c, "RetryAttempts must be between 1 and 10.")
+	}
+	if d.Type == "multinode" {
+		var np struct {
+			NumNodes, MainNode  *int
+			NodeRangeProperties []struct {
+				TargetNodes string
+				Container   json.RawMessage
+			}
+		}
+		if d.Node == nil || json.Unmarshal(d.Node, &np) != nil {
+			return execErr(c, "Node properties of multinode job is required.")
+		}
+		for _, r := range np.NodeRangeProperties {
+			if len(r.Container) == 0 {
+				return execErr(c, "Must specify container for node range %s.", r.TargetNodes)
+			}
+		}
+		if np.NumNodes != nil && np.MainNode != nil && *np.MainNode >= *np.NumNodes {
+			return execErr(c, "Main node index is out of range, must be less than numNodes.")
+		}
+		return nil
+	}
+	if len(d.Container)+len(d.Eks)+len(d.Ecs) == 0 {
+		return execErr(c, "ECS ContainerProperties, ecsProperties, or eksProperties is required when using type container.")
+	}
+	if len(d.Container) == 0 {
+		return nil
+	}
+	var cp map[string]any
+	if json.Unmarshal(d.Container, &cp) != nil {
+		return clientErr("containerProperties is not valid")
+	}
+	if lc, _ := cp["logConfiguration"].(map[string]any); lc != nil {
+		if drv, _ := lc["logDriver"].(string); !slices.Contains(logDrivers, drv) {
+			return execErr(c, "Log driver is not valid: %s", drv)
+		}
+	}
+	if env, ok := cp["environment"].([]any); ok {
+		kept := []any{}
+		for _, e := range env {
+			if m, _ := e.(map[string]any); m["value"] != "" {
+				kept = append(kept, e)
+			}
+		}
+		cp["environment"] = kept
+	}
+	defer func() { // fill in what Batch fills in
+		if d.Parameters == nil {
+			d.Parameters = map[string]string{}
+		}
+		if d.Tags == nil {
+			d.Tags = map[string]string{}
+		}
+		d.Orchestration = "ECS"
+		if d.Eks != nil {
+			d.Orchestration = "EKS"
+		}
+		if cp == nil {
+			return
+		}
+		for _, k := range []string{"command", "volumes", "environment", "mountPoints", "ulimits", "secrets", "resourceRequirements"} {
+			if cp[k] == nil {
+				cp[k] = []any{}
+			}
+		}
+		if slices.Contains(d.Platform, "FARGATE") {
+			if nc, _ := cp["networkConfiguration"].(map[string]any); nc != nil && nc["interfaceConfigurations"] == nil {
+				nc["interfaceConfigurations"] = []any{}
+			}
+			if cp["fargatePlatformConfiguration"] == nil {
+				cp["fargatePlatformConfiguration"] = map[string]any{"platformVersion": "LATEST"}
+			}
+			for _, k := range []string{"vcpus", "memory"} {
+				if _, ok := cp[k]; !ok {
+					cp[k] = nil
+				}
+			}
+		}
+		d.Container, _ = json.Marshal(cp)
+	}()
+	if slices.Contains(d.Platform, "FARGATE") {
+		if cp["executionRoleArn"] == nil || cp["executionRoleArn"] == "" {
+			return execErr(c, "executionRoleArn is required for Fargate jobs.")
+		}
+		if cp["vcpus"] != nil || cp["memory"] != nil {
+			return execErr(c, "vcpus is not applicable for Fargate. Use resource requirements instead.")
+		}
+		var cpu, mem string
+		rr, _ := cp["resourceRequirements"].([]any)
+		for _, r := range rr {
+			m, _ := r.(map[string]any)
+			v, _ := m["value"].(string)
+			switch m["type"] {
+			case "VCPU":
+				cpu = v
+			case "MEMORY":
+				mem = v
+			}
+		}
+		if sz, ok := fargateSizes[cpu]; cpu != "" && mem != "" {
+			n, err := strconv.Atoi(mem)
+			if !ok || err != nil || n < sz[0] || n > sz[1] || (n-sz[0])%sz[2] != 0 {
+				return execErr(c, "Fargate resource requirements (%s vCPU, %s MiB) not valid.", cpu, mem)
+			}
+		}
+	}
+	return nil
 }
 
 // def finds a job definition by ARN or name:revision, or the latest ACTIVE
@@ -700,15 +1000,19 @@ func (s *Service) describeDefs(c *core.Ctx, in *struct {
 		}
 	}
 	slices.SortFunc(list, func(a, b *Def) int { return cmp.Or(strings.Compare(a.Name, b.Name), a.Revision-b.Revision) })
-	return paged("jobDefinitions", list, in.NextToken, in.MaxResults), nil
+	return paged("jobDefinitions", list, in.NextToken, in.MaxResults)
 }
 
 func (s *Service) deregisterDef(c *core.Ctx, in *struct{ JobDefinition string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	name, _, _ := strings.Cut(lastPart(in.JobDefinition), ":")
+	if !nameRE.MatchString(name) {
+		return nil, clientErr("Provided name %s is not supported pattern[a-zA-Z_0-9-]{1,128}", lastPart(in.JobDefinition))
+	}
 	d := s.def(c, in.JobDefinition)
 	if d == nil {
-		return nil, clientErr("Job definition %s does not exist", in.JobDefinition)
+		return nil, nil // deregistering what is gone succeeds
 	}
 	d.Status = "INACTIVE"
 	return nil, nil
@@ -730,24 +1034,44 @@ type submitInput struct {
 	PropagateTags              *bool
 	Timeout                    *Timeout
 	Tags                       map[string]string
+
+	ConsumableResourcePropertiesOverride json.RawMessage
 }
 
 func (s *Service) submitJob(c *core.Ctx, in *submitInput) (any, error) {
-	if err := validName("jobName", in.JobName); err != nil {
-		return nil, err
+	if in.JobName == "" || !nameRE.MatchString(in.JobName) {
+		return nil, execErr(c, "Job name should match valid pattern")
+	}
+	if in.JobQueue == "" {
+		return nil, execErr(c, "JobQueue must be provided")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	q, err := s.queue(c, in.JobQueue)
-	if err != nil {
-		return nil, err
+	d := s.def(c, in.JobDefinition)
+	switch {
+	case d == nil && strings.HasPrefix(in.JobDefinition, "arn:"), d == nil && strings.Contains(in.JobDefinition, ":"):
+		return nil, clientErr("JobDefinition %s not found.", c.ARN("batch", "job-definition/"+lastPart(in.JobDefinition)))
+	case d == nil:
+		return nil, clientErr("JobDefinition name %s does not exist or is not in ACTIVE status.", in.JobDefinition)
+	case d.Status != "ACTIVE":
+		return nil, clientErr("JobDefinition %s is not in ACTIVE status.", d.Arn)
+	}
+	q := s.st.Queues[ref(c.Account, c.Region, "job-queue", in.JobQueue)]
+	if q == nil || q.Status == "DELETING" {
+		return nil, clientErr("JobQueue %s not found.", in.JobQueue)
 	}
 	if q.State != "ENABLED" {
-		return nil, clientErr("Job queue %s is DISABLED and accepts no jobs", q.Name)
+		return nil, clientErr("JobQueue %s not ENABLED.", q.Arn)
 	}
-	d := s.def(c, in.JobDefinition)
-	if d == nil || d.Status != "ACTIVE" {
-		return nil, clientErr("Job definition %s does not exist or is INACTIVE", in.JobDefinition)
+	if in.Timeout != nil && in.Timeout.Seconds < 60 {
+		return nil, execErr(c, "AttemptDurationSeconds in Timeout must be at least 60 seconds.")
+	}
+	var use struct{ ConsumableResourceList []use }
+	json.Unmarshal(in.ConsumableResourcePropertiesOverride, &use)
+	for _, u := range use.ConsumableResourceList {
+		if s.consumable(c, u.Resource) == nil {
+			return nil, clientErr("Consumable resource %s does not exist.", c.ARN("batch", "consumable-resource/"+lastPart(u.Resource)))
+		}
 	}
 	size := 0
 	if in.ArrayProperties != nil {
@@ -778,6 +1102,10 @@ func (s *Service) submitJob(c *core.Ctx, in *submitInput) (any, error) {
 		j.PropagateTags = *in.PropagateTags
 	}
 	j.Arn = c.ARN("batch", "job/"+j.ID)
+	j.Consumables = in.ConsumableResourcePropertiesOverride
+	if len(in.DependsOn) > 0 { // a job that waits for others is PENDING at once
+		j.Status = "PENDING"
+	}
 	s.st.Jobs[prefix(c)+j.ID] = j
 	if size > 0 {
 		j.Array = &Array{Size: size}
@@ -799,6 +1127,10 @@ func (s *Service) submitJob(c *core.Ctx, in *submitInput) (any, error) {
 			default:
 				ch.DependsOn = append(ch.DependsOn, dep)
 			}
+		}
+		ch.Status = "SUBMITTED"
+		if len(ch.DependsOn) > 0 {
+			ch.Status = "PENDING"
 		}
 		s.st.Jobs[prefix(c)+ch.ID] = &ch
 	}
@@ -833,6 +1165,12 @@ func container(d *Def, o *Container, params map[string]string) *Container {
 }
 
 func (s *Service) describeJobs(c *core.Ctx, in *struct{ Jobs []string }) (any, error) {
+	if len(in.Jobs) == 0 {
+		return nil, execErr(c, "At least one JobId is required.")
+	}
+	if len(in.Jobs) > 100 {
+		return nil, execErr(c, "Maximum number of jobs supported is  100 .")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	list := []*Job{}
@@ -841,7 +1179,19 @@ func (s *Service) describeJobs(c *core.Ctx, in *struct{ Jobs []string }) (any, e
 			list = append(list, j)
 		}
 	}
-	return map[string]any{"jobs": snap(list)}, nil
+	var jobs []map[string]any // Batch always lists attempts and dependsOn
+	json.Unmarshal(snap(list), &jobs)
+	for _, j := range jobs {
+		for _, k := range []string{"attempts", "dependsOn"} {
+			if _, ok := j[k]; !ok {
+				j[k] = []any{}
+			}
+		}
+	}
+	if jobs == nil {
+		jobs = []map[string]any{}
+	}
+	return map[string]any{"jobs": jobs}, nil
 }
 
 type filter struct {
@@ -854,10 +1204,13 @@ func (s *Service) listJobs(c *core.Ctx, in *struct {
 	MaxResults                                                 int
 	Filters                                                    []filter
 }) (any, error) {
-	if in.JobQueue == "" && in.ArrayJobId == "" && in.MultiNodeJobId == "" {
-		return nil, clientErr("one of jobQueue, arrayJobId and multiNodeJobId is required")
+	if in.ArrayJobId != "" && in.MultiNodeJobId != "" {
+		return nil, execErr(c, "Array job id and multinode job id cannot both be set.")
 	}
-	status := cmp.Or(in.JobStatus, "RUNNING") // what Batch lists unless told otherwise or filtering
+	if in.JobQueue == "" && in.ArrayJobId == "" && in.MultiNodeJobId == "" {
+		return nil, execErr(c, "Job queue name is required.")
+	}
+	status := cmp.Or(strings.ToUpper(in.JobStatus), "RUNNING") // what Batch lists unless told otherwise or filtering
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	queue := ""
@@ -888,7 +1241,7 @@ func (s *Service) listJobs(c *core.Ctx, in *struct {
 			out[i].Array = &Array{Size: j.Array.Size, Index: j.Array.Index}
 		}
 	}
-	return paged("jobSummaryList", out, in.NextToken, in.MaxResults), nil
+	return paged("jobSummaryList", out, in.NextToken, in.MaxResults)
 }
 
 // matches applies ListJobs filters: JOB_NAME and JOB_DEFINITION (a trailing
@@ -909,6 +1262,8 @@ func matches(j *Job, filters []filter) bool {
 			ok = glob(v, j.Name)
 		case "JOB_DEFINITION":
 			ok = glob(v, j.Def) || glob(v, def) || glob(v, name)
+		case "JOB_STATUS":
+			ok = j.Status == v
 		case "BEFORE_CREATED_AT":
 			ok = j.Created < n
 		case "AFTER_CREATED_AT":
@@ -939,12 +1294,21 @@ func (s *Service) terminateJob(c *core.Ctx, in *struct{ JobId, Reason string }) 
 
 // stopJob halts a job and, for an array job, its children.
 func (s *Service) stopJob(c *core.Ctx, id, reason string, terminate bool) (any, error) {
+	if !jobIDRE.MatchString(id) {
+		return nil, clientErr("Provided name %s is not supported pattern[a-zA-Z_0-9-]{1,128}", id)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.stopLocked(c, id, reason, terminate)
+	return nil, nil
+}
+
+// stopLocked is stopJob with the lock held; a job that does not exist is ignored.
+func (s *Service) stopLocked(c *core.Ctx, id, reason string, terminate bool) {
 	k := ref(c.Account, c.Region, "job", id)
 	j := s.st.Jobs[k]
 	if j == nil {
-		return nil, clientErr("Job %s does not exist", id)
+		return
 	}
 	now := time.Now().UnixMilli()
 	s.halt(k, j, reason, terminate, now)
@@ -953,7 +1317,6 @@ func (s *Service) stopJob(c *core.Ctx, id, reason string, terminate bool) (any, 
 			s.halt(ck, s.st.Jobs[ck], reason, terminate, now)
 		}
 	}
-	return nil, nil
 }
 
 // halt fails a job that has not started (CancelJob), or with terminate
@@ -982,12 +1345,19 @@ func size(j *Job) int {
 	return j.Array.Size
 }
 
-func (s *Service) tag(arn string, add map[string]string, remove []string) (any, error) {
+func (s *Service) tag(op, arn string, add map[string]string, remove []string) (any, error) {
+	_, region, account, res, ok := core.ParseARN(arn)
+	kind, name, _ := strings.Cut(res, "/")
+	if !ok || name == "" {
+		return nil, badRequest("Invalid input resource arn: bad syntax")
+	}
+	if err := checkTags(add); err != nil {
+		return nil, err
+	}
+	pre := account + "/" + region + "/"
+	k := pre + name
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, region, account, res, _ := core.ParseARN(arn)
-	kind, name, _ := strings.Cut(res, "/")
-	k := account + "/" + region + "/" + name
 	var tags *map[string]string
 	switch kind {
 	case "compute-environment":
@@ -997,6 +1367,8 @@ func (s *Service) tag(arn string, add map[string]string, remove []string) (any, 
 	case "job-queue":
 		if v := s.st.Queues[k]; v != nil {
 			tags = &v.Tags
+		} else {
+			tags = tagsOf(s, kind, name, pre)
 		}
 	case "scheduling-policy":
 		if v := s.st.Policies[k]; v != nil {
@@ -1010,18 +1382,27 @@ func (s *Service) tag(arn string, add map[string]string, remove []string) (any, 
 		if v := s.st.Jobs[k]; v != nil {
 			tags = &v.Tags
 		}
+	default:
+		tags = tagsOf(s, kind, name, pre)
 	}
 	if tags == nil {
-		return nil, clientErr("Resource %s does not exist", arn)
+		return nil, core.Errorf(http.StatusNotFound, "NotFoundException", "Resource was not found")
 	}
-	if *tags == nil {
-		*tags = map[string]string{}
+	next := maps.Clone(*tags)
+	if next == nil {
+		next = map[string]string{}
 	}
-	maps.Copy(*tags, add)
+	maps.Copy(next, add)
 	for _, key := range remove {
-		delete(*tags, key)
+		delete(next, key)
 	}
-	return map[string]any{"tags": snap(*tags)}, nil
+	if len(next) > 50 {
+		return nil, badRequest("The resultant tag set must not have more than 50 user tags.")
+	}
+	if op != "ListTagsForResource" {
+		*tags = next
+	}
+	return map[string]any{"tags": snap(next)}, nil
 }
 
 // ---- the scheduler ----
@@ -1039,6 +1420,30 @@ func (s *Service) Tick(now time.Time) {
 			e.Status, e.StatusReason = "VALID", "ComputeEnvironment Healthy"
 		case "DELETING":
 			delete(s.st.Envs, k)
+		}
+	}
+	for k, e := range s.st.SvcEnvs {
+		switch e.Status {
+		case "CREATING", "UPDATING":
+			e.Status = "VALID"
+		case "DELETING":
+			delete(s.st.SvcEnvs, k)
+		}
+	}
+	for k, q := range s.st.Quotas {
+		switch q.Status {
+		case "CREATING", "UPDATING":
+			q.Status = "VALID"
+		case "DELETING":
+			delete(s.st.Quotas, k)
+		}
+	}
+	for _, j := range s.st.SvcJobs { // no SageMaker to run them on: they wait in RUNNABLE
+		switch j.Status {
+		case "SUBMITTED":
+			j.Status = "PENDING"
+		case "PENDING":
+			j.Status = "RUNNABLE"
 		}
 	}
 	for k, q := range s.st.Queues {

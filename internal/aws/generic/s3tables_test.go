@@ -169,3 +169,48 @@ func TestS3Tables(t *testing.T) {
 		t.Fatalf("bucket not found: %T %v", err, err)
 	}
 }
+
+// A rename keeps the version token, a stale token and a table with a bad column type are refused, record
+// expiration is refused on a customer table, and a Deny in the bucket policy refuses the call it names.
+func TestS3TablesRules(t *testing.T) {
+	srv := pogi.Start(t)
+	c := s3tables.NewFromConfig(awstest.Config(t, srv.URL))
+	ctx := context.Background()
+	b, err := c.CreateTableBucket(ctx, &s3tables.CreateTableBucketInput{Name: aws.String("rules")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.CreateNamespace(ctx, &s3tables.CreateNamespaceInput{TableBucketARN: b.Arn, Namespace: []string{"ns"}})
+	field := func(typ string) *types.TableMetadataMemberIceberg {
+		return &types.TableMetadataMemberIceberg{Value: types.IcebergMetadata{Schema: &types.IcebergSchema{Fields: []types.SchemaField{{Name: aws.String("a"), Type: aws.String(typ)}}}}}
+	}
+	if _, err := c.CreateTable(ctx, &s3tables.CreateTableInput{TableBucketARN: b.Arn, Namespace: aws.String("ns"), Name: aws.String("bad"), Format: types.OpenTableFormatIceberg, Metadata: field("str")}); err == nil || !strings.Contains(err.Error(), "The specified metadata is not valid") {
+		t.Fatalf("bad column type: %v", err)
+	}
+	tb, err := c.CreateTable(ctx, &s3tables.CreateTableInput{TableBucketARN: b.Arn, Namespace: aws.String("ns"), Name: aws.String("t1"), Format: types.OpenTableFormatIceberg, Metadata: field("string")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RenameTable(ctx, &s3tables.RenameTableInput{TableBucketARN: b.Arn, Namespace: aws.String("ns"), Name: aws.String("t1"), NewName: aws.String("t2"), VersionToken: aws.String("stale")}); err == nil || !strings.Contains(err.Error(), "Provided version token does not match") {
+		t.Fatalf("stale token: %v", err)
+	}
+	if _, err := c.RenameTable(ctx, &s3tables.RenameTableInput{TableBucketARN: b.Arn, Namespace: aws.String("ns"), Name: aws.String("t1"), NewName: aws.String("t2"), VersionToken: tb.VersionToken}); err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := c.GetTable(ctx, &s3tables.GetTableInput{TableArn: tb.TableARN}); aws.ToString(g.VersionToken) != aws.ToString(tb.VersionToken) || g.ModifiedBy == nil {
+		t.Fatalf("a rename must keep the token and set modifiedBy: %+v", g)
+	}
+	if _, err := c.GetTableRecordExpirationConfiguration(ctx, &s3tables.GetTableRecordExpirationConfigurationInput{TableArn: tb.TableARN}); err == nil || !strings.Contains(err.Error(), "MethodNotAllowedException") {
+		t.Fatalf("record expiration: %v", err)
+	}
+	deny := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:GetTable","Resource":"` + aws.ToString(tb.TableARN) + `"}]}`
+	if _, err := c.PutTableBucketPolicy(ctx, &s3tables.PutTableBucketPolicyInput{TableBucketARN: b.Arn, ResourcePolicy: aws.String(deny)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetTable(ctx, &s3tables.GetTableInput{TableArn: tb.TableARN}); err == nil || !strings.Contains(err.Error(), "explicit deny in a resource-based policy") {
+		t.Fatalf("deny: %v", err)
+	}
+	if _, err := c.PutTableBucketPolicy(ctx, &s3tables.PutTableBucketPolicyInput{TableBucketARN: b.Arn, ResourcePolicy: aws.String("{not json")}); err == nil {
+		t.Fatal("a malformed policy was accepted")
+	}
+}

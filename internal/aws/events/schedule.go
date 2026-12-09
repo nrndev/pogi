@@ -69,7 +69,10 @@ func parseRate(arg string) (Schedule, error) {
 // else on day-of-month (or its last day for "L").
 type cron struct {
 	min, hour, dom, month, dow, year []bool // indexed by value
-	lastDay                          bool
+	lastDay                          bool   // L in day-of-month
+	lastWeekday                      bool   // LW in day-of-month
+	nearest                          int    // nW in day-of-month: the weekday nearest day n
+	dowLast, dowNth, dowOf           int    // dow: nL is the last weekday n of the month; n#m the m-th weekday n
 }
 
 var (
@@ -77,8 +80,8 @@ var (
 	dayNames   = strings.Fields("SUN MON TUE WED THU FRI SAT")
 )
 
-// parseCron supports *, ?, numbers, names, ranges, lists, steps and L in
-// day-of-month; W and # are rejected.
+// parseCron supports *, ?, numbers, names, ranges (a range may wrap, as 20-2 does), lists, steps, and the
+// day specials L, LW and nW (day-of-month) and nL and n#m (day-of-week).
 func parseCron(arg string) (Schedule, error) {
 	f := strings.Fields(arg)
 	if len(f) != 6 {
@@ -96,15 +99,37 @@ func parseCron(arg string) (Schedule, error) {
 		set, err = parseField(s, lo, hi, names)
 		return set
 	}
-	c := &cron{lastDay: f[2] == "L"}
+	c := &cron{lastDay: f[2] == "L", lastWeekday: f[2] == "LW"}
 	c.min = field(f[0], 0, 59, nil)
 	c.hour = field(f[1], 0, 23, nil)
-	if f[2] != "?" && !c.lastDay {
+	if n, ok := strings.CutSuffix(f[2], "W"); ok && !c.lastWeekday {
+		if v, e := cronValue(n, 1, 31, nil); e == nil {
+			c.nearest = v
+		} else if err == nil {
+			err = e
+		}
+	} else if f[2] != "?" && !c.lastDay && !c.lastWeekday {
 		c.dom = field(f[2], 1, 31, nil)
 	}
 	c.month = field(f[3], 1, 12, monthNames)
-	if f[4] != "?" {
-		c.dow = field(f[4], 1, 7, dayNames)
+	switch d := f[4]; {
+	case d == "?":
+	case strings.HasSuffix(d, "L") && len(d) > 1:
+		c.dowOf, err = cronValue(strings.TrimSuffix(d, "L"), 1, 7, dayNames)
+		c.dowLast = c.dowOf
+	case strings.Contains(d, "#"):
+		day, nth, _ := strings.Cut(d, "#")
+		m, e := strconv.Atoi(nth)
+		if e != nil || m < 1 || m > 5 {
+			err = fmt.Errorf("invalid occurrence in %q", d)
+		}
+		var e2 error
+		if c.dowOf, e2 = cronValue(day, 1, 7, dayNames); err == nil {
+			err = e2
+		}
+		c.dowNth = m
+	default:
+		c.dow = field(d, 1, 7, dayNames)
 	}
 	c.year = field(f[5], 1970, 2199, nil)
 	if err != nil {
@@ -135,8 +160,14 @@ func parseField(s string, lo, hi int, names []string) ([]bool, error) {
 			b = a
 			switch {
 			case isRange:
-				if b, err = cronValue(to, lo, hi, names); err != nil || b < a {
+				if b, err = cronValue(to, lo, hi, names); err != nil {
 					return nil, fmt.Errorf("invalid range %q", span)
+				}
+				if b < a { // a wrapping range, such as hours 20-2
+					for v := a; v <= hi; v++ {
+						set[v] = true
+					}
+					a = lo
 				}
 			case hasStep:
 				b = hi
@@ -163,13 +194,42 @@ func cronValue(s string, lo, hi int, names []string) (int, error) {
 }
 
 func (c *cron) day(t time.Time) bool {
+	last := t.AddDate(0, 0, 1).Day() == 1
+	wd := int(t.Weekday()) + 1
 	switch {
 	case c.dow != nil:
-		return c.dow[int(t.Weekday())+1]
+		return c.dow[wd]
+	case c.dowLast != 0:
+		return wd == c.dowLast && t.AddDate(0, 0, 7).Month() != t.Month()
+	case c.dowNth != 0:
+		return wd == c.dowOf && (t.Day()-1)/7+1 == c.dowNth
 	case c.lastDay:
-		return t.AddDate(0, 0, 1).Day() == 1
+		return last
+	case c.lastWeekday:
+		return t.Day() == nearestWeekday(t, 32) // no month has a day 32: the last day, moved back to a weekday
+	case c.nearest != 0:
+		return t.Day() == nearestWeekday(t, c.nearest)
 	}
 	return c.dom[t.Day()]
+}
+
+// nearestWeekday is the day of t's month that is the weekday nearest day n, staying inside the month.
+func nearestWeekday(t time.Time, n int) int {
+	end := time.Date(t.Year(), t.Month()+1, 0, 0, 0, 0, 0, t.Location()).Day()
+	n = min(n, end)
+	switch time.Date(t.Year(), t.Month(), n, 0, 0, 0, 0, t.Location()).Weekday() {
+	case time.Saturday:
+		if n == 1 {
+			return 3
+		}
+		return n - 1
+	case time.Sunday:
+		if n == end {
+			return n - 2
+		}
+		return n + 1
+	}
+	return n
 }
 
 // Next skips whole years, months, days and hours that cannot match before

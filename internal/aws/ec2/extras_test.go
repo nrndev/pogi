@@ -287,8 +287,8 @@ func TestCreateAndDeregisterImage(t *testing.T) {
 	if got := engine.Called("rmi "); len(got) != 1 || got[0] != "rmi pogi-ami:"+*img.ImageId {
 		t.Fatalf("docker image calls = %v", got)
 	}
-	_, err = c.DeregisterImage(ctx, &ec2.DeregisterImageInput{ImageId: img.ImageId})
-	wantCode(t, err, "InvalidAMIID.NotFound")
+	_, err = c.DeregisterImage(ctx, &ec2.DeregisterImageInput{ImageId: img.ImageId}) // AWS says "no longer available" for an image that was deregistered
+	wantCode(t, err, "InvalidAMIID.Unavailable")
 	// a catalog image goes from this region only
 	must(c.DeregisterImage(ctx, &ec2.DeregisterImageInput{ImageId: aws.String(alpine)}))
 	_, err = c.DescribeImages(ctx, &ec2.DescribeImagesInput{ImageIds: []string{alpine}})

@@ -1,9 +1,12 @@
 package lambda
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -29,7 +32,8 @@ func (s *Service) target(c *core.Ctx, ref, qualifier string) (*target, error) {
 	f, q, err := s.function(c, ref)
 	if err != nil {
 		s.mu.Unlock()
-		return nil, err
+		name, _, region, account := splitName(ref) // AWS names the version it looked for
+		return nil, errNoFunction(core.ARN("lambda", cmp.Or(region, c.Region), cmp.Or(account, c.Account), "function:"+name) + ":" + cmp.Or(q, qualifier, "$LATEST"))
 	}
 	if q, err = qualify(q, qualifier); err != nil {
 		s.mu.Unlock()
@@ -43,7 +47,7 @@ func (s *Service) target(c *core.Ctx, ref, qualifier string) (*target, error) {
 	sp := &spec{name: f.Name, version: version, arn: f.arn(), account: f.Account, region: f.Region, runtime: cfg.Runtime,
 		handler: cfg.Handler, packageType: cfg.PackageType, image: cfg.ImageURI, imageConfig: cfg.ImageConfig, code: cfg.Code, codeDir: cfg.CodeDir,
 		codeSha: cfg.CodeSha256, env: cfg.Env, timeout: time.Duration(cfg.Timeout) * time.Second, memory: cfg.MemorySize,
-		role: cfg.Role}
+		role: cfg.Role, arch: orList(cfg.Architectures, []string{"x86_64"})[0]}
 	var vc struct{ SubnetIds []string }
 	json.Unmarshal(cfg.Vpc, &vc) // none or malformed: no VPC
 	sp.vpcSubnets = vc.SubnetIds
@@ -58,7 +62,7 @@ func (s *Service) target(c *core.Ctx, ref, qualifier string) (*target, error) {
 		}
 	}
 	t := &target{spec: sp, version: version, dlq: cfg.DeadLetterArn, retries: 2, functionID: key(f.Account, f.Region, f.Name)}
-	if ei := f.EventInvoke; ei != nil {
+	if ei := f.eventInvokes()[cmp.Or(q, "$LATEST")]; ei != nil {
 		if n, ok := ei["MaximumRetryAttempts"].(float64); ok {
 			t.retries = int(n)
 		}
@@ -85,7 +89,16 @@ func dest(cfg map[string]any, k string) string {
 // is not an HTTP request of its own (span) is a step of the flow.
 type origin struct {
 	trace, from string
+	reqID       string // the id of the Invoke call, when there was one (async records and the DLQ name it)
 	span        bool
+}
+
+// requestID is the Invoke call's id, or a fresh one for work that no Invoke started.
+func (o origin) requestID() string {
+	if o.reqID != "" {
+		return o.reqID
+	}
+	return core.UUID()
 }
 
 func (s *Service) run(t *target, payload []byte, clientCtx string, o origin) (outcome, error) {
@@ -116,7 +129,7 @@ func functionMessage(body []byte) string {
 func (s *Service) invoke(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
 	payload := core.Body(r)
 	if len(payload) > 6<<20 {
-		return core.Errorf(413, "RequestTooLargeException", "Request must be smaller than 6291456 bytes for the InvokeFunction operation")
+		return core.Errorf(413, "RequestEntityTooLargeException", "Request must be smaller than 6291456 bytes for the InvokeFunction operation")
 	}
 	if len(payload) == 0 {
 		payload = []byte("{}")
@@ -125,12 +138,18 @@ func (s *Service) invoke(w http.ResponseWriter, r *http.Request, c *core.Ctx) er
 	if err != nil {
 		return err
 	}
+	if err := badPayload(payload); err != nil {
+		return err
+	}
 	switch r.Header.Get("X-Amz-Invocation-Type") {
 	case "DryRun":
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	case "Event":
-		core.Go("lambda.runAsync", func() { s.runAsync(t, payload, origin{trace: c.Trace, span: true}) })
+		if len(payload) > 1<<20 {
+			return core.Errorf(413, "RequestEntityTooLargeException", "%d byte payload is too large for the Event invocation type (limit 1048576 bytes)", len(payload))
+		}
+		core.Go("lambda.runAsync", func() { s.runAsync(t, payload, origin{trace: c.Trace, reqID: c.RequestID, span: true}) })
 		w.Header().Set("x-amzn-RequestId", c.RequestID)
 		w.WriteHeader(http.StatusAccepted)
 		return nil
@@ -165,13 +184,97 @@ func (s *Service) invoke(w http.ResponseWriter, r *http.Request, c *core.Ctx) er
 	return nil
 }
 
+// badPayload refuses a payload that is not JSON, worded as AWS words it (the error of the Java JSON parser it uses).
+func badPayload(payload []byte) error {
+	var v any
+	err := json.Unmarshal(payload, &v)
+	if err == nil {
+		return nil
+	}
+	detail := "Unexpected end-of-input"
+	var se *json.SyntaxError
+	if errors.As(err, &se) && se.Offset > 0 && int(se.Offset) <= len(payload) {
+		at := int(se.Offset) - 1 // the byte it stopped at
+		isWord := func(b byte) bool {
+			return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
+		}
+		if isWord(payload[at]) {
+			for at > 0 && isWord(payload[at-1]) { // Go stops inside a bad word; the parser names the whole word
+				at--
+			}
+			end := at
+			for end < len(payload) && isWord(payload[end]) {
+				end++
+			}
+			detail = fmt.Sprintf("Unrecognized token '%s': was expecting (JSON String, Number, Array, Object or token 'null', 'true' or 'false')", payload[at:end])
+		} else {
+			c := payload[at]
+			detail = fmt.Sprintf("Unexpected character ('%c' (code %d)): expected a valid value (JSON String, Number, Array, Object or token 'null', 'true' or 'false')", c, c)
+		}
+		line, col := 1+bytes.Count(payload[:at], []byte("\n")), at-bytes.LastIndexByte(payload[:at], '\n')
+		detail += fmt.Sprintf("\n at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: %d, column: %d]", line, col)
+	}
+	return core.Errorf(400, "InvalidRequestContentException", "Could not parse request body into json: Could not parse payload into json: %s", detail)
+}
+
+// invokeStream is Invoke with the answer as an event stream: the function's response as one PayloadChunk, then
+// InvokeComplete (with the log tail, or the error). ponytail: the response is one chunk; a function does not
+// stream pieces yet.
+func (s *Service) invokeStream(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
+	payload := core.Body(r)
+	if len(payload) > 6<<20 {
+		return core.Errorf(413, "RequestEntityTooLargeException", "Request must be smaller than 6291456 bytes for the InvokeFunction operation")
+	}
+	if len(payload) == 0 {
+		payload = []byte("{}")
+	}
+	t, err := s.target(c, r.PathValue("name"), r.URL.Query().Get("Qualifier"))
+	if err != nil {
+		return err
+	}
+	if err := badPayload(payload); err != nil {
+		return err
+	}
+	clientCtx := ""
+	if cc := r.Header.Get("X-Amz-Client-Context"); cc != "" {
+		if b, err := base64.StdEncoding.DecodeString(cc); err == nil {
+			clientCtx = string(b)
+		}
+	}
+	out, err := s.run(t, payload, clientCtx, origin{trace: c.Trace})
+	if err != nil {
+		return err
+	}
+	done := map[string]any{}
+	if out.errType != "" {
+		done["ErrorCode"], done["ErrorDetails"] = out.errType, functionMessage(out.body)
+		c.ErrCode = "FunctionError"
+	}
+	if r.Header.Get("X-Amz-Log-Type") == "Tail" {
+		logs := out.logs
+		if len(logs) > 4096 {
+			logs = logs[len(logs)-4096:]
+		}
+		done["LogResult"] = base64.StdEncoding.EncodeToString([]byte(logs))
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/vnd.amazon.eventstream")
+	h.Set("X-Amz-Executed-Version", t.version)
+	h.Set("x-amzn-RequestId", c.RequestID)
+	w.WriteHeader(http.StatusOK)
+	w.Write(core.EventFrame("PayloadChunk", "application/octet-stream", out.body))
+	end, _ := json.Marshal(done)
+	w.Write(core.EventFrame("InvokeComplete", "application/json", end))
+	return nil
+}
+
 func (s *Service) invokeAsyncLegacy(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
 	t, err := s.target(c, r.PathValue("name"), "")
 	if err != nil {
 		return err
 	}
 	body := core.Body(r)
-	core.Go("lambda.runAsync", func() { s.runAsync(t, body, origin{trace: c.Trace, span: true}) })
+	core.Go("lambda.runAsync", func() { s.runAsync(t, body, origin{trace: c.Trace, reqID: c.RequestID, span: true}) })
 	core.RESTJSON(w, c, 202, map[string]int{"Status": 202})
 	return nil
 }
@@ -200,7 +303,7 @@ func (s *Service) runAsync(t *target, payload []byte, o origin) {
 		s.sendResult(t, o, t.onFailure, "RetriesExhausted", attempts, payload, out)
 	case t.dlq != "":
 		msg := &core.Message{Body: string(payload), Trace: o.trace, From: t.spec.arn, Attributes: map[string]core.MessageAttribute{
-			"RequestID":    {DataType: "String", StringValue: core.UUID()},
+			"RequestID":    {DataType: "String", StringValue: o.requestID()},
 			"ErrorCode":    {DataType: "String", StringValue: "200"},
 			"ErrorMessage": {DataType: "String", StringValue: string(out.body)},
 		}}
@@ -231,7 +334,7 @@ func (s *Service) sendResult(t *target, o origin, arn, condition string, attempt
 	}
 	rec, _ := json.Marshal(map[string]any{
 		"version": "1.0", "timestamp": time.Now().UTC().Format(core.ISO),
-		"requestContext": map[string]any{"requestId": core.UUID(), "functionArn": t.spec.arn + ":" + t.version,
+		"requestContext": map[string]any{"requestId": o.requestID(), "functionArn": t.spec.arn + ":" + t.version,
 			"condition": condition, "approximateInvokeCount": attempts},
 		"requestPayload": asJSON(payload), "responseContext": resp, "responsePayload": asJSON(out.body),
 	})

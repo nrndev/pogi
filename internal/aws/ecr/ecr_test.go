@@ -78,7 +78,7 @@ func TestRepositories(t *testing.T) {
 	if !errors.As(err, &noPolicy) {
 		t.Fatalf("want RepositoryPolicyNotFoundException, got %v", err)
 	}
-	must(c.SetRepositoryPolicy(ctx, &ecr.SetRepositoryPolicyInput{RepositoryName: name, PolicyText: aws.String(`{"Version":"2012-10-17","Statement":[]}`)}))
+	must(c.SetRepositoryPolicy(ctx, &ecr.SetRepositoryPolicyInput{RepositoryName: name, PolicyText: aws.String(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs-tasks.amazonaws.com"},"Action":["ecr:BatchGetImage"]}]}`)}))
 	must(c.DeleteRepositoryPolicy(ctx, &ecr.DeleteRepositoryPolicyInput{RepositoryName: name}))
 	roundTrip(t, hub)
 	if got := must(c.GetLifecyclePolicy(ctx, &ecr.GetLifecyclePolicyInput{RepositoryName: name})); *got.LifecyclePolicyText != *policy {
@@ -131,7 +131,7 @@ func TestImages(t *testing.T) {
 	upload(layer)
 	upload(config)
 	check := must(c.BatchCheckLayerAvailability(ctx, &ecr.BatchCheckLayerAvailabilityInput{RepositoryName: name, LayerDigests: []string{digest(layer), digest(config2)}}))
-	if len(check.Layers) != 1 || *check.Layers[0].LayerSize != 2500 || len(check.Failures) != 1 || check.Failures[0].FailureCode != types.LayerFailureCodeMissingLayerDigest {
+	if len(check.Layers) != 2 || *check.Layers[0].LayerSize != 2500 || check.Layers[1].LayerAvailability != types.LayerAvailabilityUnavailable || len(check.Failures) != 0 {
 		t.Fatalf("layer check = %+v", check)
 	}
 	put := func(tag string, m []byte) error {
@@ -152,7 +152,7 @@ func TestImages(t *testing.T) {
 	}
 
 	d := must(c.DescribeImages(ctx, &ecr.DescribeImagesInput{RepositoryName: name})).ImageDetails
-	if len(d) != 1 || *d[0].ImageDigest != digest(man) || *d[0].ImageSizeInBytes != 2500 || d[0].ImagePushedAt == nil || d[0].ImageTags[0] != "v1" ||
+	if len(d) != 1 || *d[0].ImageDigest != digest(man) || *d[0].ImageSizeInBytes != int64(2500+len(config)) || d[0].ImagePushedAt == nil || d[0].ImageTags[0] != "v1" ||
 		*d[0].ImageManifestMediaType != oci || d[0].ImageScanStatus.Status != types.ScanStatusComplete { // scanOnPush
 		t.Fatalf("images = %+v", d)
 	}

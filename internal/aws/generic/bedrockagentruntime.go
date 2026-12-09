@@ -27,7 +27,17 @@ func agentControl(c *Call) *Service {
 	return nil
 }
 
+// isSessionTagCall is a tag call whose resource ARN names a session: the runtime owns those, the
+// Agents service owns the tags of agents, flows and the rest.
+func isSessionTagCall(r *http.Request) bool {
+	return strings.HasPrefix(r.URL.Path, "/tags/") && strings.Contains(r.URL.Path, ":session/")
+}
+
 func init() {
+	routeVeto["bedrock-agent"] = func(r *http.Request, op string) bool { return isSessionTagCall(r) }
+	routeVeto["bedrock-agent-runtime"] = func(r *http.Request, op string) bool {
+		return strings.HasPrefix(r.URL.Path, "/tags/") && !isSessionTagCall(r)
+	}
 	Override("bedrock-agent-runtime", "InvokeAgent", func(c *Call) (map[string]any, error) {
 		ctl := agentControl(c)
 		agentID, aliasID, sid := str(c.In["agentId"]), str(c.In["agentAliasId"]), str(c.In["sessionId"])
@@ -36,14 +46,14 @@ func init() {
 			agent = ctl.Get(c.Account, c.Region, "Agent", agentID)
 		}
 		if agent == nil {
-			return nil, c.NotFound("Agent %s not found", agentID)
+			return nil, c.NotFound("Failed to retrieve resource because it doesn't exist. Retry the request with a different resource identifier.")
 		}
 		if ctl.Get(c.Account, c.Region, "AgentAlias", agentID+"/"+aliasID) == nil && aliasID != "TSTALIASID" {
-			return nil, c.NotFound("Agent alias %s not found", aliasID)
+			return nil, c.NotFound("Failed to retrieve resource because it doesn't exist. Retry the request with a different resource identifier.")
 		}
-		sess := c.Get("Session", agentID, aliasID, sid)
+		sess := c.Get("AgentSession", agentID, aliasID, sid)
 		if sess == nil {
-			sess = &Resource{Type: "Session", Key: agentID + "/" + aliasID + "/" + sid, Name: sid, Account: c.Account, Region: c.Region, Data: map[string]any{}}
+			sess = &Resource{Type: "AgentSession", Key: agentID + "/" + aliasID + "/" + sid, Name: sid, Account: c.Account, Region: c.Region, Data: map[string]any{}}
 		}
 		q := aimodel.Request{System: str(agent.Data["instruction"])}
 		for _, t := range asList(sess.Data["turns"]) {
@@ -72,8 +82,8 @@ func init() {
 
 	Override("bedrock-agent-runtime", "Retrieve", func(c *Call) (map[string]any, error) {
 		id := str(c.In["knowledgeBaseId"])
-		if ctl := agentControl(c); ctl == nil || ctl.Get(c.Account, c.Region, "KnowledgeBase", id) == nil {
-			return nil, c.NotFound("Knowledge base %s not found", id)
+		if err := kbCheck(c, id); err != nil {
+			return nil, err
 		}
 		n := int(aiNum(aiAmap(aiAmap(c.In["retrievalConfiguration"])["vectorSearchConfiguration"])["numberOfResults"]))
 		if n <= 0 {
@@ -87,8 +97,10 @@ func init() {
 		cfg := aiAmap(c.In["retrieveAndGenerateConfiguration"])
 		kb := aiAmap(cfg["knowledgeBaseConfiguration"])
 		id, model := str(kb["knowledgeBaseId"]), str(kb["modelArn"])
-		if ctl := agentControl(c); id != "" && (ctl == nil || ctl.Get(c.Account, c.Region, "KnowledgeBase", id) == nil) {
-			return nil, c.NotFound("Knowledge base %s not found", id)
+		if id != "" {
+			if err := kbCheck(c, id); err != nil {
+				return nil, err
+			}
 		}
 		var refs []any
 		var ctx []string

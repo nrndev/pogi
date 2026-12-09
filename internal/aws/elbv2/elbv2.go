@@ -8,13 +8,16 @@ package elbv2
 
 import (
 	"cmp"
+	_ "embed"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"maps"
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"regexp"
@@ -37,20 +40,22 @@ type Service struct {
 	st   state
 	open map[string]io.Closer // listener ARN → what serves its port on 127.0.0.1
 	rr   map[string]int       // round-robin position per target group
+	gone map[string]bool      // listeners deleted by DeleteListener (not saved)
 	stop func()
 }
 
 type state struct {
-	LBs       map[string]*loadBalancer     `json:"lbs"`
-	Listeners map[string]*listener         `json:"listeners"`
-	Rules     map[string]*rule             `json:"rules"` // default rules too
-	Groups    map[string]*targetGroup      `json:"groups"`
-	Tags      map[string]map[string]string `json:"tags"` // resource ARN → tags
+	LBs         map[string]*loadBalancer     `json:"lbs"`
+	Listeners   map[string]*listener         `json:"listeners"`
+	Rules       map[string]*rule             `json:"rules"` // default rules too
+	Groups      map[string]*targetGroup      `json:"groups"`
+	Tags        map[string]map[string]string `json:"tags"` // resource ARN → tags
+	TrustStores map[string]*trustStore       `json:"trustStores"`
 }
 
 func newState() state {
 	return state{LBs: map[string]*loadBalancer{}, Listeners: map[string]*listener{}, Rules: map[string]*rule{},
-		Groups: map[string]*targetGroup{}, Tags: map[string]map[string]string{}}
+		Groups: map[string]*targetGroup{}, Tags: map[string]map[string]string{}, TrustStores: map[string]*trustStore{}}
 }
 
 // ---- API shapes (stored as is; lowercase json and query:"-" fields are pogi's) ----
@@ -64,8 +69,8 @@ type loadBalancer struct {
 	SecurityGroups                                                    []string
 	CustomerOwnedIpv4Pool                                             string
 	EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic              string
-	Attrs                                                             map[string]string            `json:"attrs,omitempty" query:"-"`
-	Capacity                                                          *struct{ CapacityUnits int } `json:"capacity,omitempty" query:"-"`
+	EnablePrefixForIpv6SourceNat                                      string
+	Attrs                                                             map[string]string `json:"attrs,omitempty" query:"-"`
 	Pogi                                                              struct {
 		Ports map[int]int `json:"ports,omitempty"` // listener port → the port serving it on 127.0.0.1
 	} `json:"pogi" query:"-"`
@@ -73,7 +78,7 @@ type loadBalancer struct {
 
 type zone struct {
 	ZoneName, SubnetId    string
-	LoadBalancerAddresses []mapping
+	LoadBalancerAddresses []mapping `query:",empty"`
 }
 
 // mapping is a SubnetMapping in requests and a LoadBalancerAddress in responses.
@@ -104,15 +109,16 @@ type cert struct {
 
 type rule struct {
 	RuleArn, Priority string
-	Conditions        []condition
+	Conditions        []condition `query:",empty"`
 	Actions           []action
 	IsDefault         bool
-	Listener          string `json:"listener" query:"-"`
+	Transforms        []struct{} `query:",empty"` // pogi has none; ELB always writes the empty list
+	Listener          string     `json:"listener" query:"-"`
 }
 
 type action struct {
 	Type                string
-	Order               int
+	Order               *int
 	TargetGroupArn      string
 	ForwardConfig       *forward
 	RedirectConfig      *struct{ Protocol, Port, Host, Path, Query, StatusCode string }
@@ -159,6 +165,7 @@ type stickiness struct {
 type condition struct {
 	Field             string
 	Values            []string
+	RegexValues       []string
 	HostHeaderConfig  *values
 	PathPatternConfig *values
 	HttpHeaderConfig  *struct {
@@ -173,7 +180,10 @@ type condition struct {
 type values struct{ Values, RegexValues []string }
 
 // kv is a tag, an attribute or a query-string condition pair.
-type kv struct{ Key, Value string }
+type kv struct {
+	Key   string
+	Value string `query:",empty"` // AWS writes an empty value as <Value></Value>
+}
 
 type targetGroup struct {
 	TargetGroupArn, TargetGroupName, Protocol, ProtocolVersion string
@@ -184,7 +194,7 @@ type targetGroup struct {
 	HealthCheckIntervalSeconds, HealthCheckTimeoutSeconds      int
 	HealthyThresholdCount, UnhealthyThresholdCount             int
 	Matcher                                                    *struct{ HttpCode, GrpcCode string }
-	LoadBalancerArns                                           []string          // filled in by view
+	LoadBalancerArns                                           []string          `query:",empty"` // filled in by view
 	Targets                                                    []*target         `json:"targets,omitempty" query:"-"`
 	Attrs                                                      map[string]string `json:"attrs,omitempty" query:"-"`
 }
@@ -204,48 +214,62 @@ type target struct {
 
 // New creates the ELB v2 service.
 func New(hub *core.Hub) *Service {
-	s := &Service{hub: hub, st: newState(), open: map[string]io.Closer{}, rr: map[string]int{}}
+	s := &Service{hub: hub, st: newState(), open: map[string]io.Closer{}, rr: map[string]int{}, gone: map[string]bool{}}
 	s.rpc = &core.RPC{XMLNS: xmlns, Ops: map[string]core.Handler{
-		"CreateLoadBalancer":             core.H(s.createLoadBalancer),
-		"DescribeLoadBalancers":          core.H(s.describeLoadBalancers),
-		"DeleteLoadBalancer":             core.H(s.deleteLoadBalancer),
-		"SetSubnets":                     core.H(s.setSubnets),
-		"SetSecurityGroups":              core.H(s.setSecurityGroups),
-		"SetIpAddressType":               core.H(s.setIpAddressType),
-		"DescribeLoadBalancerAttributes": core.H(s.lbAttributes),
-		"ModifyLoadBalancerAttributes":   core.H(s.lbAttributes),
-		"DescribeCapacityReservation":    core.H(s.capacity),
-		"ModifyCapacityReservation":      core.H(s.capacity),
-		"CreateListener":                 core.H(s.createListener),
-		"DescribeListeners":              core.H(s.describeListeners),
-		"ModifyListener":                 core.H(s.modifyListener),
-		"DeleteListener":                 core.H(s.deleteListener),
-		"DescribeListenerAttributes":     core.H(s.listenerAttributes),
-		"ModifyListenerAttributes":       core.H(s.listenerAttributes),
-		"AddListenerCertificates":        core.H(s.addListenerCertificates),
-		"RemoveListenerCertificates":     core.H(s.removeListenerCertificates),
-		"DescribeListenerCertificates":   core.H(s.describeListenerCertificates),
-		"DescribeSSLPolicies":            core.H(s.describeSSLPolicies),
-		"CreateRule":                     core.H(s.createRule),
-		"DescribeRules":                  core.H(s.describeRules),
-		"ModifyRule":                     core.H(s.modifyRule),
-		"DeleteRule":                     core.H(s.deleteRule),
-		"SetRulePriorities":              core.H(s.setRulePriorities),
-		"CreateTargetGroup":              core.H(s.createTargetGroup),
-		"DescribeTargetGroups":           core.H(s.describeTargetGroups),
-		"ModifyTargetGroup":              core.H(s.modifyTargetGroup),
-		"DeleteTargetGroup":              core.H(s.deleteTargetGroup),
-		"DescribeTargetGroupAttributes":  core.H(s.tgAttributes),
-		"ModifyTargetGroupAttributes":    core.H(s.tgAttributes),
-		"RegisterTargets":                core.H(s.registerTargets),
-		"DeregisterTargets":              core.H(s.deregisterTargets),
-		"DescribeTargetHealth":           core.H(s.describeTargetHealth),
-		"AddTags":                        core.H(s.addTags),
-		"RemoveTags":                     core.H(s.removeTags),
-		"DescribeTags":                   core.H(s.describeTags),
-		"DescribeAccountLimits":          core.H(s.describeAccountLimits),
+		"CreateLoadBalancer":                core.H(s.createLoadBalancer),
+		"DescribeLoadBalancers":             core.H(s.describeLoadBalancers),
+		"CreateTrustStore":                  core.H(s.createTrustStore),
+		"ModifyTrustStore":                  core.H(s.modifyTrustStore),
+		"DeleteTrustStore":                  core.H(s.deleteTrustStore),
+		"DescribeTrustStores":               core.H(s.describeTrustStores),
+		"DescribeTrustStoreAssociations":    core.H(s.describeTrustStoreAssociations),
+		"DeleteSharedTrustStoreAssociation": core.H(s.deleteSharedTrustStoreAssociation),
+		"GetTrustStoreCaCertificatesBundle": core.H(s.getTrustStoreCaCertificatesBundle),
+		"AddTrustStoreRevocations":          core.H(s.addTrustStoreRevocations),
+		"RemoveTrustStoreRevocations":       core.H(s.removeTrustStoreRevocations),
+		"DescribeTrustStoreRevocations":     core.H(s.describeTrustStoreRevocations),
+		"GetTrustStoreRevocationContent":    core.H(s.getTrustStoreRevocationContent),
+		"GetResourcePolicy":                 core.H(s.getResourcePolicy),
+		"ModifyIpPools":                     core.H(s.modifyIpPools),
+		"DeleteLoadBalancer":                core.H(s.deleteLoadBalancer),
+		"SetSubnets":                        core.H(s.setSubnets),
+		"SetSecurityGroups":                 core.H(s.setSecurityGroups),
+		"SetIpAddressType":                  core.H(s.setIpAddressType),
+		"DescribeLoadBalancerAttributes":    core.H(s.lbAttributes),
+		"ModifyLoadBalancerAttributes":      core.H(s.lbAttributes),
+		"DescribeCapacityReservation":       core.H(s.capacity),
+		"ModifyCapacityReservation":         core.H(s.capacity),
+		"CreateListener":                    core.H(s.createListener),
+		"DescribeListeners":                 core.H(s.describeListeners),
+		"ModifyListener":                    core.H(s.modifyListener),
+		"DeleteListener":                    core.H(s.deleteListener),
+		"DescribeListenerAttributes":        core.H(s.listenerAttributes),
+		"ModifyListenerAttributes":          core.H(s.listenerAttributes),
+		"AddListenerCertificates":           core.H(s.addListenerCertificates),
+		"RemoveListenerCertificates":        core.H(s.removeListenerCertificates),
+		"DescribeListenerCertificates":      core.H(s.describeListenerCertificates),
+		"DescribeSSLPolicies":               core.H(s.describeSSLPolicies),
+		"CreateRule":                        core.H(s.createRule),
+		"DescribeRules":                     core.H(s.describeRules),
+		"ModifyRule":                        core.H(s.modifyRule),
+		"DeleteRule":                        core.H(s.deleteRule),
+		"SetRulePriorities":                 core.H(s.setRulePriorities),
+		"CreateTargetGroup":                 core.H(s.createTargetGroup),
+		"DescribeTargetGroups":              core.H(s.describeTargetGroups),
+		"ModifyTargetGroup":                 core.H(s.modifyTargetGroup),
+		"DeleteTargetGroup":                 core.H(s.deleteTargetGroup),
+		"DescribeTargetGroupAttributes":     core.H(s.tgAttributes),
+		"ModifyTargetGroupAttributes":       core.H(s.tgAttributes),
+		"RegisterTargets":                   core.H(s.registerTargets),
+		"DeregisterTargets":                 core.H(s.deregisterTargets),
+		"DescribeTargetHealth":              core.H(s.describeTargetHealth),
+		"AddTags":                           core.H(s.addTags),
+		"RemoveTags":                        core.H(s.removeTags),
+		"DescribeTags":                      core.H(s.describeTags),
+		"DescribeAccountLimits":             core.H(s.describeAccountLimits),
 	}}
 	s.stop = core.Every(time.Second, s.Tick)
+	hub.Mount(tsPath, http.HandlerFunc(s.serveTrustStore))
 	return s
 }
 
@@ -310,9 +334,46 @@ func mine(c *core.Ctx, arn string) bool {
 	return strings.HasPrefix(arn, c.ARN("elasticloadbalancing", ""))
 }
 
-// lookups; lock held.
+// arnShape is the number of "/" parts of each kind of ELB resource ARN.
+var arnShape = map[string]struct {
+	parts, name int
+	noun, field string
+}{
+	"loadbalancer":  {4, 2, "load balancer", "loadBalancerArn"},
+	"listener":      {5, 2, "listener", "listenerArn"},
+	"listener-rule": {6, 2, "rule", "ruleArn"},
+	"targetgroup":   {3, 1, "target group", "targetGroupArn"},
+}
+
+// arnOK reports whether arn is an ELB ARN of this kind, from the caller's region.
+func arnOK(c *core.Ctx, arn, kind string) bool {
+	svc, region, _, res, ok := core.ParseARN(arn)
+	parts := strings.Split(res, "/")
+	sh := arnShape[kind]
+	return ok && svc == "elasticloadbalancing" && region == c.Region && parts[0] == kind &&
+		len(parts) == sh.parts && len(parts[sh.name]) <= 32
+}
+
+// checkARN refuses an empty or malformed ARN the way ELB does; attr is the wording of the attribute calls.
+func checkARN(c *core.Ctx, arn, kind string, attr bool) error {
+	sh := arnShape[kind]
+	switch {
+	case arn == "":
+		return invalid("1 validation error detected: Value null at '%s' failed to satisfy constraint: Member must not be null", sh.field)
+	case arnOK(c, arn, kind):
+		return nil
+	case attr:
+		return invalid("'%s' must be in ARN format", arn)
+	}
+	return invalid("'%s' is not a valid %s ARN", arn, sh.noun)
+}
+
+// lookups; lock held. An empty or malformed ARN is a ValidationError; a missing resource is "X 'arn' not found".
 
 func (s *Service) lb(c *core.Ctx, arn string) (*loadBalancer, error) {
+	if err := checkARN(c, arn, "loadbalancer", false); err != nil {
+		return nil, err
+	}
 	if lb := s.st.LBs[arn]; lb != nil && mine(c, arn) {
 		return lb, nil
 	}
@@ -320,24 +381,51 @@ func (s *Service) lb(c *core.Ctx, arn string) (*loadBalancer, error) {
 }
 
 func (s *Service) listener(c *core.Ctx, arn string) (*listener, error) {
+	if err := checkARN(c, arn, "listener", false); err != nil {
+		return nil, err
+	}
 	if l := s.st.Listeners[arn]; l != nil && mine(c, arn) {
 		return l, nil
 	}
 	return nil, errf("ListenerNotFound", "Listener '%s' not found", arn)
 }
 
+// listeners is listener for the calls that name listeners in a list: ELB words their not-found error in the plural.
+func (s *Service) listeners(c *core.Ctx, arn string) (*listener, error) {
+	l, err := s.listener(c, arn)
+	if err != nil && core.AsError(err).Code == "ListenerNotFound" {
+		return nil, errf("ListenerNotFound", "One or more listeners not found")
+	}
+	return l, err
+}
+
 func (s *Service) rule(c *core.Ctx, arn string) (*rule, error) {
+	if err := checkARN(c, arn, "listener-rule", false); err != nil {
+		return nil, err
+	}
 	if ru := s.st.Rules[arn]; ru != nil && mine(c, arn) {
 		return ru, nil
 	}
 	return nil, errf("RuleNotFound", "Rule '%s' not found", arn)
 }
 
+// rules is rule for the calls that name rules in a list: the not-found error is in the plural.
+func (s *Service) rules(c *core.Ctx, arn string) (*rule, error) {
+	ru, err := s.rule(c, arn)
+	if err != nil && core.AsError(err).Code == "RuleNotFound" {
+		err = errf("RuleNotFound", "One or more rules not found")
+	}
+	return ru, err
+}
+
 func (s *Service) group(c *core.Ctx, arn string) (*targetGroup, error) {
+	if err := checkARN(c, arn, "targetgroup", false); err != nil {
+		return nil, err
+	}
 	if g := s.st.Groups[arn]; g != nil && mine(c, arn) {
 		return g, nil
 	}
-	return nil, errf("TargetGroupNotFound", "Target group '%s' not found", arn)
+	return nil, errf("TargetGroupNotFound", "Target groups '%s' not found", arn)
 }
 
 // views are copies for responses: they leave pogi's fields out, and stored
@@ -364,18 +452,31 @@ func (s *Service) groupView(g *targetGroup, used map[string][]string) targetGrou
 	return v
 }
 
-// page cuts a listing at marker (an offset) into pages of PageSize, at most 400.
-func page[T any](items []T, marker string, size int) ([]T, string) {
-	from, _ := strconv.Atoi(marker)
-	from = min(max(from, 0), len(items))
-	if size <= 0 || size > 400 {
-		size = 400
+// page cuts a listing at marker (an offset) into pages of PageSize (1 to 400, 400 when unset).
+func page[T any](items []T, marker string, size *int) ([]T, string, error) {
+	n := 400
+	if size != nil {
+		switch {
+		case *size < 1:
+			return nil, "", invalid("1 validation error detected: Value '%d' at 'pageSize' failed to satisfy constraint: Member must have value greater than or equal to 1", *size)
+		case *size > 400:
+			return nil, "", invalid("1 validation error detected: Value '%d' at 'pageSize' failed to satisfy constraint: Member must have value less than or equal to 400", *size)
+		}
+		n = *size
 	}
-	to, next := min(from+size, len(items)), ""
+	from := 0
+	if marker != "" {
+		var err error
+		if from, err = strconv.Atoi(marker); err != nil || from < 0 {
+			return nil, "", invalid("Invalid Marker Id: %s", marker)
+		}
+	}
+	from = min(from, len(items))
+	to, next := min(from+n, len(items)), ""
 	if to < len(items) {
-		next = strconv.Itoa(to)
+		next = fmt.Sprintf("%016d", to) // AWS markers are long opaque strings
 	}
-	return items[from:to], next
+	return items[from:to], next, nil
 }
 
 func or[T any](p *T, def T) T {
@@ -419,28 +520,62 @@ func zoneID(region, typ string) string {
 	return z[1]
 }
 
+// ec2 sends a Query call to pogi's EC2 and reads the answer into out; false when EC2 is not running or refuses.
+func (s *Service) ec2(c *core.Ctx, form url.Values, out any) bool {
+	form.Set("Version", "2016-11-15")
+	status, _, body := s.hub.Do(c.Account, c.Region, "ec2", http.MethodPost, "/",
+		http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, []byte(form.Encode()))
+	return status == http.StatusOK && xml.Unmarshal(body, out) == nil
+}
+
+// requestID is the id AWS puts in the text of errors it passes on from EC2.
+func requestID() string {
+	h := core.RandHex(16) // 32 hex digits
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+
+var sgRE = regexp.MustCompile(`^sg-[0-9a-f]{8}([0-9a-f]{9})?$`)
+
+// checkGroups refuses security groups that are malformed, or that EC2 does not have.
+func (s *Service) checkGroups(c *core.Ctx, ids []string) error {
+	form := url.Values{"Action": {"DescribeSecurityGroups"}, "Filter.1.Name": {"group-id"}}
+	for i, id := range ids {
+		if !sgRE.MatchString(id) {
+			return errf("InvalidSecurityGroup", "Invalid id: \"%s\" (Service: AmazonEC2; Status Code: 400; Error Code: InvalidGroupId.Malformed; Request ID: %s; Proxy: null)", id, requestID())
+		}
+		form.Set("Filter.1.Value."+strconv.Itoa(i+1), id)
+	}
+	var known struct {
+		Groups []struct {
+			ID string `xml:"groupId"`
+		} `xml:"securityGroupInfo>item"`
+	}
+	if len(ids) > 0 && s.ec2(c, form, &known) && len(known.Groups) < len(slices.Compact(slices.Sorted(slices.Values(ids)))) {
+		return errf("InvalidConfigurationRequest", "One or more security groups are invalid")
+	}
+	return nil
+}
+
 // zones describes the subnets of a load balancer and finds its VPC in pogi's
-// EC2; subnets EC2 does not know go to zones a, b, c. It refuses subnets of
-// two VPCs, two subnets in one zone, and an ALB in fewer than two zones.
-// ponytail: a load balancer with no subnets at all is still accepted.
-func (s *Service) zones(c *core.Ctx, typ string, ms []mapping) (vpc string, out []zone, err error) {
+// EC2. A subnet EC2 does not know is refused (when EC2 runs). It also refuses subnets of
+// two VPCs, two subnets in one zone, an ALB in fewer than two zones, an Elastic IP
+// EC2 does not have and a private address outside its subnet.
+func (s *Service) zones(c *core.Ctx, typ, scheme string, ms []mapping) (vpc string, out []zone, err error) {
 	var known struct {
 		Subnets []struct {
 			ID   string `xml:"subnetId"`
 			VPC  string `xml:"vpcId"`
 			Zone string `xml:"availabilityZone"`
+			CIDR string `xml:"cidrBlock"`
 		} `xml:"subnetSet>item"`
 	}
+	ec2 := false
 	if len(ms) > 0 {
-		form := url.Values{"Action": {"DescribeSubnets"}, "Version": {"2016-11-15"}}
+		form := url.Values{"Action": {"DescribeSubnets"}, "Filter.1.Name": {"subnet-id"}}
 		for i, m := range ms {
-			form.Set("SubnetId."+strconv.Itoa(i+1), m.SubnetId)
+			form.Set("Filter.1.Value."+strconv.Itoa(i+1), m.SubnetId)
 		}
-		status, _, body := s.hub.Do(c.Account, c.Region, "ec2", http.MethodPost, "/",
-			http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, []byte(form.Encode()))
-		if status == http.StatusOK {
-			xml.Unmarshal(body, &known)
-		}
+		ec2 = s.ec2(c, form, &known)
 	}
 	for i, m := range ms {
 		z := zone{ZoneName: c.Region + string(rune('a'+i%3)), SubnetId: m.SubnetId}
@@ -449,20 +584,37 @@ func (s *Service) zones(c *core.Ctx, typ string, ms []mapping) (vpc string, out 
 			if sn.ID == m.SubnetId {
 				found = true
 				if vpc != "" && vpc != sn.VPC {
-					return "", nil, invalid("Subnets %s and %s belong to different VPCs (%s and %s)", out[0].SubnetId, m.SubnetId, vpc, sn.VPC)
+					return "", nil, errf("InvalidConfigurationRequest", "All subnets must belong to the same VPC: '%s'", vpc)
 				}
 				z.ZoneName, vpc = sn.Zone, sn.VPC
+				if _, cidr, e := net.ParseCIDR(sn.CIDR); m.PrivateIPv4Address != "" && e == nil && !cidr.Contains(net.ParseIP(m.PrivateIPv4Address)) {
+					return "", nil, invalid("IPv4 address %s does not belong to the cidr block associated with the subnet", m.PrivateIPv4Address)
+				}
 			}
+		}
+		if ec2 && !found {
+			return "", nil, errf("SubnetNotFound", "InvalidSubnetID.NotFound")
 		}
 		if found && slices.ContainsFunc(out, func(o zone) bool { return o.ZoneName == z.ZoneName }) { // zones of unknown subnets are made up
 			return "", nil, errf("InvalidConfigurationRequest", "A load balancer cannot be attached to multiple subnets in the same Availability Zone")
+		}
+		if m.AllocationId != "" {
+			if scheme == "internal" {
+				return "", nil, errf("InvalidConfigurationRequest", "Elastic IPs are not supported for load balancers with scheme 'internal'")
+			}
+			var addrs struct {
+				Items []struct{} `xml:"addressesSet>item"`
+			}
+			if s.ec2(c, url.Values{"Action": {"DescribeAddresses"}, "Filter.1.Name": {"allocation-id"}, "Filter.1.Value.1": {m.AllocationId}}, &addrs) && len(addrs.Items) == 0 {
+				return "", nil, errf("AllocationIdNotFound", "The allocation ID '%s' does not exist (Service: AmazonEC2; Status Code: 400; Error Code: InvalidAllocationID.NotFound; Request ID: %s; Proxy: null)", m.AllocationId, requestID())
+			}
 		}
 		if m.AllocationId+m.PrivateIPv4Address+m.IPv6Address != "" {
 			z.LoadBalancerAddresses = []mapping{{AllocationId: m.AllocationId, PrivateIPv4Address: m.PrivateIPv4Address, IPv6Address: m.IPv6Address}}
 		}
 		out = append(out, z)
 	}
-	if typ == "application" && len(out) == 1 {
+	if typ == "application" && len(out) < 2 {
 		return "", nil, invalid("At least two subnets in two different Availability Zones must be specified")
 	}
 	return vpc, out, nil
@@ -477,13 +629,15 @@ func (s *Service) createLoadBalancer(c *core.Ctx, in *struct {
 	typ, scheme, ip := cmp.Or(in.Type, "application"), cmp.Or(in.Scheme, "internet-facing"), cmp.Or(in.IpAddressType, "ipv4")
 	switch {
 	case lbKinds[typ] == "":
-		return nil, invalid("Load balancer type '%s' must be one of 'application, network, gateway'", typ)
+		return nil, constraint(typ, "type", "Member must satisfy enum value set: [application, network, gateway]")
+	case in.Scheme != "" && scheme != "internet-facing" && scheme != "internal":
+		return nil, constraint(scheme, "scheme", "Member must satisfy enum value set: [internet-facing, internal]")
+	case !slices.Contains(ipTypes, ip):
+		return nil, constraint(ip, "ipAddressType", "Member must satisfy enum value set: [ipv4, dualstack, dualstack-without-public-ipv4]")
 	case !nameRE.MatchString(in.Name) || strings.HasPrefix(in.Name, "internal-"):
 		return nil, invalid("Load balancer name '%s' must have at most 32 alphanumeric characters or hyphens, must not begin or end with a hyphen, and must not begin with 'internal-'", in.Name)
-	case scheme != "internet-facing" && scheme != "internal":
-		return nil, invalid("Scheme '%s' must be one of 'internet-facing, internal'", scheme)
-	case !slices.Contains(ipTypes, ip):
-		return nil, invalid("IP address type '%s' must be one of 'ipv4, dualstack, dualstack-without-public-ipv4'", ip)
+	case typ == "gateway" && in.Scheme != "":
+		return nil, invalid("Scheme is not supported for Gateway Load Balancers.")
 	}
 	tags, err := tagMap(in.Tags)
 	if err != nil {
@@ -492,15 +646,32 @@ func (s *Service) createLoadBalancer(c *core.Ctx, in *struct {
 	for _, id := range in.Subnets {
 		in.SubnetMappings = append(in.SubnetMappings, mapping{SubnetId: id})
 	}
-	vpc, zones, err := s.zones(c, typ, in.SubnetMappings)
+	if err := s.checkGroups(c, in.SecurityGroups); err != nil {
+		return nil, err
+	}
+	vpc, zones, err := s.zones(c, typ, scheme, in.SubnetMappings)
 	if err != nil {
 		return nil, err
+	}
+	sgs := in.SecurityGroups
+	if len(sgs) == 0 && typ == "application" && vpc != "" { // an ALB gets its VPC's default security group
+		var r struct {
+			Groups []struct {
+				ID string `xml:"groupId"`
+			} `xml:"securityGroupInfo>item"`
+		}
+		if s.ec2(c, url.Values{"Action": {"DescribeSecurityGroups"}, "Filter.1.Name": {"vpc-id"}, "Filter.1.Value.1": {vpc},
+			"Filter.2.Name": {"group-name"}, "Filter.2.Value.1": {"default"}}, &r) && len(r.Groups) > 0 {
+			sgs = []string{r.Groups[0].ID}
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, lb := range s.st.LBs {
 		if mine(c, lb.LoadBalancerArn) && lb.LoadBalancerName == in.Name { // idempotent for the same settings
-			if lb.Type != typ || lb.Scheme != scheme {
+			if lb.Type != typ || lb.Scheme != scheme || !slices.Equal(subnetIDs(lb.AvailabilityZones), subnetIDs(zones)) ||
+				len(in.SecurityGroups) > 0 && !slices.Equal(slices.Sorted(slices.Values(lb.SecurityGroups)), slices.Sorted(slices.Values(in.SecurityGroups))) ||
+				!maps.Equal(tags, s.st.Tags[lb.LoadBalancerArn]) {
 				return nil, errf("DuplicateLoadBalancerName", "A load balancer with the same name '%s' exists, but with different settings", in.Name)
 			}
 			return map[string]any{"LoadBalancers": []loadBalancer{lb.view()}}, nil
@@ -513,8 +684,14 @@ func (s *Service) createLoadBalancer(c *core.Ctx, in *struct {
 	}
 	lb := &loadBalancer{LoadBalancerArn: c.ARN("elasticloadbalancing", "loadbalancer/"+lbKinds[typ]+"/"+in.Name+"/"+id),
 		LoadBalancerName: in.Name, DNSName: dns, CanonicalHostedZoneId: zoneID(c.Region, typ), CreatedTime: core.Time(time.Now().UTC()),
-		Scheme: scheme, Type: typ, IpAddressType: ip, VpcId: vpc, AvailabilityZones: zones, SecurityGroups: in.SecurityGroups,
+		Scheme: scheme, Type: typ, IpAddressType: ip, VpcId: vpc, AvailabilityZones: zones, SecurityGroups: sgs,
 		CustomerOwnedIpv4Pool: in.CustomerOwnedIpv4Pool, Attrs: map[string]string{}}
+	if typ != "gateway" {
+		lb.EnablePrefixForIpv6SourceNat = "off"
+	}
+	if typ == "gateway" {
+		lb.Scheme = "" // gateway load balancers have none
+	}
 	lb.State.Code = "active"
 	s.st.LBs[lb.LoadBalancerArn] = lb
 	s.st.Tags[lb.LoadBalancerArn] = tags
@@ -523,26 +700,61 @@ func (s *Service) createLoadBalancer(c *core.Ctx, in *struct {
 	return map[string]any{"LoadBalancers": []loadBalancer{v}}, nil
 }
 
+func subnetIDs(zs []zone) []string {
+	var out []string
+	for _, z := range zs {
+		out = append(out, z.SubnetId)
+	}
+	slices.Sort(out)
+	return out
+}
+
 func (s *Service) describeLoadBalancers(c *core.Ctx, in *struct {
 	LoadBalancerArns, Names []string
 	Marker                  string
-	PageSize                int
+	PageSize                *int
 }) (any, error) {
+	switch {
+	case len(in.Names) > 0 && len(in.LoadBalancerArns) > 0:
+		return nil, invalid("Load balancer names and load balancer ARNs cannot be specified at the same time")
+	case max(len(in.Names), len(in.LoadBalancerArns)) > 20:
+		return nil, invalid("Up to 20 load balancers can be described at a time, but %d were specified", max(len(in.Names), len(in.LoadBalancerArns)))
+	case len(in.Names)+len(in.LoadBalancerArns) > 0 && (in.Marker != "" || in.PageSize != nil):
+		return nil, invalid("Pagination is not supported when specifying load balancers")
+	}
+	for _, n := range in.Names {
+		if len(n) > 32 {
+			return nil, invalid("The load balancer name '%s' cannot be longer than '32' characters", n)
+		}
+	}
+	for _, arn := range in.LoadBalancerArns {
+		if err := checkARN(c, arn, "loadbalancer", false); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []loadBalancer
+	found := map[string]bool{}
 	for _, lb := range s.st.LBs {
 		if mine(c, lb.LoadBalancerArn) && (len(in.LoadBalancerArns)+len(in.Names) == 0 ||
 			slices.Contains(in.LoadBalancerArns, lb.LoadBalancerArn) || slices.Contains(in.Names, lb.LoadBalancerName)) {
 			out = append(out, lb.view())
+			found[lb.LoadBalancerName] = true
 		}
 	}
-	if len(out) < len(in.LoadBalancerArns)+len(in.Names) {
+	if missing := slices.DeleteFunc(slices.Clone(in.Names), func(n string) bool { return found[n] }); len(missing) > 0 {
+		return nil, errf("LoadBalancerNotFound", "Load balancers '[%s]' not found", strings.Join(missing, ", "))
+	}
+	if len(out) < len(in.LoadBalancerArns) {
 		return nil, errf("LoadBalancerNotFound", "One or more load balancers not found")
 	}
 	slices.SortFunc(out, func(a, b loadBalancer) int { return cmp.Compare(a.LoadBalancerName, b.LoadBalancerName) })
-	out, next := page(out, in.Marker, in.PageSize)
-	return map[string]any{"LoadBalancers": out, "NextMarker": next}, nil
+	out, next, err := page(out, in.Marker, in.PageSize)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"LoadBalancers": core.Listed[loadBalancer](out), "NextMarker": next}, nil
 }
 
 // deleteLoadBalancer takes its listeners and rules along; deleting a load
@@ -552,7 +764,10 @@ func (s *Service) deleteLoadBalancer(c *core.Ctx, in *struct{ LoadBalancerArn st
 	defer s.mu.Unlock()
 	lb, err := s.lb(c, in.LoadBalancerArn)
 	if err != nil {
-		return nil, nil
+		if core.AsError(err).Code == "LoadBalancerNotFound" {
+			return nil, nil
+		}
+		return nil, err
 	}
 	if lb.Attrs["deletion_protection.enabled"] == "true" {
 		return nil, errf("OperationNotPermitted", "Load balancer '%s' cannot be deleted because deletion protection is enabled", lb.LoadBalancerArn)
@@ -577,15 +792,15 @@ func (s *Service) setSubnets(c *core.Ctx, in *struct {
 	}
 	s.mu.Lock()
 	lb, err := s.lb(c, in.LoadBalancerArn)
-	var typ string
+	var typ, scheme string
 	if lb != nil {
-		typ = lb.Type
+		typ, scheme = lb.Type, lb.Scheme
 	}
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	vpc, zones, err := s.zones(c, typ, in.SubnetMappings)
+	vpc, zones, err := s.zones(c, typ, scheme, in.SubnetMappings)
 	if err != nil {
 		return nil, err
 	}
@@ -603,13 +818,29 @@ func (s *Service) setSecurityGroups(c *core.Ctx, in *struct {
 	SecurityGroups                                                        []string
 }) (any, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	lb, err := s.lb(c, in.LoadBalancerArn)
-	if err != nil {
+	var typ string
+	if lb != nil {
+		typ = lb.Type
+	}
+	s.mu.Unlock()
+	switch {
+	case in.EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic != "" && typ != "network": // AWS says this before it looks the load balancer up
+		return nil, errf("InvalidConfigurationRequest", "This security group setting for PrivateLink traffic is only available for Network Load Balancers with security groups")
+	case err != nil:
+		return nil, err
+	case typ == "gateway":
+		return nil, errf("InvalidConfigurationRequest", "Security groups are not supported for load balancers with type 'gateway'")
+	case typ == "application" && len(in.SecurityGroups) == 0:
+		return nil, invalid("A security group must be specified")
+	}
+	if err := s.checkGroups(c, in.SecurityGroups); err != nil {
 		return nil, err
 	}
-	if lb.Type == "gateway" {
-		return nil, errf("InvalidConfigurationRequest", "Security groups are not supported for load balancers with type 'gateway'")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if lb, err = s.lb(c, in.LoadBalancerArn); err != nil {
+		return nil, err
 	}
 	lb.SecurityGroups = in.SecurityGroups
 	lb.EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic = cmp.Or(in.EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic, lb.EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic)
@@ -621,32 +852,66 @@ func (s *Service) setIpAddressType(c *core.Ctx, in *struct{ LoadBalancerArn, IpA
 		return nil, invalid("IP address type '%s' must be one of 'ipv4, dualstack, dualstack-without-public-ipv4'", in.IpAddressType)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	lb, err := s.lb(c, in.LoadBalancerArn)
-	if err != nil {
+	var typ string
+	var subnets []string
+	if lb != nil {
+		typ = lb.Type
+		for _, z := range lb.AvailabilityZones {
+			subnets = append(subnets, z.SubnetId)
+		}
+	}
+	s.mu.Unlock()
+	switch {
+	case err != nil:
+		return nil, err
+	case typ != "application" && in.IpAddressType == "dualstack-without-public-ipv4":
+		return nil, errf("InvalidConfigurationRequest", "The specified IP address type is not supported on load balancers with type '%s'.", typ)
+	case in.IpAddressType != "ipv4" && len(subnets) > 0:
+		// Dual stack needs a subnet with an IPv6 block. pogi's EC2 has none, so when it knows the subnets, none qualifies.
+		form := url.Values{"Action": {"DescribeSubnets"}, "Filter.1.Name": {"subnet-id"}}
+		for i, id := range subnets {
+			form.Set("Filter.1.Value."+strconv.Itoa(i+1), id)
+		}
+		var known struct {
+			Subnets []struct {
+				IPv6 []struct{} `xml:"ipv6CidrBlockAssociationSet>item"`
+			} `xml:"subnetSet>item"`
+		}
+		if s.ec2(c, form, &known) && len(known.Subnets) > 0 && !slices.ContainsFunc(known.Subnets, func(sn struct {
+			IPv6 []struct{} `xml:"ipv6CidrBlockAssociationSet>item"`
+		}) bool {
+			return len(sn.IPv6) > 0
+		}) {
+			return nil, invalid("You must specify subnets with an associated IPv6 CIDR block.")
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if lb, err = s.lb(c, in.LoadBalancerArn); err != nil {
 		return nil, err
 	}
 	lb.IpAddressType = in.IpAddressType
 	return map[string]any{"IpAddressType": lb.IpAddressType}, nil
 }
 
-// capacity serves DescribeCapacityReservation and ModifyCapacityReservation.
-// ponytail: the minimum capacity is kept, not provisioned per zone.
+// capacity serves DescribeCapacityReservation and ModifyCapacityReservation. Like an AWS
+// account without the minimum-capacity entitlement (the default), it refuses to set a
+// minimum and has none to show; a reset of nothing succeeds.
 func (s *Service) capacity(c *core.Ctx, in *struct {
 	LoadBalancerArn             string
 	MinimumLoadBalancerCapacity *struct{ CapacityUnits int }
 	ResetCapacityReservation    bool
 }) (any, error) {
+	if in.MinimumLoadBalancerCapacity != nil {
+		return nil, errf("OperationNotPermitted", "This AWS account does not support configuring minimum load balancer capacity reservation. For more information, please contact AWS Support.")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	lb, err := s.lb(c, in.LoadBalancerArn)
-	if err != nil {
+	if _, err := s.lb(c, in.LoadBalancerArn); err != nil {
 		return nil, err
 	}
-	if in.MinimumLoadBalancerCapacity != nil || in.ResetCapacityReservation {
-		lb.Capacity = in.MinimumLoadBalancerCapacity
-	}
-	return map[string]any{"MinimumLoadBalancerCapacity": lb.Capacity}, nil
+	return map[string]any{"DecreaseRequestsRemaining": 2, "CapacityReservationState": core.Listed[struct{}](nil)}, nil
 }
 
 // ---- attributes: ELB's defaults per kind, overlaid with what was set ----
@@ -734,17 +999,51 @@ func attributes(defaults, set map[string]string) []kv {
 	return out
 }
 
-// setAttributes stores attributes whose keys any kind of the resource knows.
-// ponytail: a key of another kind (an NLB key on an ALB) is accepted.
-func setAttributes(set *map[string]string, kinds map[string]map[string]string, what string, in []kv) error {
+// attrRanges are the integer attributes and their inclusive bounds.
+var attrRanges = map[string][2]int{
+	"idle_timeout.timeout_seconds": {1, 4000}, "client_keep_alive.seconds": {60, 604800}, "tcp.idle_timeout.seconds": {60, 6000},
+	"deregistration_delay.timeout_seconds": {0, 3600}, "slow_start.duration_seconds": {30, 900},
+	"stickiness.lb_cookie.duration_seconds": {1, 604800}, "stickiness.app_cookie.duration_seconds": {1, 604800},
+}
+
+// setAttributes checks a batch of attributes and then stores it (nothing is stored if one is refused).
+// own holds the attributes this resource has; kinds all those of its kind of resource.
+func setAttributes(set *map[string]string, own map[string]string, kinds map[string]map[string]string, what, typ string, in []kv) error {
 	for _, a := range in {
 		known := false
 		for _, d := range kinds {
 			_, ok := d[a.Key]
 			known = known || ok
 		}
-		if !known {
+		_, mine := own[a.Key]
+		switch {
+		case !known:
 			return invalid("%s attribute key '%s' is not recognized", what, a.Key)
+		case !mine && what == "Load balancer" && typ == "application":
+			return errf("InvalidConfigurationRequest", "Load balancer attribute key '%s' is not supported on load balancers with type '%s'", a.Key, typ)
+		case !mine && what == "Load balancer":
+			return invalid("Load balancer attribute key '%s' is not recognized", a.Key)
+		case !mine && what == "Target group":
+			return errf("InvalidConfigurationRequest", "A target group with %s protocol does not support the attribute %s", typ, strings.Replace(a.Key, "lambda.multi_value_headers", "lambda.headers.multiple_values", 1)) // AWS names it differently here
+		case !mine:
+			return errf("InvalidConfigurationRequest", "The provided %s attribute is not supported", strings.ToLower(what))
+		}
+		if d := own[a.Key]; (d == "true" || d == "false") && a.Value != "true" && a.Value != "false" {
+			return invalid("The value of '%s' must be 'true' or 'false', but was '%s'", a.Key, a.Value)
+		}
+		if r, ok := attrRanges[a.Key]; ok {
+			n, err := strconv.Atoi(a.Value)
+			switch {
+			case err != nil:
+				return invalid("The value of '%s' must be a valid integer", a.Key)
+			case n < r[0] && a.Key == "idle_timeout.timeout_seconds":
+				return invalid("The value of '%s' cannot be less than %d characters", a.Key, r[0])
+			case n < r[0] && !(a.Key == "slow_start.duration_seconds" && n == 0) || n > r[1]:
+				return invalid("'%s' value '%s' must be between '%d-%d' inclusive", a.Key, a.Value, r[0], r[1])
+			}
+		}
+		if what == "Load balancer" && typ == "application" && a.Key == "load_balancing.cross_zone.enabled" && a.Value != "true" {
+			return invalid("The value for 'load_balancing.cross_zone.enabled' must always be 'true' for an Application Load Balancer")
 		}
 	}
 	if *set == nil {
@@ -761,15 +1060,45 @@ type attrsIn struct {
 	Attributes                                   []kv
 }
 
+// checkLogBucket: turning on access logs needs a bucket whose policy lets the log delivery
+// write to it, as in AWS. Only the attributes of this call are looked at.
+func (s *Service) checkLogBucket(c *core.Ctx, attrs []kv) error {
+	var on bool
+	var bucket string
+	for _, a := range attrs {
+		switch a.Key {
+		case "access_logs.s3.enabled":
+			on = a.Value == "true"
+		case "access_logs.s3.bucket":
+			bucket = a.Value
+		}
+	}
+	if !on || bucket == "" {
+		return nil
+	}
+	status, _, body := s.hub.Do(c.Account, c.Region, "s3", http.MethodGet, "/"+bucket+"?policy", nil, nil)
+	if status == http.StatusOK && strings.Contains(string(body), "s3:PutObject") &&
+		(strings.Contains(string(body), "elasticloadbalancing") || strings.Contains(string(body), "iam::")) {
+		return nil
+	}
+	return errf("InvalidConfigurationRequest", "Access Denied for bucket: %s. Please check S3bucket permission", bucket)
+}
+
 // lbAttributes serves DescribeLoadBalancerAttributes and ModifyLoadBalancerAttributes.
 func (s *Service) lbAttributes(c *core.Ctx, in *attrsIn) (any, error) {
+	if err := s.checkLogBucket(c, in.Attributes); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := checkARN(c, in.LoadBalancerArn, "loadbalancer", true); err != nil {
+		return nil, err
+	}
 	lb, err := s.lb(c, in.LoadBalancerArn)
 	if err != nil {
 		return nil, err
 	}
-	if err := setAttributes(&lb.Attrs, lbAttrs, "Load balancer", in.Attributes); err != nil {
+	if err := setAttributes(&lb.Attrs, lbAttrs[lb.Type], lbAttrs, "Load balancer", lb.Type, in.Attributes); err != nil {
 		return nil, err
 	}
 	return map[string]any{"Attributes": attributes(lbAttrs[lb.Type], lb.Attrs)}, nil
@@ -779,11 +1108,17 @@ func (s *Service) lbAttributes(c *core.Ctx, in *attrsIn) (any, error) {
 func (s *Service) tgAttributes(c *core.Ctx, in *attrsIn) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := checkARN(c, in.TargetGroupArn, "targetgroup", true); err != nil {
+		return nil, err
+	}
 	g, err := s.group(c, in.TargetGroupArn)
 	if err != nil {
 		return nil, err
 	}
-	if err := setAttributes(&g.Attrs, tgAttrs, "Target group", in.Attributes); err != nil {
+	if err := g.checkAttrs(in.Attributes); err != nil {
+		return nil, err
+	}
+	if err := setAttributes(&g.Attrs, g.defaults(), tgAttrs, "Target group", cmp.Or(g.Protocol, "Lambda"), in.Attributes); err != nil {
 		return nil, err
 	}
 	return map[string]any{"Attributes": attributes(g.defaults(), g.Attrs)}, nil
@@ -797,7 +1132,7 @@ func (s *Service) listenerAttributes(c *core.Ctx, in *attrsIn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := setAttributes(&l.Attrs, listenerAttrs, "Listener", in.Attributes); err != nil {
+	if err := setAttributes(&l.Attrs, listenerAttrs[l.Protocol], listenerAttrs, "Listener", l.Protocol, in.Attributes); err != nil {
 		return nil, err
 	}
 	return map[string]any{"Attributes": attributes(listenerAttrs[l.Protocol], l.Attrs)}, nil
@@ -818,6 +1153,44 @@ func (g *targetGroup) defaults() map[string]string {
 	return d
 }
 
+// checkAttrs refuses a batch that would leave anomaly mitigation on without the weighted random algorithm.
+func (g *targetGroup) checkAttrs(in []kv) error {
+	algo, anomaly, slow, sticky := g.attr("load_balancing.algorithm.type"), g.attr("load_balancing.algorithm.anomaly_mitigation"), g.attr("slow_start.duration_seconds"), g.attr("stickiness.enabled")
+	for _, a := range in {
+		switch a.Key {
+		case "stickiness.type":
+			layer7 := g.Protocol == "HTTP" || g.Protocol == "HTTPS"
+			switch {
+			case !slices.Contains([]string{"app_cookie", "lb_cookie", "source_ip"}, a.Value):
+				return invalid("'Stickiness type' must be one of [app_cookie, lb_cookie, source_ip]")
+			case layer7 == (a.Value == "source_ip"):
+				return errf("InvalidConfigurationRequest", "Stickiness type '%s' is not supported for target groups with the %s protocol", a.Value, g.Protocol)
+			}
+		case "stickiness.enabled":
+			sticky = a.Value
+		case "slow_start.duration_seconds":
+			slow = a.Value
+		case "load_balancing.algorithm.type":
+			if !slices.Contains([]string{"round_robin", "weighted_random", "least_outstanding_requests"}, a.Value) {
+				return invalid("'Load balancer algorithm' must be one of [round_robin, weighted_random, least_outstanding_requests]")
+			}
+			algo = a.Value
+		case "load_balancing.algorithm.anomaly_mitigation":
+			anomaly = a.Value
+		}
+	}
+	if n, _ := strconv.Atoi(slow); n > 0 && algo == "least_outstanding_requests" {
+		return errf("InvalidConfigurationRequest", "You cannot enable both slow start and least outstanding requests algorithm on a target group")
+	}
+	if sticky == "true" && algo == "weighted_random" {
+		return errf("InvalidConfigurationRequest", "You cannot have both stickiness and weighted random algorithm enabled on the same target group.")
+	}
+	if anomaly == "on" && algo != "weighted_random" {
+		return errf("InvalidConfigurationRequest", "You cannot enable both anomaly mitigation and least outstanding requests algorithm on a target group")
+	}
+	return nil
+}
+
 func (g *targetGroup) attr(key string) string { return cmp.Or(g.Attrs[key], g.defaults()[key]) }
 
 // ---- listeners ----
@@ -827,7 +1200,13 @@ func (g *targetGroup) attr(key string) string { return cmp.Or(g.Attrs[key], g.de
 func checkListener(lb *loadBalancer, l *listener) error {
 	switch lb.Type {
 	case "gateway":
-		l.Port, l.Protocol, l.SslPolicy, l.Certificates = nil, "", "", nil
+		switch {
+		case l.Port != nil:
+			return invalid("A port cannot be specified for gateway listeners")
+		case l.Protocol != "":
+			return invalid("A protocol cannot be specified for gateway listeners")
+		}
+		l.SslPolicy, l.Certificates = "", nil
 		return nil
 	case "application":
 		if l.Protocol != "HTTP" && l.Protocol != "HTTPS" {
@@ -845,11 +1224,17 @@ func checkListener(lb *loadBalancer, l *listener) error {
 		l.SslPolicy, l.Certificates = "", nil
 		return nil
 	}
+	if len(l.Certificates) > 1 {
+		return errf("TooManyCertificates", "Up to '1' certificate ARNs can be specified, but '%d' were specified", len(l.Certificates))
+	}
+	if l.Protocol == "HTTPS" && l.MutualAuthentication == nil {
+		l.MutualAuthentication = &mtls{Mode: "off"}
+	}
 	if len(l.Certificates) == 0 || l.Certificates[0].CertificateArn == "" {
 		return invalid("A certificate must be specified for %s listeners", l.Protocol)
 	}
 	l.SslPolicy = cmp.Or(l.SslPolicy, "ELBSecurityPolicy-2016-08")
-	if !strings.HasPrefix(l.SslPolicy, "ELBSecurityPolicy-") {
+	if !slices.ContainsFunc(sslPolicies, func(p sslPolicy) bool { return p.Name == l.SslPolicy }) {
 		return errf("SSLPolicyNotFound", "SSL policy '%s' not found", l.SslPolicy)
 	}
 	l.Certificates = []cert{{CertificateArn: l.Certificates[0].CertificateArn}}
@@ -868,8 +1253,8 @@ type listenerIn struct {
 
 // clash finds another listener of l's load balancer on l's port; lock held.
 func (s *Service) clash(l *listener) *listener {
-	for _, x := range s.st.Listeners {
-		if x.ListenerArn != l.ListenerArn && x.LoadBalancerArn == l.LoadBalancerArn && l.Port != nil && portOf(x) == *l.Port {
+	for _, x := range s.st.Listeners { // a gateway listener has no port, and a gateway load balancer has one listener
+		if x.ListenerArn != l.ListenerArn && x.LoadBalancerArn == l.LoadBalancerArn && (l.Port == nil || portOf(x) == *l.Port) {
 			return x
 		}
 	}
@@ -902,9 +1287,33 @@ func (s *Service) checkCerts(arns ...string) error {
 	return nil
 }
 
+// checkACM refuses a certificate ARN that ACM does not have, or that is no certificate ARN at all
+// (IAM ones are checked by checkCerts). It calls ACM, so the caller must not hold the lock.
+func (s *Service) checkACM(c *core.Ctx, certs []cert) error {
+	for _, ct := range certs {
+		svc, _, _, _, ok := core.ParseARN(ct.CertificateArn)
+		switch {
+		case ct.CertificateArn == "" || ok && svc == "iam":
+		case !ok || svc != "acm":
+			return errf("CertificateNotFound", "Certificate '%s' not found", ct.CertificateArn)
+		case s.hub.Service("acm") != nil:
+			if s.hub.Call(c.Account, c.Region, "CertificateManager", "DescribeCertificate", map[string]string{"CertificateArn": ct.CertificateArn}, nil) != nil {
+				return errf("CertificateNotFound", "Certificate '%s' not found", ct.CertificateArn)
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Service) createListener(c *core.Ctx, in *listenerIn) (any, error) {
 	tags, err := tagMap(in.Tags)
 	if err != nil {
+		return nil, err
+	}
+	if len(in.Certificates) > 1 {
+		return nil, errf("TooManyCertificates", "Up to '1' certificate ARNs can be specified, but '%d' were specified", len(in.Certificates))
+	}
+	if err := s.checkACM(c, in.Certificates); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -918,12 +1327,15 @@ func (s *Service) createListener(c *core.Ctx, in *listenerIn) (any, error) {
 	if err := checkListener(lb, l); err != nil {
 		return nil, err
 	}
+	if err := s.checkMTLS(c, l.MutualAuthentication); err != nil {
+		return nil, err
+	}
 	for _, ct := range l.Certificates {
 		if err := s.checkCerts(ct.CertificateArn); err != nil {
 			return nil, err
 		}
 	}
-	acts, err := s.actions(in.DefaultActions)
+	acts, err := s.actions(in.DefaultActions, l.Protocol)
 	if err != nil {
 		return nil, err
 	}
@@ -932,6 +1344,9 @@ func (s *Service) createListener(c *core.Ctx, in *listenerIn) (any, error) {
 			return nil, errf("DuplicateListener", "A listener already exists on this port for this load balancer '%s'", lb.LoadBalancerArn)
 		}
 		return map[string]any{"Listeners": []listener{s.listenerView(x)}}, nil
+	}
+	if len(s.listenersOf(lb.LoadBalancerArn)) >= 50 { // the limit listeners-per-*-load-balancer
+		return nil, errf("TooManyListeners", "The maximum number of listeners on load balancer '%s' has been reached", lb.LoadBalancerArn)
 	}
 	l.ListenerArn = strings.Replace(lb.LoadBalancerArn, ":loadbalancer/", ":listener/", 1) + "/" + core.RandHex(8)
 	l.Rule = strings.Replace(l.ListenerArn, ":listener/", ":listener-rule/", 1) + "/" + core.RandHex(8)
@@ -943,6 +1358,12 @@ func (s *Service) createListener(c *core.Ctx, in *listenerIn) (any, error) {
 }
 
 func (s *Service) modifyListener(c *core.Ctx, in *listenerIn) (any, error) {
+	if len(in.Certificates) > 1 {
+		return nil, errf("TooManyCertificates", "Up to '1' certificate ARNs can be specified, but '%d' were specified", len(in.Certificates))
+	}
+	if err := s.checkACM(c, in.Certificates); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	l, err := s.listener(c, in.ListenerArn)
@@ -962,6 +1383,9 @@ func (s *Service) modifyListener(c *core.Ctx, in *listenerIn) (any, error) {
 	if err := checkListener(s.st.LBs[l.LoadBalancerArn], &n); err != nil {
 		return nil, err
 	}
+	if err := s.checkMTLS(c, n.MutualAuthentication); err != nil {
+		return nil, err
+	}
 	for _, ct := range n.Certificates {
 		if err := s.checkCerts(ct.CertificateArn); err != nil {
 			return nil, err
@@ -971,7 +1395,7 @@ func (s *Service) modifyListener(c *core.Ctx, in *listenerIn) (any, error) {
 		return nil, errf("DuplicateListener", "A listener already exists on this port for this load balancer '%s'", l.LoadBalancerArn)
 	}
 	if in.DefaultActions != nil {
-		acts, err := s.actions(in.DefaultActions)
+		acts, err := s.actions(in.DefaultActions, n.Protocol)
 		if err != nil {
 			return nil, err
 		}
@@ -1006,9 +1430,13 @@ func (s *Service) deleteListener(c *core.Ctx, in *struct{ ListenerArn string }) 
 	defer s.mu.Unlock()
 	l, err := s.listener(c, in.ListenerArn)
 	if err != nil {
+		if s.gone[in.ListenerArn] && core.AsError(err).Code == "ListenerNotFound" {
+			return nil, nil // deleting a listener that was just deleted succeeds
+		}
 		return nil, err
 	}
 	s.dropListener(l)
+	s.gone[l.ListenerArn] = true
 	return nil, nil
 }
 
@@ -1030,7 +1458,7 @@ func (s *Service) describeListeners(c *core.Ctx, in *struct {
 	LoadBalancerArn string
 	ListenerArns    []string
 	Marker          string
-	PageSize        int
+	PageSize        *int
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1043,7 +1471,7 @@ func (s *Service) describeListeners(c *core.Ctx, in *struct {
 		ls = s.listenersOf(in.LoadBalancerArn)
 	case len(in.ListenerArns) > 0:
 		for _, arn := range in.ListenerArns {
-			l, err := s.listener(c, arn)
+			l, err := s.listeners(c, arn)
 			if err != nil {
 				return nil, err
 			}
@@ -1056,17 +1484,32 @@ func (s *Service) describeListeners(c *core.Ctx, in *struct {
 	for _, l := range ls {
 		out = append(out, s.listenerView(l))
 	}
-	out, next := page(out, in.Marker, in.PageSize)
-	return map[string]any{"Listeners": out, "NextMarker": next}, nil
+	out, next, err := page(out, in.Marker, in.PageSize)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"Listeners": core.Listed[listener](out), "NextMarker": next}, nil
 }
 
 type certsIn struct {
 	ListenerArn, Marker string
 	Certificates        []cert
-	PageSize            int
+	PageSize            *int
 }
 
 func (s *Service) addListenerCertificates(c *core.Ctx, in *certsIn) (any, error) {
+	if len(in.Certificates) > 1 {
+		return nil, invalid("Up to '1' certificate ARNs can be specified, but '%d' were specified", len(in.Certificates))
+	}
+	s.mu.Lock()
+	_, err := s.listener(c, in.ListenerArn)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkACM(c, in.Certificates); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	l, err := s.listener(c, in.ListenerArn)
@@ -1078,11 +1521,16 @@ func (s *Service) addListenerCertificates(c *core.Ctx, in *certsIn) (any, error)
 			return nil, err
 		}
 	}
+	var more []string
 	for _, ct := range in.Certificates {
 		if !slices.Contains(l.More, ct.CertificateArn) {
-			l.More = append(l.More, ct.CertificateArn)
+			more = append(more, ct.CertificateArn)
 		}
 	}
+	if len(l.More)+len(more) > 25 {
+		return nil, errf("TooManyCertificates", "The maximum number of certificates has been reached")
+	}
+	l.More = append(l.More, more...)
 	return map[string]any{"Certificates": certList(l.More, false)}, nil
 }
 
@@ -1092,6 +1540,11 @@ func (s *Service) removeListenerCertificates(c *core.Ctx, in *certsIn) (any, err
 	l, err := s.listener(c, in.ListenerArn)
 	if err != nil {
 		return nil, err
+	}
+	for _, ct := range in.Certificates {
+		if slices.ContainsFunc(l.Certificates, func(d cert) bool { return d.CertificateArn == ct.CertificateArn }) {
+			return nil, errf("OperationNotPermitted", "Default certificate cannot be removed")
+		}
 	}
 	var keep []string
 	for _, arn := range l.More {
@@ -1106,7 +1559,7 @@ func (s *Service) removeListenerCertificates(c *core.Ctx, in *certsIn) (any, err
 func (s *Service) describeListenerCertificates(c *core.Ctx, in *certsIn) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	l, err := s.listener(c, in.ListenerArn)
+	l, err := s.listeners(c, in.ListenerArn)
 	if err != nil {
 		return nil, err
 	}
@@ -1114,7 +1567,10 @@ func (s *Service) describeListenerCertificates(c *core.Ctx, in *certsIn) (any, e
 	for _, ct := range l.Certificates {
 		all = append(all, ct.CertificateArn)
 	}
-	out, next := page(append(certList(all, true), certList(l.More, false)...), in.Marker, in.PageSize)
+	out, next, err := page(append(certList(all, true), certList(l.More, false)...), in.Marker, in.PageSize)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{"Certificates": out, "NextMarker": next}, nil
 }
 
@@ -1138,25 +1594,17 @@ type cipher struct {
 	Priority int
 }
 
-// sslPolicies are some of ELB's security policies: name, protocols, ciphers.
-// ponytail: listeners accept any ELBSecurityPolicy-* name.
+// sslPolicies are ELB's security policies, one per line of sslpolicies.txt (name|protocols|ciphers|load balancer types).
+//
+//go:embed sslpolicies.txt
+var sslPolicyText string
+
 var sslPolicies = func() []sslPolicy {
 	var out []sslPolicy
-	for _, p := range [][3]string{
-		{"ELBSecurityPolicy-2016-08", "TLSv1 TLSv1.1 TLSv1.2", "ECDHE-ECDSA-AES128-GCM-SHA256 ECDHE-RSA-AES128-GCM-SHA256 " +
-			"ECDHE-ECDSA-AES128-SHA256 ECDHE-RSA-AES128-SHA256 ECDHE-ECDSA-AES128-SHA ECDHE-RSA-AES128-SHA ECDHE-ECDSA-AES256-GCM-SHA384 " +
-			"ECDHE-RSA-AES256-GCM-SHA384 ECDHE-ECDSA-AES256-SHA384 ECDHE-RSA-AES256-SHA384 ECDHE-RSA-AES256-SHA ECDHE-ECDSA-AES256-SHA " +
-			"AES128-GCM-SHA256 AES128-SHA256 AES128-SHA AES256-GCM-SHA384 AES256-SHA256 AES256-SHA"},
-		{"ELBSecurityPolicy-TLS13-1-2-2021-06", "TLSv1.2 TLSv1.3", "TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 " +
-			"TLS_CHACHA20_POLY1305_SHA256 ECDHE-ECDSA-AES128-GCM-SHA256 ECDHE-RSA-AES128-GCM-SHA256 ECDHE-ECDSA-AES128-SHA256 " +
-			"ECDHE-RSA-AES128-SHA256 ECDHE-ECDSA-AES256-GCM-SHA384 ECDHE-RSA-AES256-GCM-SHA384 ECDHE-ECDSA-AES256-SHA384 ECDHE-RSA-AES256-SHA384"},
-		{"ELBSecurityPolicy-TLS13-1-3-2021-06", "TLSv1.3", "TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256"},
-		{"ELBSecurityPolicy-TLS-1-2-2017-01", "TLSv1.2", "ECDHE-ECDSA-AES128-GCM-SHA256 ECDHE-RSA-AES128-GCM-SHA256 " +
-			"ECDHE-ECDSA-AES128-SHA256 ECDHE-RSA-AES128-SHA256 ECDHE-ECDSA-AES256-GCM-SHA384 ECDHE-RSA-AES256-GCM-SHA384 " +
-			"ECDHE-ECDSA-AES256-SHA384 ECDHE-RSA-AES256-SHA384 AES128-GCM-SHA256 AES128-SHA256 AES256-GCM-SHA384 AES256-SHA256"},
-	} {
-		sp := sslPolicy{Name: p[0], SslProtocols: strings.Fields(p[1]), SupportedLoadBalancerTypes: []string{"application", "network"}}
-		for i, c := range strings.Fields(p[2]) {
+	for _, line := range strings.Split(strings.TrimSpace(sslPolicyText), "\n") {
+		f := strings.Split(line, "|")
+		sp := sslPolicy{Name: f[0], SslProtocols: strings.Fields(f[1]), SupportedLoadBalancerTypes: strings.Fields(f[3])}
+		for i, c := range strings.Fields(f[2]) {
 			sp.Ciphers = append(sp.Ciphers, cipher{c, i + 1})
 		}
 		out = append(out, sp)
@@ -1167,7 +1615,7 @@ var sslPolicies = func() []sslPolicy {
 func (s *Service) describeSSLPolicies(c *core.Ctx, in *struct {
 	Names                    []string
 	LoadBalancerType, Marker string
-	PageSize                 int
+	PageSize                 *int
 }) (any, error) {
 	var out []sslPolicy
 	for _, p := range sslPolicies {
@@ -1178,22 +1626,55 @@ func (s *Service) describeSSLPolicies(c *core.Ctx, in *struct {
 	if len(out) < len(in.Names) {
 		return nil, errf("SSLPolicyNotFound", "One or more SSL policies not found")
 	}
-	out, next := page(out, in.Marker, in.PageSize)
+	out, next, err := page(out, in.Marker, in.PageSize)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{"SslPolicies": out, "NextMarker": next}, nil
 }
 
 // ---- actions and rules ----
 
-// actions validates actions and fills them in the way ELB echoes them: an
-// order each, a forward's target group both ways, a redirect's defaults; lock held.
-func (s *Service) actions(in []action) ([]action, error) {
+var (
+	contentTypes  = []string{"text/html", "application/json", "application/javascript", "text/css", "text/plain"}
+	routingTypes  = []string{"forward", "redirect", "fixed-response"}
+	redirectProto = regexp.MustCompile(`^(HTTPS?|#\{protocol\})$`)
+	pathChars     = regexp.MustCompile(`^[A-Za-z0-9_\-.$/~"'@:+&()!*?%=;,]+$`)
+	hostChars     = regexp.MustCompile(`^[A-Za-z0-9*?.-]+$`)
+	methodChars   = regexp.MustCompile(`^[A-Z_-]+$`)
+	headerChars   = regexp.MustCompile(`^[A-Za-z0-9_\-.$/~"'@:+&()!*?%=;,#]+$`)
+)
+
+// constraint is the ValidationError ELB gives for a request member that breaks its model.
+func constraint(value, member, what string) error {
+	return invalid("1 validation error detected: Value '%s' at '%s' failed to satisfy constraint: %s", value, member, what)
+}
+
+// compatible tells whether a listener of this protocol can forward to a target group of that one.
+func compatible(listener, group string) bool {
+	if group == "" { // a Lambda target group
+		return listener == "HTTP" || listener == "HTTPS"
+	}
+	ok := map[string]string{"HTTP": "HTTP HTTPS", "HTTPS": "HTTP HTTPS", "TCP": "TCP TCP_UDP", "UDP": "UDP TCP_UDP",
+		"TCP_UDP": "TCP_UDP", "TLS": "TCP TLS", "QUIC": "QUIC TCP_QUIC", "TCP_QUIC": "TCP_QUIC", "": "GENEVE"}
+	return slices.Contains(strings.Fields(ok[listener]), group)
+}
+
+// actions validates actions and fills them in the way ELB echoes them: a
+// forward's target group both ways, a redirect's defaults; lproto is the
+// protocol of the listener the actions belong to; lock held.
+func (s *Service) actions(in []action, lproto string) ([]action, error) {
 	if len(in) == 0 {
 		return nil, invalid("At least one action must be specified")
 	}
 	out := slices.Clone(in)
+	var routes []string
 	for i := range out {
 		a := &out[i]
-		a.Order = cmp.Or(a.Order, i+1)
+		member := "actions." + strconv.Itoa(i+1) + ".member."
+		if slices.Contains(routingTypes, a.Type) {
+			routes = append(routes, a.Type)
+		}
 		switch a.Type {
 		case "forward":
 			if a.ForwardConfig == nil {
@@ -1204,49 +1685,127 @@ func (s *Service) actions(in []action) ([]action, error) {
 			}
 			f := *a.ForwardConfig
 			f.TargetGroups = slices.Clone(f.TargetGroups)
+			if len(f.TargetGroups) > 5 {
+				return nil, invalid("You cannot specify more than 5 target groups per action")
+			}
+			var bad []string
 			for j := range f.TargetGroups {
 				t := &f.TargetGroups[j]
-				if s.st.Groups[t.TargetGroupArn] == nil {
+				g := s.st.Groups[t.TargetGroupArn]
+				if g == nil {
 					return nil, errf("TargetGroupNotFound", "Target group '%s' not found", t.TargetGroupArn)
 				}
+				if t.Weight != nil && (*t.Weight < 0 || *t.Weight > 999) {
+					return nil, invalid("The weight for the target group must be between 1 and 999, inclusive")
+				}
+				if lproto != "" && !compatible(lproto, g.Protocol) {
+					bad = append(bad, g.TargetGroupArn)
+				}
 				t.Weight = cmp.Or(t.Weight, new(1))
+			}
+			if len(bad) > 0 {
+				return nil, errf("IncompatibleProtocols", "The listener and the following target groups have incompatible protocols: %s", strings.Join(bad, ", "))
 			}
 			if len(f.TargetGroups) == 1 {
 				a.TargetGroupArn = f.TargetGroups[0].TargetGroupArn
 			}
+			if st := f.TargetGroupStickinessConfig; st != nil && st.Enabled && st.DurationSeconds == nil {
+				return nil, invalid("You must provide a duration when enabling target group stickiness")
+			}
 			f.TargetGroupStickinessConfig = cmp.Or(f.TargetGroupStickinessConfig, &stickiness{})
 			a.ForwardConfig = &f
 		case "redirect":
-			if a.RedirectConfig == nil || a.RedirectConfig.StatusCode != "HTTP_301" && a.RedirectConfig.StatusCode != "HTTP_302" {
+			if a.RedirectConfig == nil {
 				return nil, invalid("A redirect action needs a RedirectConfig with status code 'HTTP_301' or 'HTTP_302'")
 			}
 			r := *a.RedirectConfig
+			if r.StatusCode != "HTTP_301" && r.StatusCode != "HTTP_302" {
+				return nil, constraint(r.StatusCode, member+"redirectConfig.statusCode", "Member must satisfy enum value set: [HTTP_301, HTTP_302]")
+			}
+			if r.Protocol != "" && !redirectProto.MatchString(r.Protocol) {
+				return nil, constraint(r.Protocol, member+"redirectConfig.protocol", `Member must satisfy regular expression pattern: ^(HTTPS?|#\{protocol\})$`)
+			}
+			if n, err := strconv.Atoi(r.Port); r.Port != "" && r.Port != "#{port}" && (err != nil || n < 1 || n > 65535) {
+				return nil, errf("InvalidLoadBalancerAction", "The Port parameter must be either an integer between 1 and 65535 or '#{port}'.")
+			}
+			if r.Path != "" && (!strings.HasPrefix(r.Path, "/") || strings.Count(r.Path, "#{path}") > 1 || strings.Count(r.Path, "#{host}") > 1 || strings.Count(r.Path, "#{port}") > 1) {
+				return nil, errf("InvalidLoadBalancerAction", "The Path parameter must be a valid path, should start with a '/', and may contain up to one of each of these placeholders: '#{path}', '#{host}', '#{port}'.")
+			}
 			r.Protocol, r.Port, r.Host = cmp.Or(r.Protocol, "#{protocol}"), cmp.Or(r.Port, "#{port}"), cmp.Or(r.Host, "#{host}")
 			r.Path, r.Query = cmp.Or(r.Path, "/#{path}"), cmp.Or(r.Query, "#{query}")
+			switch {
+			case r.Protocol == "#{protocol}" && r.Port == "#{port}" && r.Host == "#{host}" && r.Path == "/#{path}" && r.Query == "#{query}":
+				return nil, errf("InvalidLoadBalancerAction", "The redirect configuration is not valid because it creates a loop.")
+			case lproto == "HTTPS" && r.Protocol == "HTTP":
+				return nil, errf("InvalidLoadBalancerAction", "You cannot redirect HTTPS to HTTP.")
+			}
 			a.RedirectConfig = &r
 		case "fixed-response":
-			if a.FixedResponseConfig == nil || !fixedCode.MatchString(a.FixedResponseConfig.StatusCode) {
+			f := a.FixedResponseConfig
+			if f == nil {
 				return nil, invalid("A fixed-response action needs a FixedResponseConfig with a 2XX, 4XX or 5XX status code")
 			}
+			if !fixedCode.MatchString(f.StatusCode) {
+				return nil, constraint(f.StatusCode, member+"fixedResponseConfig.statusCode", `Member must satisfy regular expression pattern: ^(2|4|5)\d\d$`)
+			}
+			if f.ContentType != "" && !slices.Contains(contentTypes, f.ContentType) {
+				return nil, errf("InvalidLoadBalancerAction", "The ContentType must be one of:'text/html', 'application/json', 'application/javascript', 'text/css', 'text/plain'.")
+			}
+			fc := *f
+			fc.ContentType = cmp.Or(fc.ContentType, "text/plain")
+			a.FixedResponseConfig = &fc
 		case "authenticate-oidc", "authenticate-cognito", "jwt-validation":
 		default:
 			return nil, invalid("Action type '%s' must be one of 'redirect, fixed-response, forward, authenticate-cognito, authenticate-oidc, jwt-validation'", a.Type)
 		}
 	}
-	slices.SortStableFunc(out, func(a, b action) int { return cmp.Compare(a.Order, b.Order) })
+	slices.SortStableFunc(out, func(a, b action) int { return cmp.Compare(or(a.Order, 0), or(b.Order, 0)) })
+	routes = nil
+	for _, a := range out {
+		if slices.Contains(routingTypes, a.Type) {
+			routes = append(routes, a.Type)
+		}
+	}
+	for _, t := range routingTypes {
+		if i := slices.Index(routes, t); i >= 0 && slices.Contains(routes[i+1:], t) {
+			return nil, errf("InvalidLoadBalancerAction", "You cannot specify multiple of the following action type: '%s'", t)
+		}
+	}
+	if len(routes) > 1 {
+		// AWS lists them with forward last
+		slices.SortFunc(routes, func(a, b string) int {
+			return slices.Index([]string{"redirect", "fixed-response", "forward"}, a) - slices.Index([]string{"redirect", "fixed-response", "forward"}, b)
+		})
+		return nil, errf("InvalidLoadBalancerAction", "Action types '%s' cannot be specified together", strings.Join(routes, ","))
+	}
 	return out, nil
 }
 
 // conditions validates rule conditions; path and host patterns are echoed
 // both in Values and in their config, as ELB does.
 func conditions(in []condition) ([]condition, error) {
-	if len(in) == 0 {
+	switch {
+	case in == nil:
+		return nil, invalid("1 validation error detected: Value null at 'conditions' failed to satisfy constraint: Member must not be null")
+	case len(in) == 0:
 		return nil, invalid("A rule must have at least one condition")
+	case len(in) > 5:
+		return nil, invalid("You can specify up to 5 conditions")
 	}
 	out := slices.Clone(in)
+	seen := map[string]bool{}
+	nvalues, wildcards := 0, 0
 	for i := range out {
 		c := &out[i]
 		var set bool
+		var vals []string
+		if len(c.Values) > 0 && c.Field != "path-pattern" && c.Field != "host-header" {
+			return nil, invalid("'Values' is not supported for a condition of type '%s'", c.Field)
+		}
+		if seen[c.Field] && c.Field != "http-header" && c.Field != "query-string" {
+			return nil, invalid("A rule can only have one '%s' condition", c.Field)
+		}
+		seen[c.Field] = true
 		switch c.Field {
 		case "path-pattern", "host-header":
 			cfg := &c.PathPatternConfig
@@ -1259,21 +1818,88 @@ func conditions(in []condition) ([]condition, error) {
 			if c.Values == nil {
 				c.Values = (*cfg).Values
 			}
+			if c.RegexValues == nil {
+				c.RegexValues = (*cfg).RegexValues
+			}
 			set = len((*cfg).Values)+len((*cfg).RegexValues) > 0
+			vals = (*cfg).Values
+			for _, v := range (*cfg).RegexValues {
+				if _, err := regexp.Compile(v); err != nil {
+					return nil, invalid("One or more provided condition regex values are not valid")
+				}
+			}
+			nvalues += len((*cfg).RegexValues)
 		case "http-header":
-			set = c.HttpHeaderConfig != nil && c.HttpHeaderConfig.HttpHeaderName != "" && len(c.HttpHeaderConfig.Values)+len(c.HttpHeaderConfig.RegexValues) > 0
+			h := c.HttpHeaderConfig
+			set = h != nil && h.HttpHeaderName != "" && len(h.Values)+len(h.RegexValues) > 0
+			if h != nil {
+				switch {
+				case len(h.HttpHeaderName) > 40:
+					return nil, invalid("Condition value for 'http-header' cannot contain more than 40 characters")
+				case strings.EqualFold(h.HttpHeaderName, "host"):
+					return nil, invalid("You cannot specify 'host' as an HTTP header name")
+				case h.HttpHeaderName != "" && !headerChars.MatchString(h.HttpHeaderName):
+					return nil, invalid("Condition value '%s' contains a character that is not valid", h.HttpHeaderName)
+				}
+				vals = h.Values
+				for _, v := range h.RegexValues {
+					if _, err := regexp.Compile(v); err != nil {
+						return nil, invalid("One or more provided condition regex values are not valid")
+					}
+				}
+				nvalues += len(h.RegexValues)
+			}
 		case "http-request-method":
 			set = c.HttpRequestMethodConfig != nil && len(c.HttpRequestMethodConfig.Values) > 0
+			if c.HttpRequestMethodConfig != nil {
+				vals = c.HttpRequestMethodConfig.Values
+			}
 		case "query-string":
 			set = c.QueryStringConfig != nil && len(c.QueryStringConfig.Values) > 0
+			if c.QueryStringConfig != nil {
+				nvalues += len(c.QueryStringConfig.Values)
+			}
 		case "source-ip":
 			set = c.SourceIpConfig != nil && len(c.SourceIpConfig.Values) > 0
+			if c.SourceIpConfig != nil {
+				for _, v := range c.SourceIpConfig.Values {
+					if _, _, err := net.ParseCIDR(v); err != nil {
+						return nil, invalid("The specified value '%s' is not a valid CIDR block", v)
+					}
+				}
+				nvalues += len(c.SourceIpConfig.Values)
+			}
 		default:
 			return nil, invalid("Condition field '%s' must be one of '[http-header, http-request-method, host-header, path-pattern, query-string, source-ip]'", c.Field)
 		}
 		if !set {
 			return nil, invalid("A '%s' condition must have values", c.Field)
 		}
+		for _, v := range vals {
+			bad := false
+			switch c.Field {
+			case "path-pattern":
+				bad = !pathChars.MatchString(v)
+			case "host-header":
+				bad = !hostChars.MatchString(v) || !strings.ContainsAny(v, ".*")
+			case "http-request-method":
+				bad = !methodChars.MatchString(v)
+			}
+			switch {
+			case len(v) > 128:
+				return nil, invalid("Condition value for '%s' cannot contain more than 128 characters", c.Field)
+			case bad:
+				return nil, invalid("Condition value '%s' contains a character that is not valid", v)
+			}
+			wildcards += strings.Count(v, "*") + strings.Count(v, "?")
+		}
+		nvalues += len(vals)
+	}
+	if nvalues > 5 {
+		return nil, invalid("A rule can only have '5' condition values and regex values")
+	}
+	if wildcards > 6 {
+		return nil, invalid("A rule can only have '6' condition wildcards")
 	}
 	return out, nil
 }
@@ -1306,9 +1932,20 @@ type ruleIn struct {
 	Tags                 []kv
 }
 
+// checkPriority refuses a rule priority outside 1 to 50000.
+func checkPriority(p int, member string) error {
+	switch {
+	case p < 1:
+		return constraint(strconv.Itoa(p), member, "Member must have value greater than or equal to 1")
+	case p > 50000:
+		return constraint(strconv.Itoa(p), member, "Member must have value less than or equal to 50000")
+	}
+	return nil
+}
+
 func (s *Service) createRule(c *core.Ctx, in *ruleIn) (any, error) {
-	if in.Priority < 1 || in.Priority > 50000 {
-		return nil, invalid("Priority '%d' must be between 1 and 50000", in.Priority)
+	if err := checkPriority(in.Priority, "priority"); err != nil {
+		return nil, err
 	}
 	tags, err := tagMap(in.Tags)
 	if err != nil {
@@ -1324,7 +1961,7 @@ func (s *Service) createRule(c *core.Ctx, in *ruleIn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	acts, err := s.actions(in.Actions)
+	acts, err := s.actions(in.Actions, l.Protocol)
 	if err != nil {
 		return nil, err
 	}
@@ -1345,33 +1982,39 @@ func (s *Service) describeRules(c *core.Ctx, in *struct {
 	ListenerArn string
 	RuleArns    []string
 	Marker      string
-	PageSize    int
+	PageSize    *int
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var rules []*rule
 	switch {
 	case in.ListenerArn != "":
-		if _, err := s.listener(c, in.ListenerArn); err != nil {
+		if _, err := s.listeners(c, in.ListenerArn); err != nil {
 			return nil, err
 		}
 		rules = s.rulesOf(in.ListenerArn)
 	case len(in.RuleArns) > 0:
 		for _, arn := range in.RuleArns {
-			ru, err := s.rule(c, arn)
+			ru, err := s.rules(c, arn)
 			if err != nil {
 				return nil, err
 			}
 			rules = append(rules, ru)
 		}
 	default:
-		return nil, invalid("You must specify either listener ARN or rule ARNs")
+		return nil, invalid("You must specify either listener rule ARNs or a listener ARN")
 	}
 	var out []rule
 	for _, ru := range rules {
 		out = append(out, *ru)
 	}
-	out, next := page(out, in.Marker, in.PageSize)
+	if in.ListenerArn == "" { // rules asked for by ARN are not paged
+		return map[string]any{"Rules": out}, nil
+	}
+	out, next, err := page(out, in.Marker, in.PageSize)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{"Rules": out, "NextMarker": next}, nil
 }
 
@@ -1384,17 +2027,17 @@ func (s *Service) modifyRule(c *core.Ctx, in *ruleIn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ru.IsDefault {
+		return nil, errf("OperationNotPermitted", "Default rule '%s' cannot be modified", ru.RuleArn)
+	}
 	n := *ru
 	if in.Conditions != nil {
-		if ru.IsDefault {
-			return nil, errf("OperationNotPermitted", "Conditions cannot be set on the default rule")
-		}
 		if n.Conditions, err = conditions(in.Conditions); err != nil {
 			return nil, err
 		}
 	}
 	if in.Actions != nil {
-		if n.Actions, err = s.actions(in.Actions); err != nil {
+		if n.Actions, err = s.actions(in.Actions, s.st.Listeners[ru.Listener].Protocol); err != nil {
 			return nil, err
 		}
 	}
@@ -1407,6 +2050,9 @@ func (s *Service) deleteRule(c *core.Ctx, in *ruleIn) (any, error) {
 	defer s.mu.Unlock()
 	ru, err := s.rule(c, in.RuleArn)
 	if err != nil {
+		if core.AsError(err).Code == "RuleNotFound" {
+			return nil, nil // DeleteRule is idempotent
+		}
 		return nil, err
 	}
 	if ru.IsDefault {
@@ -1426,32 +2072,51 @@ func (s *Service) setRulePriorities(c *core.Ctx, in *struct {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := map[*rule]string{}
-	for _, p := range in.RulePriorities {
-		ru, err := s.rule(c, p.RuleArn)
+	for i, p := range in.RulePriorities {
+		ru, err := s.rules(c, p.RuleArn)
 		switch {
 		case err != nil:
 			return nil, err
 		case ru.IsDefault:
-			return nil, errf("OperationNotPermitted", "Default rule '%s' cannot have its priority changed", ru.RuleArn)
-		case p.Priority < 1 || p.Priority > 50000:
-			return nil, invalid("Priority '%d' must be between 1 and 50000", p.Priority)
+			return nil, errf("OperationNotPermitted", "The priority of a default rule cannot be changed")
+		}
+		if err := checkPriority(p.Priority, "rulePriorities."+strconv.Itoa(i+1)+".member.priority"); err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(in.RulePriorities[:i], func(o struct {
+			RuleArn  string
+			Priority int
+		}) bool {
+			return o.Priority == p.Priority
+		}) {
+			return nil, invalid("Priority '%d' was provided multiple times", p.Priority)
 		}
 		next[ru] = strconv.Itoa(p.Priority)
 	}
 	for ru, p := range next { // a priority is in use when a rule keeps it, or moves to it too
 		for _, o := range s.st.Rules {
 			if o != ru && o.Listener == ru.Listener && !o.IsDefault && cmp.Or(next[o], o.Priority) == p {
-				return nil, errf("PriorityInUse", "Priority '%s' is currently in use", p)
+				return nil, errf("PriorityInUse", "One or more priorities not found")
 			}
 		}
 	}
-	var out []rule
-	for ru, p := range next {
-		ru.Priority = p
-		out = append(out, *ru)
+	type setRule struct { // SetRulePriorities answers without Transforms
+		RuleArn, Priority string
+		Conditions        []condition `query:",empty"`
+		Actions           []action
+		IsDefault         bool
 	}
-	slices.SortFunc(out, func(a, b rule) int { return cmp.Compare(priority(&a), priority(&b)) })
-	return map[string]any{"Rules": out}, nil
+	var out []*rule // in the order of the request
+	for _, p := range in.RulePriorities {
+		ru := s.st.Rules[p.RuleArn]
+		ru.Priority = next[ru]
+		out = append(out, ru)
+	}
+	var res []setRule
+	for _, ru := range out {
+		res = append(res, setRule{ru.RuleArn, ru.Priority, ru.Conditions, ru.Actions, ru.IsDefault})
+	}
+	return map[string]any{"Rules": res}, nil
 }
 
 // ---- target groups ----
@@ -1511,7 +2176,32 @@ func (g *targetGroup) health(in *groupIn, create bool) {
 // checkHealthPort refuses a HealthCheckPort that is not "traffic-port" or a port from 1 to 65535.
 func checkHealthPort(p string) error {
 	if n, err := strconv.Atoi(p); p != "" && p != "traffic-port" && (err != nil || n < 1 || n > 65535) {
-		return invalid("Health check port '%s' must be 'traffic-port' or an integer between 1 and 65535", p)
+		return invalid("Health check port '%s' must be within '1-65535' or 'traffic-port'", p)
+	}
+	return nil
+}
+
+var pathRE = regexp.MustCompile(`^/[\x21-\x7e]*$`)
+
+func layer7(p string) bool { return p == "HTTP" || p == "HTTPS" }
+
+// checkHealth refuses health check settings that ELB refuses; g has the settings applied.
+// old is the group before a modify, nil on create.
+func checkHealth(g targetGroup, in *groupIn, old *targetGroup) error {
+	hc := g.HealthCheckProtocol
+	switch {
+	case g.TargetType == "lambda" || !g.HealthCheckEnabled:
+		return nil
+	case layer7(g.Protocol) && !layer7(hc):
+		return invalid("Health check protocol '%s' must be one of 'HTTP, HTTPS'", hc)
+	case !layer7(hc) && in.HealthCheckPath != "":
+		return errf("InvalidConfigurationRequest", "Health check paths are not supported for %s health checks", hc)
+	case layer7(hc) && !pathRE.MatchString(g.HealthCheckPath):
+		return invalid("Health check path '%s' must begin with a '/' character and can only contain printable ASCII characters, without spaces", g.HealthCheckPath)
+	case old != nil && layer7(hc) && !layer7(old.HealthCheckProtocol) && in.Matcher == nil:
+		return invalid("Path and return code are required for layer 7 health checks.")
+	case g.HealthCheckIntervalSeconds < g.HealthCheckTimeoutSeconds: // an equal pair is accepted, whatever the message says
+		return invalid("Health check interval must be greater than the timeout.")
 	}
 	return nil
 }
@@ -1519,16 +2209,30 @@ func checkHealthPort(p string) error {
 func (s *Service) createTargetGroup(c *core.Ctx, in *groupIn) (any, error) {
 	typ := cmp.Or(in.TargetType, "instance")
 	switch {
+	case len(in.Name) > 32:
+		return nil, invalid("Target group name '%s' cannot be longer than '32' characters", in.Name)
 	case !nameRE.MatchString(in.Name):
 		return nil, invalid("Target group name '%s' must have at most 32 alphanumeric characters or hyphens, and must not begin or end with a hyphen", in.Name)
 	case !slices.Contains([]string{"instance", "ip", "lambda", "alb"}, typ):
-		return nil, invalid("Target type '%s' must be one of 'instance, ip, lambda, alb'", typ)
-	case typ == "lambda" && (in.Protocol != "" || in.Port != nil || in.VpcId != ""):
-		return nil, invalid("Protocol, port and VPC ID cannot be specified for target groups with target type 'lambda'")
-	case typ != "lambda" && (in.Protocol == "" || in.Port == nil || in.VpcId == ""):
-		return nil, invalid("A protocol, a port and a VPC ID must be specified for target groups with target type '%s'", typ)
+		return nil, constraint(typ, "targetType", "Member must satisfy enum value set: [lambda, ip, instance, alb]")
+	case typ == "lambda" && in.Protocol != "":
+		return nil, invalid("Protocol cannot be specified for target groups with target type 'lambda'")
+	case typ == "lambda" && in.Port != nil:
+		return nil, invalid("Port cannot be specified for target groups with target type 'lambda'")
+	case typ == "lambda" && in.VpcId != "":
+		return nil, invalid("VPC ID cannot be specified for target groups with target type 'lambda'")
+	case typ != "lambda" && in.Protocol == "":
+		return nil, invalid("A protocol must be specified")
+	case typ != "lambda" && in.VpcId == "":
+		return nil, invalid("A VPC ID must be specified")
+	case typ != "lambda" && in.Port == nil:
+		return nil, invalid("A port must be specified")
+	case typ == "alb" && (in.Protocol == "HTTP" || in.Protocol == "HTTPS"):
+		return nil, errf("InvalidConfigurationRequest", "Target type 'alb' is not supported for target groups with %s protocol", in.Protocol)
 	case in.Protocol != "" && !slices.Contains(protocols, in.Protocol):
 		return nil, invalid("Protocol '%s' must be one of '%s'", in.Protocol, strings.Join(protocols, ", "))
+	case in.ProtocolVersion != "" && in.Protocol != "HTTP" && in.Protocol != "HTTPS":
+		return nil, errf("InvalidConfigurationRequest", "You cannot specify the protocol version for a target group with the '%s' protocol", in.Protocol)
 	}
 	if err := checkHealthPort(in.HealthCheckPort); err != nil {
 		return nil, err
@@ -1539,15 +2243,20 @@ func (s *Service) createTargetGroup(c *core.Ctx, in *groupIn) (any, error) {
 	}
 	g := &targetGroup{TargetGroupName: in.Name, Protocol: in.Protocol, ProtocolVersion: in.ProtocolVersion, Port: in.Port,
 		VpcId: in.VpcId, TargetType: typ, IpAddressType: in.IpAddressType}
-	if typ != "lambda" {
-		g.IpAddressType = cmp.Or(g.IpAddressType, "ipv4")
-	}
+	g.IpAddressType = cmp.Or(g.IpAddressType, "ipv4")
 	g.health(in, true)
+	if err := checkHealth(*g, in, nil); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, x := range s.st.Groups {
 		if mine(c, x.TargetGroupArn) && x.TargetGroupName == in.Name { // idempotent for the same settings
-			if x.Protocol != g.Protocol || or(x.Port, 0) != or(g.Port, 0) || x.VpcId != g.VpcId || x.TargetType != g.TargetType {
+			if x.Protocol != g.Protocol || or(x.Port, 0) != or(g.Port, 0) || x.VpcId != g.VpcId || x.TargetType != g.TargetType ||
+				x.HealthCheckEnabled != g.HealthCheckEnabled || x.HealthCheckProtocol != g.HealthCheckProtocol || x.HealthCheckPort != g.HealthCheckPort ||
+				x.HealthCheckPath != g.HealthCheckPath || x.HealthCheckIntervalSeconds != g.HealthCheckIntervalSeconds ||
+				x.HealthCheckTimeoutSeconds != g.HealthCheckTimeoutSeconds || x.HealthyThresholdCount != g.HealthyThresholdCount ||
+				x.UnhealthyThresholdCount != g.UnhealthyThresholdCount || !reflect.DeepEqual(x.Matcher, g.Matcher) {
 				return nil, errf("DuplicateTargetGroupName", "A target group with the same name '%s' exists, but with different settings", in.Name)
 			}
 			return map[string]any{"TargetGroups": []targetGroup{s.groupView(x, s.usage())}}, nil
@@ -1582,8 +2291,30 @@ func (s *Service) usage() map[string][]string {
 func (s *Service) describeTargetGroups(c *core.Ctx, in *struct {
 	LoadBalancerArn, Marker string
 	TargetGroupArns, Names  []string
-	PageSize                int
+	PageSize                *int
 }) (any, error) {
+	given := 0
+	for _, set := range []bool{in.LoadBalancerArn != "", len(in.TargetGroupArns) > 0, len(in.Names) > 0} {
+		if set {
+			given++
+		}
+	}
+	switch {
+	case given > 1:
+		return nil, invalid("Target group names, target group ARNs, and a load balancer ARN cannot be specified at the same time")
+	case max(len(in.TargetGroupArns), len(in.Names)) > 20:
+		return nil, invalid("You cannot describe more than '20' target groups at a time")
+	}
+	if in.LoadBalancerArn != "" {
+		if err := checkARN(c, in.LoadBalancerArn, "loadbalancer", false); err != nil {
+			return nil, err
+		}
+	}
+	for _, arn := range in.TargetGroupArns {
+		if err := checkARN(c, arn, "targetgroup", false); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if in.LoadBalancerArn != "" {
@@ -1604,8 +2335,11 @@ func (s *Service) describeTargetGroups(c *core.Ctx, in *struct {
 		return nil, errf("TargetGroupNotFound", "One or more target groups not found")
 	}
 	slices.SortFunc(out, func(a, b targetGroup) int { return cmp.Compare(a.TargetGroupName, b.TargetGroupName) })
-	out, next := page(out, in.Marker, in.PageSize)
-	return map[string]any{"TargetGroups": out, "NextMarker": next}, nil
+	out, next, err := page(out, in.Marker, in.PageSize)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"TargetGroups": core.Listed[targetGroup](out), "NextMarker": next}, nil
 }
 
 func (s *Service) modifyTargetGroup(c *core.Ctx, in *groupIn) (any, error) {
@@ -1618,7 +2352,12 @@ func (s *Service) modifyTargetGroup(c *core.Ctx, in *groupIn) (any, error) {
 	if err := checkHealthPort(in.HealthCheckPort); err != nil {
 		return nil, err
 	}
-	g.health(in, false)
+	n := *g
+	n.health(in, false)
+	if err := checkHealth(n, in, g); err != nil {
+		return nil, err
+	}
+	*g = n
 	return map[string]any{"TargetGroups": []targetGroup{s.groupView(g, s.usage())}}, nil
 }
 
@@ -1628,7 +2367,10 @@ func (s *Service) deleteTargetGroup(c *core.Ctx, in *groupIn) (any, error) {
 	defer s.mu.Unlock()
 	g, err := s.group(c, in.TargetGroupArn)
 	if err != nil {
-		return nil, nil
+		if core.AsError(err).Code == "TargetGroupNotFound" {
+			return nil, nil
+		}
+		return nil, err
 	}
 	if len(s.usage()[g.TargetGroupArn]) > 0 {
 		return nil, errf("ResourceInUse", "Target group '%s' is currently in use by a listener or a rule", g.TargetGroupArn)
@@ -1639,12 +2381,99 @@ func (s *Service) deleteTargetGroup(c *core.Ctx, in *groupIn) (any, error) {
 	return nil, nil
 }
 
+type targetRef struct {
+	Id, AvailabilityZone string
+	Port                 *int
+}
+
 type targetsIn struct {
 	TargetGroupArn string
-	Targets        []struct {
-		Id, AvailabilityZone string
-		Port                 int
+	Include        []string
+	Targets        []targetRef
+}
+
+// noLambdaPort refuses a port on a target of a Lambda target group.
+func noLambdaPort(g *targetGroup, ts []targetRef) error {
+	if g.TargetType == "lambda" && slices.ContainsFunc(ts, func(t targetRef) bool { return t.Port != nil }) {
+		return invalid("Port cannot be specified for Lambda function targets")
 	}
+	return nil
+}
+
+var (
+	instanceRE = regexp.MustCompile(`^i-[0-9a-f]{8}([0-9a-f]{9})?$`)
+	rfc6598    = netip.MustParsePrefix("100.64.0.0/10")
+)
+
+// checkTargets refuses targets that do not fit the group's target type and returns each one's
+// zone ("all" when it has none). It asks EC2 (no lock held) about instances and subnets.
+func (s *Service) checkTargets(c *core.Ctx, g targetGroup, in *targetsIn) ([]string, error) {
+	if err := noLambdaPort(&g, in.Targets); err != nil {
+		return nil, err
+	}
+	var zones []string
+	var subnets struct {
+		Subnets []struct {
+			CIDR string `xml:"cidrBlock"`
+			Zone string `xml:"availabilityZone"`
+		} `xml:"subnetSet>item"`
+	}
+	if g.TargetType == "ip" && g.VpcId != "" {
+		s.ec2(c, url.Values{"Action": {"DescribeSubnets"}, "Filter.1.Name": {"vpc-id"}, "Filter.1.Value.1": {g.VpcId}}, &subnets)
+	}
+	for i, t := range in.Targets {
+		if t.Port != nil && (*t.Port < 1 || *t.Port > 65535) {
+			cons := "Member must have value greater than or equal to 1"
+			if *t.Port > 65535 {
+				cons = "Member must have value less than or equal to 65535"
+			}
+			return nil, constraint(strconv.Itoa(*t.Port), "targets."+strconv.Itoa(i+1)+".member.port", cons)
+		}
+		zone := t.AvailabilityZone
+		_, _, _, res, isARN := core.ParseARN(t.Id)
+		switch g.TargetType {
+		case "ip":
+			addr, err := netip.ParseAddr(t.Id)
+			if err != nil || !addr.Is4() {
+				return nil, invalid("The IP address '%s' is not a valid IPv4 address", t.Id)
+			}
+			inVPC := false
+			for _, sn := range subnets.Subnets {
+				if p, err := netip.ParsePrefix(sn.CIDR); err == nil && p.Contains(addr) {
+					inVPC, zone = true, cmp.Or(zone, sn.Zone)
+				}
+			}
+			// ponytail: loopback is allowed, unlike AWS, because targets of pogi run on 127.0.0.1
+			if !inVPC && !addr.IsPrivate() && !addr.IsLoopback() && !rfc6598.Contains(addr) {
+				return nil, invalid("The IP address '%s' is not allowed, as it must be an address from a VPC subnet, RFC1918, or RFC6598", t.Id)
+			}
+		case "instance":
+			if !strings.HasPrefix(t.Id, "i-") {
+				return nil, invalid("Instance ID '%s' is not valid", t.Id)
+			}
+			var r struct {
+				Zones []string `xml:"reservationSet>item>instancesSet>item>placement>availabilityZone"`
+			}
+			if s.ec2(c, url.Values{"Action": {"DescribeInstances"}, "Filter.1.Name": {"instance-id"}, "Filter.1.Value.1": {t.Id}}, &r) {
+				if len(r.Zones) == 0 {
+					return nil, invalid("The following targets are not valid instances: '%s'", t.Id)
+				}
+				zone = cmp.Or(zone, r.Zones[0])
+			}
+		case "lambda":
+			if !strings.HasPrefix(res, "function:") {
+				return nil, invalid("Invalid Lambda function ARN")
+			}
+			zone = "all"
+		case "alb":
+			if !isARN {
+				return nil, invalid("Target '%s' is not a valid load balancer ARN", t.Id)
+			}
+			zone = "all"
+		}
+		zones = append(zones, cmp.Or(zone, "all"))
+	}
+	return zones, nil
 }
 
 // find returns the registered target id:port; lock held.
@@ -1666,38 +2495,50 @@ func (t *target) set(state, reason, desc string) {
 
 func (s *Service) registerTargets(c *core.Ctx, in *targetsIn) (any, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	g, err := s.group(c, in.TargetGroupArn)
+	var snap targetGroup
+	if err == nil {
+		snap = *g
+	}
+	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
 	if len(in.Targets) == 0 {
-		return nil, invalid("You must specify at least one target")
+		return nil, invalid("1 validation error detected: Value null at 'targets' failed to satisfy constraint: Member must not be null")
 	}
-	for _, t := range in.Targets {
-		_, _, _, res, isARN := core.ParseARN(t.Id)
-		switch {
-		case g.TargetType == "ip" && net.ParseIP(t.Id) == nil:
-			return nil, invalid("The IP address '%s' is not a valid IPv4 address", t.Id)
-		case g.TargetType == "instance" && !strings.HasPrefix(t.Id, "i-"):
-			return nil, invalid("Instance ID '%s' is not valid", t.Id)
-		case g.TargetType == "lambda" && !strings.HasPrefix(res, "function:"):
-			return nil, invalid("Target '%s' is not a valid Lambda function ARN", t.Id)
-		case g.TargetType == "alb" && !isARN:
-			return nil, invalid("Target '%s' is not a valid load balancer ARN", t.Id)
-		}
+	zones, err := s.checkTargets(c, snap, in)
+	if err != nil {
+		return nil, err
 	}
-	for _, x := range in.Targets {
-		port := cmp.Or(x.Port, or(g.Port, 0))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if g, err = s.group(c, in.TargetGroupArn); err != nil {
+		return nil, err
+	}
+	var add []*target
+	for i, x := range in.Targets {
+		port := or(x.Port, or(g.Port, 0))
 		if g.TargetType == "lambda" {
 			port = 0
 		}
-		t := g.find(x.Id, port)
-		if t == nil {
-			t = &target{Id: x.Id, Port: port, Zone: x.AvailabilityZone}
-			g.Targets = append(g.Targets, t)
-		} else if t.State != "draining" {
+		if t := g.find(x.Id, port); t != nil && t.State != "draining" {
 			continue
+		}
+		add = append(add, &target{Id: x.Id, Port: port, Zone: zones[i]})
+	}
+	limit := 1000
+	if g.TargetType == "lambda" {
+		limit = 1
+	}
+	if n := len(g.Targets) + len(add); n > limit {
+		return nil, errf("TooManyTargets", "The maximum number of targets on target group '%s' has been reached", g.TargetGroupArn)
+	}
+	for _, n := range add {
+		t := g.find(n.Id, n.Port)
+		if t == nil {
+			t = n
+			g.Targets = append(g.Targets, t)
 		}
 		t.set("initial", "Elb.RegistrationInProgress", "Target registration is in progress")
 		t.ok, t.bad, t.next = 0, 0, time.Time{}
@@ -1714,10 +2555,18 @@ func (s *Service) deregisterTargets(c *core.Ctx, in *targetsIn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := noLambdaPort(g, in.Targets); err != nil {
+		return nil, err
+	}
+	for _, x := range in.Targets {
+		if _, _, _, res, _ := core.ParseARN(x.Id); g.TargetType == "lambda" && !strings.HasPrefix(res, "function:") {
+			return nil, invalid("Invalid Lambda function ARN")
+		}
+	}
 	delay, _ := strconv.Atoi(g.attr("deregistration_delay.timeout_seconds"))
 	used := len(s.usage()[g.TargetGroupArn]) > 0
 	for _, x := range in.Targets {
-		t := g.find(x.Id, x.Port)
+		t := g.find(x.Id, or(x.Port, 0))
 		if t == nil {
 			continue
 		}
@@ -1737,8 +2586,10 @@ type healthDesc struct {
 		Port             *int
 		AvailabilityZone string
 	}
-	HealthCheckPort string
-	TargetHealth    struct{ State, Reason, Description string }
+	HealthCheckPort        string
+	TargetHealth           struct{ State, Reason, Description string }
+	AnomalyDetection       *struct{ Result, MitigationInEffect string }
+	AdministrativeOverride *struct{ State, Reason, Description string }
 }
 
 func (s *Service) describeTargetHealth(c *core.Ctx, in *targetsIn) (any, error) {
@@ -1746,6 +2597,9 @@ func (s *Service) describeTargetHealth(c *core.Ctx, in *targetsIn) (any, error) 
 	defer s.mu.Unlock()
 	g, err := s.group(c, in.TargetGroupArn)
 	if err != nil {
+		return nil, err
+	}
+	if err := noLambdaPort(g, in.Targets); err != nil {
 		return nil, err
 	}
 	used := len(s.usage()[g.TargetGroupArn]) > 0
@@ -1772,6 +2626,12 @@ func (s *Service) describeTargetHealth(c *core.Ctx, in *targetsIn) (any, error) 
 			d.Target.AvailabilityZone = t.Zone
 			h.State, h.Reason, h.Description = t.State, t.Reason, t.Description
 		}
+		if t != nil && g.TargetType == "lambda" {
+			d.AdministrativeOverride = &struct{ State, Reason, Description string }{"no_override", "AdministrativeOverride.NoOverride", "No override is currently active on target"}
+		}
+		if slices.Contains(in.Include, "AnomalyDetection") {
+			d.AnomalyDetection = &struct{ Result, MitigationInEffect string }{"normal", "no"}
+		}
 		return d
 	}
 	var out []healthDesc
@@ -1781,27 +2641,37 @@ func (s *Service) describeTargetHealth(c *core.Ctx, in *targetsIn) (any, error) 
 		}
 	}
 	for _, q := range in.Targets {
-		port := cmp.Or(q.Port, or(g.Port, 0))
+		port := or(q.Port, or(g.Port, 0))
 		if g.TargetType == "lambda" {
 			port = 0
 		}
 		out = append(out, describe(q.Id, port, g.find(q.Id, port)))
 	}
-	return map[string]any{"TargetHealthDescriptions": out}, nil
+	return map[string]any{"TargetHealthDescriptions": core.Listed[healthDesc](out)}, nil
 }
 
 // ---- tags ----
 
+var tagRE = regexp.MustCompile(`^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$`)
+
 func tagMap(tags []kv) (map[string]string, error) {
 	m := map[string]string{}
-	for _, t := range tags {
+	for i, t := range tags {
+		for _, f := range [][2]string{{"key", t.Key}, {"value", t.Value}} {
+			if !tagRE.MatchString(f[1]) {
+				return nil, invalid("1 validation error detected: Value '%s' at 'tags.%d.member.%s' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*)$", f[1], i+1, f[0])
+			}
+		}
 		if _, dup := m[t.Key]; dup {
-			return nil, errf("DuplicateTagKeys", "Tag key '%s' specified more than once", t.Key)
+			return nil, errf("DuplicateTagKeys", "Tag key '%s' has two values, but tag keys must have exactly one value", t.Key)
+		}
+		if strings.HasPrefix(strings.ToLower(t.Key), "aws:") {
+			return nil, invalid("Tag key '%s' cannot start with 'aws:'", t.Key)
 		}
 		m[t.Key] = t.Value
 	}
 	if len(m) > 50 {
-		return nil, errf("TooManyTags", "A resource can have at most 50 tags")
+		return nil, errf("TooManyTags", "The specified resource contains too many tags")
 	}
 	return m, nil
 }
@@ -1813,13 +2683,19 @@ func (s *Service) taggable(c *core.Ctx, arn string) error {
 	var err error
 	switch kind {
 	case "loadbalancer":
-		_, err = s.lb(c, arn)
+		if _, err = s.lb(c, arn); err != nil && core.AsError(err).Code == "LoadBalancerNotFound" {
+			err = errf("LoadBalancerNotFound", "One or more load balancers not found")
+		}
 	case "listener":
-		_, err = s.listener(c, arn)
+		_, err = s.listeners(c, arn)
 	case "listener-rule":
-		_, err = s.rule(c, arn)
+		_, err = s.rules(c, arn)
 	case "targetgroup":
 		_, err = s.group(c, arn)
+	case "truststore":
+		if _, err = s.trustStore(c, arn); err != nil && core.AsError(err).Code == "TrustStoreNotFound" {
+			err = errf("TrustStoreNotFound", "One or more trust stores not found")
+		}
 	default:
 		err = invalid("'%s' is not a valid load balancer, listener, rule or target group ARN", arn)
 	}
@@ -1848,7 +2724,7 @@ func (s *Service) addTags(c *core.Ctx, in *tagsIn) (any, error) {
 			m = map[string]string{}
 		}
 		if maps.Copy(m, tags); len(m) > 50 {
-			return nil, errf("TooManyTags", "A resource can have at most 50 tags")
+			return nil, errf("TooManyTags", "The specified resource contains too many tags")
 		}
 		next[arn] = m
 	}
@@ -1881,11 +2757,14 @@ func kvs(m map[string]string) []kv {
 }
 
 func (s *Service) describeTags(c *core.Ctx, in *tagsIn) (any, error) {
+	if len(in.ResourceArns) > 20 {
+		return nil, invalid("Cannot have more than 20 resources described")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	type tagDesc struct {
 		ResourceArn string
-		Tags        []kv
+		Tags        []kv `query:",empty"`
 	}
 	var out []tagDesc
 	for _, arn := range in.ResourceArns {
@@ -1894,28 +2773,34 @@ func (s *Service) describeTags(c *core.Ctx, in *tagsIn) (any, error) {
 		}
 		out = append(out, tagDesc{arn, kvs(s.st.Tags[arn])})
 	}
-	return map[string]any{"TagDescriptions": out}, nil
+	return map[string]any{"TagDescriptions": core.Listed[tagDesc](out)}, nil
 }
 
-var limits = table(`application-load-balancers=50 condition-values-per-alb-rule=5 condition-wildcards-per-alb-rule=5
-	gateway-load-balancers=100 gateway-load-balancers-per-vpc=100 geneve-target-groups=100
-	listeners-per-application-load-balancer=50 listeners-per-network-load-balancer=50 network-load-balancer-enis-per-vpc=1200
-	network-load-balancers=50 rules-per-application-load-balancer=100 target-groups=3000
-	target-groups-per-action-on-application-load-balancer=5 target-groups-per-action-on-network-load-balancer=1
-	target-groups-per-application-load-balancer=100 targets-per-application-load-balancer=1000
-	targets-per-availability-zone-per-gateway-load-balancer=300 targets-per-availability-zone-per-network-load-balancer=500
-	targets-per-network-load-balancer=3000`)
+var limits = table(`target-groups=3000 targets-per-application-load-balancer=1000 listeners-per-application-load-balancer=50
+	rules-per-application-load-balancer=100 rules-per-network-load-balancer=100 network-load-balancers=50 targets-per-network-load-balancer=3000
+	targets-per-availability-zone-per-network-load-balancer=500 listeners-per-network-load-balancer=50 condition-values-per-alb-rule=5
+	condition-wildcards-per-alb-rule=6 target-groups-per-application-load-balancer=100 target-groups-per-network-load-balancer=100
+	target-groups-per-action-on-application-load-balancer=5 target-groups-per-action-on-network-load-balancer=5
+	certificates-per-application-load-balancer=25 certificates-per-network-load-balancer=25 targets-per-target-group=1000
+	target-id-registrations-per-application-load-balancer=1000 network-load-balancer-enis-per-vpc=1200 ca-certificates-per-trust-store=25
+	revocations-per-trust-store=30 revoked-entries-per-trust-store=500000 trust-stores=20 ca-certificates-subject-size-per-trust-store=10000
+	network-load-balancer-capacity-units=0 application-load-balancer-capacity-units=0 gateway-load-balancer-capacity-units=0
+	application-load-balancers=50 gateway-load-balancers=100 gateway-load-balancers-per-vpc=100 geneve-target-groups=100
+	targets-per-availability-zone-per-gateway-load-balancer=300`)
 
 // describeAccountLimits reports ELB's default quotas. ponytail: not enforced.
 func (s *Service) describeAccountLimits(c *core.Ctx, in *struct {
 	Marker   string
-	PageSize int
+	PageSize *int
 }) (any, error) {
 	var out []struct{ Name, Max string }
 	for _, k := range core.SortedKeys(limits) {
 		out = append(out, struct{ Name, Max string }{k, limits[k]})
 	}
-	out, next := page(out, in.Marker, in.PageSize)
+	out, next, err := page(out, in.Marker, in.PageSize)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{"Limits": out, "NextMarker": next}, nil
 }
 

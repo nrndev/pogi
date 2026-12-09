@@ -52,6 +52,9 @@ func issuer(c *core.Ctx, pool string) string {
 }
 
 func (s *Service) hosted(w http.ResponseWriter, r *http.Request) {
+	if s.assets(w, r) {
+		return
+	}
 	if m := wellKnown.FindStringSubmatch(r.URL.Path); m != nil {
 		s.discovery(w, r, m[1], m[2])
 		return

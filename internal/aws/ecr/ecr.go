@@ -15,7 +15,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,19 +32,22 @@ type Service struct {
 	mu      sync.Mutex
 	st      state
 	uploads map[string]*Repo // blob uploads in progress: id → repository
+	done    map[string]*Repo // blob uploads that are complete: id → repository
 	claims  map[string]bool  // name prefixes other clouds' registries serve here, see Claim; kept across Reset
 
-	dir      string      // blob store: blobs/sha256/<hex> and uploads/<id>
-	temp     bool        // dir goes on Close: the state lives in memory
-	exposed  atomic.Bool // localhost:<ECRPort> is served, or being set up
-	unexpose func()      // stops serving it; guarded by mu
+	dir      string        // blob store: blobs/sha256/<hex> and uploads/<id>
+	temp     bool          // dir goes on Close: the state lives in memory
+	seq      atomic.Uint64 // counts pushed images (see Image.Seq)
+	exposed  atomic.Bool   // localhost:<ECRPort> is served, or being set up
+	unexpose func()        // stops serving it; guarded by mu
 	ctx      context.Context
 	cancel   context.CancelFunc
 }
 
 type state struct {
-	Repos map[string]*Repo `json:"repos"`         // account/region/name
-	Ext   map[string]*Repo `json:"ext,omitempty"` // repositories under claimed prefixes, by full name
+	Repos map[string]*Repo     `json:"repos"`          // account/region/name
+	Ext   map[string]*Repo     `json:"ext,omitempty"`  // repositories under claimed prefixes, by full name
+	Regs  map[string]*Registry `json:"regs,omitempty"` // registry-level settings, by account/region
 }
 
 // Repo is a repository with its policies, tags and contents.
@@ -54,8 +56,9 @@ type Repo struct {
 	Policy    string            `json:"policy,omitempty"`
 	Lifecycle string            `json:"lifecycle,omitempty"`
 	Tags      map[string]string `json:"tags,omitempty"`
-	Images    map[string]*Image `json:"images,omitempty"` // by manifest digest
-	Blobs     map[string]int64  `json:"blobs,omitempty"`  // layers and configs pushed here: digest → size
+	Images    map[string]*Image `json:"images,omitempty"`  // by manifest digest
+	Blobs     map[string]int64  `json:"blobs,omitempty"`   // layers and configs pushed here: digest → size
+	Preview   *preview          `json:"preview,omitempty"` // the last lifecycle policy preview
 }
 
 // Image is a pushed manifest (or index) and its tags.
@@ -65,7 +68,13 @@ type Image struct {
 	Tags      []string  `json:"tags,omitempty"`
 	Size      int64     `json:"size"` // its compressed layers; an index: its largest image
 	Pushed    core.Time `json:"pushed"`
+	Seq       uint64    `json:"seq,omitempty"` // the order of pushes, for images pushed in the same millisecond
 	Scanned   bool      `json:"scanned,omitempty"`
+	// Unsupported: the config is not a real image config, so a scan fails as ECR's does on a made-up image.
+	Unsupported bool      `json:"unsupported,omitempty"`
+	Status      string    `json:"status,omitempty"` // "", ARCHIVED or ACTIVATING (see state)
+	Archived    core.Time `json:"archived,omitzero"`
+	Activated   core.Time `json:"activated,omitzero"`
 }
 
 // repository is the wire shape; repositoryUri is built per request.
@@ -78,6 +87,8 @@ type repository struct {
 	ImageTagMutability         string     `json:"imageTagMutability"`
 	ImageScanningConfiguration scanning   `json:"imageScanningConfiguration"`
 	EncryptionConfiguration    encryption `json:"encryptionConfiguration"`
+	// ImageTagMutabilityExclusionFilters are the tag patterns that the *_WITH_EXCLUSION settings turn the other way.
+	ImageTagMutabilityExclusionFilters []map[string]any `json:"imageTagMutabilityExclusionFilters,omitempty"`
 }
 
 type scanning struct {
@@ -105,36 +116,72 @@ func New(hub *core.Hub) *Service {
 	}
 	s.Reset()
 	s.rpc = &core.RPC{JSONVersion: "1.1", Ops: map[string]core.Handler{
-		"CreateRepository":              core.H(s.createRepository),
-		"DescribeRepositories":          core.H(s.describeRepositories),
-		"DeleteRepository":              core.H(s.deleteRepository),
-		"ListImages":                    core.H(s.listImages),
-		"DescribeImages":                core.H(s.describeImages),
-		"BatchGetImage":                 core.H(s.batchGetImage),
-		"BatchDeleteImage":              core.H(s.batchDeleteImage),
-		"PutImage":                      core.H(s.putImage),
-		"GetDownloadUrlForLayer":        core.H(s.getDownloadUrlForLayer),
-		"BatchCheckLayerAvailability":   core.H(s.batchCheckLayerAvailability),
-		"InitiateLayerUpload":           core.H(s.initiateLayerUpload),
-		"UploadLayerPart":               core.H(s.uploadLayerPart),
-		"CompleteLayerUpload":           core.H(s.completeLayerUpload),
-		"StartImageScan":                core.H(s.startImageScan),
-		"DescribeImageScanFindings":     core.H(s.describeImageScanFindings),
-		"GetAuthorizationToken":         core.H(s.getAuthorizationToken),
-		"PutLifecyclePolicy":            s.doc(true, "put"),
-		"GetLifecyclePolicy":            s.doc(true, "get"),
-		"DeleteLifecyclePolicy":         s.doc(true, "delete"),
-		"SetRepositoryPolicy":           s.doc(false, "put"),
-		"GetRepositoryPolicy":           s.doc(false, "get"),
-		"DeleteRepositoryPolicy":        s.doc(false, "delete"),
-		"PutImageScanningConfiguration": core.H(s.putScanning),
-		"PutImageTagMutability":         core.H(s.putTagMutability),
-		"TagResource":                   core.H(s.tagResource),
-		"UntagResource":                 core.H(s.untagResource),
-		"ListTagsForResource":           core.H(s.listTagsForResource),
-		"DescribeRegistry":              core.H(s.describeRegistry),
-		"GetRegistryPolicy":             core.H(s.getRegistryPolicy),
+		"CreateRepository":                        core.H(s.createRepository),
+		"DescribeRepositories":                    core.H(s.describeRepositories),
+		"DeleteRepository":                        core.H(s.deleteRepository),
+		"ListImages":                              core.H(s.listImages),
+		"DescribeImages":                          core.H(s.describeImages),
+		"BatchGetImage":                           core.H(s.batchGetImage),
+		"BatchDeleteImage":                        core.H(s.batchDeleteImage),
+		"PutImage":                                core.H(s.putImage),
+		"GetDownloadUrlForLayer":                  core.H(s.getDownloadUrlForLayer),
+		"BatchCheckLayerAvailability":             core.H(s.batchCheckLayerAvailability),
+		"InitiateLayerUpload":                     core.H(s.initiateLayerUpload),
+		"UploadLayerPart":                         core.H(s.uploadLayerPart),
+		"CompleteLayerUpload":                     core.H(s.completeLayerUpload),
+		"StartImageScan":                          core.H(s.startImageScan),
+		"DescribeImageScanFindings":               core.H(s.describeImageScanFindings),
+		"GetAuthorizationToken":                   core.H(s.getAuthorizationToken),
+		"PutLifecyclePolicy":                      s.doc(true, "put"),
+		"GetLifecyclePolicy":                      s.doc(true, "get"),
+		"DeleteLifecyclePolicy":                   s.doc(true, "delete"),
+		"SetRepositoryPolicy":                     s.doc(false, "put"),
+		"GetRepositoryPolicy":                     s.doc(false, "get"),
+		"DeleteRepositoryPolicy":                  s.doc(false, "delete"),
+		"PutImageScanningConfiguration":           core.H(s.putScanning),
+		"PutImageTagMutability":                   core.H(s.putTagMutability),
+		"TagResource":                             core.H(s.tagResource),
+		"UntagResource":                           core.H(s.untagResource),
+		"ListTagsForResource":                     core.H(s.listTagsForResource),
+		"DescribeRegistry":                        core.H(s.describeRegistry),
+		"GetRegistryPolicy":                       core.H(s.getRegistryPolicy),
+		"UpdateImageStorageClass":                 core.H(s.updateImageStorageClass),
+		"ListImageReferrers":                      core.H(s.listImageReferrers),
+		"StartLifecyclePolicyPreview":             core.H(s.startPreview),
+		"GetLifecyclePolicyPreview":               core.H(s.getPreview),
+		"PutRegistryPolicy":                       core.H(s.putRegistryPolicy),
+		"DeleteRegistryPolicy":                    core.H(s.deleteRegistryPolicy),
+		"PutSigningConfiguration":                 core.H(s.putSigningConfiguration),
+		"GetSigningConfiguration":                 core.H(s.getSigningConfiguration),
+		"DeleteSigningConfiguration":              core.H(s.deleteSigningConfiguration),
+		"DescribeImageSigningStatus":              core.H(s.describeImageSigningStatus),
+		"RegisterPullTimeUpdateExclusion":         core.H(s.registerExclusion),
+		"DeregisterPullTimeUpdateExclusion":       core.H(s.deregisterExclusion),
+		"ListPullTimeUpdateExclusions":            core.H(s.listExclusions),
+		"GetAccountSetting":                       core.H(s.getAccountSetting),
+		"PutAccountSetting":                       core.H(s.putAccountSetting),
+		"PutRegistryScanningConfiguration":        core.H(s.putRegistryScanning),
+		"GetRegistryScanningConfiguration":        core.H(s.getRegistryScanning),
+		"BatchGetRepositoryScanningConfiguration": core.H(s.batchGetRepositoryScanning),
+		"PutReplicationConfiguration":             core.H(s.putReplication),
+		"StartReplicationBackfill":                core.H(s.startBackfill),
+		"DescribeReplicationBackfillResults":      core.H(s.describeBackfill),
+		"StopReplicationBackfill":                 core.H(s.stopBackfill),
+		"ListReplicationBackfills":                core.H(s.listBackfills),
+		"DescribeImageReplicationStatus":          core.H(s.describeImageReplicationStatus),
+		"CreatePullThroughCacheRule":              core.H(s.createPTC),
+		"DescribePullThroughCacheRules":           core.H(s.describePTC),
+		"UpdatePullThroughCacheRule":              core.H(s.updatePTC),
+		"DeletePullThroughCacheRule":              core.H(s.deletePTC),
+		"ValidatePullThroughCacheRule":            core.H(s.validatePTC),
+		"CreateRepositoryCreationTemplate":        core.H(s.createTemplate),
+		"UpdateRepositoryCreationTemplate":        core.H(s.updateTemplate),
+		"DeleteRepositoryCreationTemplate":        core.H(s.deleteTemplate),
+		"DescribeRepositoryCreationTemplates":     core.H(s.describeTemplates),
 	}}
+	for op, h := range s.rpc.Ops {
+		s.rpc.Ops[op] = guard(op, h)
+	}
 	return s
 }
 
@@ -161,7 +208,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) Reset() {
 	s.mu.Lock()
-	s.st, s.uploads = state{Repos: map[string]*Repo{}, Ext: map[string]*Repo{}}, map[string]*Repo{}
+	s.st, s.uploads, s.done = state{Repos: map[string]*Repo{}, Ext: map[string]*Repo{}}, map[string]*Repo{}, map[string]*Repo{}
 	s.mu.Unlock()
 }
 
@@ -212,6 +259,9 @@ func (r *Repo) view(host string) repository {
 
 // repo finds a repository of the caller; lock held.
 func (s *Service) repo(c *core.Ctx, name string) (*Repo, error) {
+	if !nameRe.MatchString(name) {
+		return nil, badName()
+	}
 	if r := s.st.Repos[c.Account+"/"+c.Region+"/"+name]; r != nil {
 		return r, nil
 	}
@@ -223,59 +273,6 @@ func (s *Service) lookup(c *core.Ctx, name string) (*Repo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.repo(c, name)
-}
-
-var nameRe = regexp.MustCompile(`^(?:[a-z0-9]+(?:[._-][a-z0-9]+)*/)*[a-z0-9]+(?:[._-][a-z0-9]+)*$`)
-
-func (s *Service) createRepository(c *core.Ctx, in *struct {
-	RepositoryName             string
-	Tags                       []tag
-	ImageTagMutability         string
-	ImageScanningConfiguration scanning
-	EncryptionConfiguration    *encryption
-}) (any, error) {
-	if len(in.RepositoryName) < 2 || len(in.RepositoryName) > 256 || !nameRe.MatchString(in.RepositoryName) {
-		return nil, invalid("Invalid parameter at 'repositoryName' failed to satisfy constraint: 'must satisfy regular expression '%s''", nameRe)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, err := s.repo(c, in.RepositoryName); err == nil {
-		return nil, core.Errorf(400, "RepositoryAlreadyExistsException", "The repository with name '%s' already exists in the registry with id '%s'", in.RepositoryName, c.Account)
-	}
-	tags := map[string]string{}
-	for _, t := range in.Tags {
-		tags[t.Key] = t.Value
-	}
-	r := &Repo{repository: repository{RepositoryArn: c.ARN("ecr", "repository/"+in.RepositoryName), RegistryId: c.Account,
-		RepositoryName: in.RepositoryName, CreatedAt: core.Time(time.Now().UTC()), ImageTagMutability: cmp.Or(in.ImageTagMutability, "MUTABLE"),
-		ImageScanningConfiguration: in.ImageScanningConfiguration, EncryptionConfiguration: *cmp.Or(in.EncryptionConfiguration, &encryption{EncryptionType: "AES256"})},
-		Tags: tags}
-	s.st.Repos[c.Account+"/"+c.Region+"/"+in.RepositoryName] = r
-	s.expose()
-	return map[string]repository{"repository": r.view(s.host(c))}, nil
-}
-
-func (s *Service) describeRepositories(c *core.Ctx, in *struct {
-	RepositoryNames []string
-}) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := []repository{}
-	for _, n := range in.RepositoryNames {
-		r, err := s.repo(c, n)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r.view(s.host(c)))
-	}
-	if len(in.RepositoryNames) == 0 {
-		for _, k := range core.SortedKeys(s.st.Repos) {
-			if strings.HasPrefix(k, c.Account+"/"+c.Region+"/") {
-				out = append(out, s.st.Repos[k].view(s.host(c)))
-			}
-		}
-	}
-	return map[string][]repository{"repositories": out}, nil
 }
 
 func (s *Service) deleteRepository(c *core.Ctx, in *struct {
@@ -347,135 +344,6 @@ func (img *Image) is(status string) bool {
 
 var scanned = map[string]string{"status": "COMPLETE", "description": "The scan was completed successfully."}
 
-// detail is an image's imageDetails entry; lock held.
-func (r *Repo) detail(d string, img *Image) map[string]any {
-	out := map[string]any{"registryId": r.RegistryId, "repositoryName": r.RepositoryName, "imageDigest": d, "imageSizeInBytes": img.Size,
-		"imagePushedAt": img.Pushed, "imageManifestMediaType": img.MediaType}
-	if len(img.Tags) > 0 {
-		out["imageTags"] = slices.Clone(img.Tags)
-	}
-	if img.Scanned {
-		out["imageScanStatus"] = scanned
-		out["imageScanFindingsSummary"] = map[string]any{"imageScanCompletedAt": img.Pushed, "vulnerabilitySourceUpdatedAt": img.Pushed,
-			"findingSeverityCounts": map[string]int{}}
-	}
-	return out
-}
-
-func notFound(c *core.Ctx, repo string, id imageID) error {
-	return core.Errorf(400, "ImageNotFoundException", "The image with imageId {imageDigest:'%s', imageTag:'%s'} does not exist within the repository with name '%s' in the registry with id '%s'",
-		cmp.Or(id.ImageDigest, "null"), cmp.Or(id.ImageTag, "null"), repo, c.Account)
-}
-
-func failure(id imageID) map[string]any {
-	return map[string]any{"imageId": id, "failureCode": "ImageNotFound", "failureReason": "Requested image not found"}
-}
-
-func (s *Service) listImages(c *core.Ctx, in *imagesInput) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, err := s.repo(c, in.RepositoryName)
-	if err != nil {
-		return nil, err
-	}
-	ids := []imageID{}
-	for _, d := range core.SortedKeys(r.Images) {
-		img := r.Images[d]
-		if !img.is(in.Filter.TagStatus) {
-			continue
-		}
-		for _, t := range img.Tags {
-			ids = append(ids, imageID{d, t})
-		}
-		if len(img.Tags) == 0 {
-			ids = append(ids, imageID{ImageDigest: d})
-		}
-	}
-	return map[string][]imageID{"imageIds": ids}, nil
-}
-
-func (s *Service) describeImages(c *core.Ctx, in *imagesInput) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, err := s.repo(c, in.RepositoryName)
-	if err != nil {
-		return nil, err
-	}
-	out := []map[string]any{}
-	for _, id := range in.ImageIds {
-		d, img := r.image(id)
-		if img == nil {
-			return nil, notFound(c, in.RepositoryName, id)
-		}
-		out = append(out, r.detail(d, img))
-	}
-	if len(in.ImageIds) == 0 {
-		for _, d := range core.SortedKeys(r.Images) {
-			if img := r.Images[d]; img.is(in.Filter.TagStatus) {
-				out = append(out, r.detail(d, img))
-			}
-		}
-	}
-	return map[string]any{"imageDetails": out}, nil
-}
-
-func (s *Service) batchGetImage(c *core.Ctx, in *imagesInput) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, err := s.repo(c, in.RepositoryName)
-	if err != nil {
-		return nil, err
-	}
-	images, failures := []map[string]any{}, []map[string]any{}
-	for _, id := range in.ImageIds {
-		d, img := r.image(id)
-		if img == nil {
-			failures = append(failures, failure(id))
-			continue
-		}
-		images = append(images, map[string]any{"registryId": r.RegistryId, "repositoryName": r.RepositoryName, "imageId": imageID{d, id.ImageTag},
-			"imageManifest": string(img.Manifest), "imageManifestMediaType": img.MediaType})
-	}
-	return map[string]any{"images": images, "failures": failures}, nil
-}
-
-func (s *Service) batchDeleteImage(c *core.Ctx, in *imagesInput) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, err := s.repo(c, in.RepositoryName)
-	if err != nil {
-		return nil, err
-	}
-	ids, failures := []imageID{}, []map[string]any{}
-	for _, id := range in.ImageIds {
-		if gone, ok := r.drop(id); ok {
-			ids = append(ids, gone)
-		} else {
-			failures = append(failures, failure(id))
-		}
-	}
-	return map[string]any{"imageIds": ids, "failures": failures}, nil
-}
-
-func (s *Service) putImage(c *core.Ctx, in *struct {
-	RepositoryName, ImageManifest, ImageManifestMediaType, ImageTag, ImageDigest string
-}) (any, error) {
-	r, err := s.lookup(c, in.RepositoryName)
-	if err != nil {
-		return nil, err
-	}
-	d, mt, same, err := s.put(r, []byte(in.ImageManifest), in.ImageManifestMediaType, in.ImageTag, in.ImageDigest)
-	if err != nil {
-		return nil, err
-	}
-	if same {
-		return nil, core.Errorf(400, "ImageAlreadyExistsException", "Image with digest '%s' and tag '%s' already exists in the repository with name '%s' in registry with id '%s'",
-			d, in.ImageTag, r.RepositoryName, r.RegistryId)
-	}
-	return map[string]any{"image": map[string]any{"registryId": r.RegistryId, "repositoryName": r.RepositoryName, "imageId": imageID{d, in.ImageTag},
-		"imageManifest": in.ImageManifest, "imageManifestMediaType": mt}}, nil
-}
-
 // getDownloadUrlForLayer points at the registry on the host the caller used.
 func (s *Service) getDownloadUrlForLayer(c *core.Ctx, in *struct{ RepositoryName, LayerDigest string }) (any, error) {
 	s.mu.Lock()
@@ -490,27 +358,6 @@ func (s *Service) getDownloadUrlForLayer(c *core.Ctx, in *struct{ RepositoryName
 	}
 	return map[string]string{"downloadUrl": "http://" + cmp.Or(c.Host, "localhost:7644") + "/v2/" + r.RepositoryName + "/blobs/" + in.LayerDigest,
 		"layerDigest": in.LayerDigest}, nil
-}
-
-func (s *Service) batchCheckLayerAvailability(c *core.Ctx, in *struct {
-	RepositoryName string
-	LayerDigests   []string
-}) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, err := s.repo(c, in.RepositoryName)
-	if err != nil {
-		return nil, err
-	}
-	layers, failures := []map[string]any{}, []map[string]any{}
-	for _, d := range in.LayerDigests {
-		if size, ok := r.Blobs[d]; ok {
-			layers = append(layers, map[string]any{"layerDigest": d, "layerAvailability": "AVAILABLE", "layerSize": size})
-		} else {
-			failures = append(failures, map[string]any{"layerDigest": d, "failureCode": "MissingLayerDigest", "failureReason": "Could not find layer"})
-		}
-	}
-	return map[string]any{"layers": layers, "failures": failures}, nil
 }
 
 func (s *Service) initiateLayerUpload(c *core.Ctx, in *struct{ RepositoryName string }) (any, error) {
@@ -549,8 +396,11 @@ func (s *Service) completeLayerUpload(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
-	d := strings.Join(in.LayerDigests, ",") // ECR takes one: more never match
-	if err := s.complete(r, in.UploadId, d); err != nil {
+	if s.emptyUpload(r, in.UploadId) { // the upload stays, to be filled in
+		return nil, core.Errorf(400, "EmptyUploadException", "The upload with id '%s' in the repository with name '%s' in registry with id '%s' cannot be completed because it does not have any parts", in.UploadId, r.RepositoryName, r.RegistryId)
+	}
+	d, err := s.complete(r, in.UploadId, true, in.LayerDigests...)
+	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"registryId": r.RegistryId, "repositoryName": r.RepositoryName, "uploadId": in.UploadId, "layerDigest": d}, nil
@@ -574,34 +424,6 @@ func (s *Service) scan(c *core.Ctx, in *scanInput) (*Repo, string, *Image, error
 	return r, d, img, nil
 }
 
-// startImageScan completes at once and finds nothing.
-func (s *Service) startImageScan(c *core.Ctx, in *scanInput) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, d, img, err := s.scan(c, in)
-	if err != nil {
-		return nil, err
-	}
-	img.Scanned = true
-	return map[string]any{"registryId": r.RegistryId, "repositoryName": r.RepositoryName, "imageId": imageID{d, in.ImageId.ImageTag}, "imageScanStatus": scanned}, nil
-}
-
-func (s *Service) describeImageScanFindings(c *core.Ctx, in *scanInput) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, d, img, err := s.scan(c, in)
-	if err != nil {
-		return nil, err
-	}
-	if !img.Scanned {
-		return nil, core.Errorf(400, "ScanNotFoundException", "Image scan does not exist for the image with '{imageDigest:'%s', imageTag:'%s'}' in the repository with name '%s' in the registry with id '%s'",
-			d, cmp.Or(in.ImageId.ImageTag, "null"), r.RepositoryName, r.RegistryId)
-	}
-	return map[string]any{"registryId": r.RegistryId, "repositoryName": r.RepositoryName, "imageId": imageID{d, in.ImageId.ImageTag}, "imageScanStatus": scanned,
-		"imageScanFindings": map[string]any{"imageScanCompletedAt": img.Pushed, "vulnerabilitySourceUpdatedAt": img.Pushed,
-			"findingSeverityCounts": map[string]int{}, "findings": []any{}}}, nil
-}
-
 // getAuthorizationToken returns a password for docker login; the registry
 // takes any.
 func (s *Service) getAuthorizationToken(c *core.Ctx, _ *struct{}) (any, error) {
@@ -616,6 +438,17 @@ func (s *Service) getAuthorizationToken(c *core.Ctx, _ *struct{}) (any, error) {
 // doc serves put/get/delete of a repository's policy or lifecycle policy.
 func (s *Service) doc(lifecycle bool, op string) core.Handler {
 	return core.H(func(c *core.Ctx, in *struct{ RepositoryName, PolicyText, LifecyclePolicyText string }) (any, error) {
+		if op == "put" {
+			var err error
+			if lifecycle {
+				in.LifecyclePolicyText, err = lifecycleDoc(in.LifecyclePolicyText)
+			} else {
+				in.PolicyText, err = s.policyDoc(in.PolicyText, false)
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		r, err := s.repo(c, in.RepositoryName)
@@ -627,8 +460,6 @@ func (s *Service) doc(lifecycle bool, op string) core.Handler {
 			field, key, code, what = &r.Lifecycle, "lifecyclePolicyText", "LifecyclePolicyNotFoundException", "Lifecycle policy"
 		}
 		switch text := in.PolicyText + in.LifecyclePolicyText; {
-		case op == "put" && !json.Valid([]byte(text)):
-			return nil, invalid("Invalid parameter at '%s' failed to satisfy constraint: 'must be valid JSON'", key)
 		case op == "put":
 			*field = text
 			if lifecycle {
@@ -637,7 +468,10 @@ func (s *Service) doc(lifecycle bool, op string) core.Handler {
 		case *field == "":
 			return nil, core.Errorf(400, code, "%s does not exist for the repository with name '%s' in the registry with id '%s'", what, r.RepositoryName, r.RegistryId)
 		}
-		out := map[string]string{"registryId": r.RegistryId, "repositoryName": r.RepositoryName, key: *field}
+		out := map[string]any{"registryId": r.RegistryId, "repositoryName": r.RepositoryName, key: *field}
+		if lifecycle && op != "put" {
+			out["lastEvaluatedAt"] = 0.0 // ECR has not evaluated it on its schedule yet; pogi expires images when the policy is put
+		}
 		if op == "delete" {
 			*field = ""
 		}
@@ -656,14 +490,21 @@ type rule struct {
 	}
 }
 
-// expire applies a lifecycle policy at once, where ECR takes up to a day: by
-// priority, each rule expires, of the images no earlier rule selected, those
-// past the newest countNumber or pushed more than countNumber days ago; lock held.
-func (r *Repo) expire(policy string) {
+// picked is an image a lifecycle policy expires, and the priority of the rule that picked it.
+type picked struct {
+	digest   string
+	priority int
+}
+
+// expiring lists what a lifecycle policy expires, where ECR takes up to a day: by priority, each rule
+// expires, of the images no earlier rule selected, those past the newest countNumber or pushed more than
+// countNumber days ago; lock held.
+func (r *Repo) expiring(policy string) []picked {
 	var p struct{ Rules []rule }
 	json.Unmarshal([]byte(policy), &p)
 	slices.SortFunc(p.Rules, func(a, b rule) int { return a.RulePriority - b.RulePriority })
 	taken := map[string]bool{}
+	var out []picked
 	for _, ru := range p.Rules {
 		sel := ru.Selection
 		var ds []string
@@ -677,9 +518,17 @@ func (r *Repo) expire(policy string) {
 			taken[d] = true
 			old := time.Since(time.Time(r.Images[d].Pushed)) > time.Duration(sel.CountNumber)*24*time.Hour
 			if sel.CountType == "imageCountMoreThan" && i >= sel.CountNumber || sel.CountType == "sinceImagePushed" && old {
-				delete(r.Images, d)
+				out = append(out, picked{d, ru.RulePriority})
 			}
 		}
+	}
+	return out
+}
+
+// expire deletes what the policy expires; lock held.
+func (r *Repo) expire(policy string) {
+	for _, pk := range r.expiring(policy) {
+		delete(r.Images, pk.digest)
 	}
 }
 
@@ -710,17 +559,6 @@ func (s *Service) putScanning(c *core.Ctx, in *struct {
 	}
 	r.ImageScanningConfiguration = in.ImageScanningConfiguration
 	return map[string]any{"registryId": r.RegistryId, "repositoryName": r.RepositoryName, "imageScanningConfiguration": r.ImageScanningConfiguration}, nil
-}
-
-func (s *Service) putTagMutability(c *core.Ctx, in *struct{ RepositoryName, ImageTagMutability string }) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, err := s.repo(c, in.RepositoryName)
-	if err != nil {
-		return nil, err
-	}
-	r.ImageTagMutability = in.ImageTagMutability
-	return map[string]string{"registryId": r.RegistryId, "repositoryName": r.RepositoryName, "imageTagMutability": r.ImageTagMutability}, nil
 }
 
 // byARN finds a repository from its ARN; lock held.
@@ -782,14 +620,6 @@ func (s *Service) listTagsForResource(c *core.Ctx, in *struct{ ResourceArn strin
 		tags = append(tags, tag{k, r.Tags[k]})
 	}
 	return map[string][]tag{"tags": tags}, nil
-}
-
-func (s *Service) describeRegistry(c *core.Ctx, _ *struct{}) (any, error) {
-	return map[string]any{"registryId": c.Account, "replicationConfiguration": map[string][]any{"rules": {}}}, nil
-}
-
-func (s *Service) getRegistryPolicy(c *core.Ctx, _ *struct{}) (any, error) {
-	return nil, core.Errorf(400, "RegistryPolicyNotFoundException", "Registry policy does not exist in the registry with id '%s'", c.Account)
 }
 
 // TaggedResources lists repositories (ARN → tags) for the tagging API and Resource Explorer.

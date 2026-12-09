@@ -16,6 +16,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/nrndev/pogi/internal/docker"
 	"maps"
 	"net/http"
 	"regexp"
@@ -240,7 +241,7 @@ func (r *res) spec() rds.Spec {
 	k := kindOf(r.Kind)
 	if k.key == "redis" {
 		// Both access keys are passwords of the default user: the first through requirepass, the second as an ACL password.
-		return rds.Spec{Image: "redis:7-alpine", Port: 6379, Host: r.Pogi.HostPort, Data: "/data", Hello: "PING\r\n", Args: []string{"--requirepass", r.Keys[0]},
+		return rds.Spec{Image: redisImage, Port: 6379, Host: r.Pogi.HostPort, Data: "/data", Hello: "PING\r\n", Args: []string{"--requirepass", r.Keys[0]},
 			Init: []string{"redis-cli", "-a", r.Keys[0], "--no-auth-warning", "ACL", "SETUSER", "default", ">" + r.Keys[1]}}
 	}
 	v := str(r.Props["version"])
@@ -714,3 +715,5 @@ func (s *Service) Inspect(table, name string) any {
 	}
 	return nil
 }
+
+var redisImage = docker.RegisterImage("azdatabases", "redis:7-alpine")

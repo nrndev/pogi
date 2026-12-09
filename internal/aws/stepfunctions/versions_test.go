@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
@@ -166,6 +167,7 @@ func TestVersionsAndAliases(t *testing.T) {
 		t.Fatalf("publish after delete = %s", aws.ToString(v.StateMachineVersionArn))
 	}
 	must(e.sfn.DeleteStateMachine(ctx, &sfn.DeleteStateMachineInput{StateMachineArn: aws.String(sm)}))
+	time.Sleep(2500 * time.Millisecond)
 	_, err = e.sfn.DescribeStateMachine(ctx, &sfn.DescribeStateMachineInput{StateMachineArn: aws.String(sm + ":1")})
 	isErr[*types.StateMachineDoesNotExist](t, "version of a deleted machine", err)
 

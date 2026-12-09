@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -88,6 +89,7 @@ func (k clients) session(app, env, prof string) func() *appconfigdata.GetLatestC
 	tok := must(k.data.StartConfigurationSession(ctx, &appconfigdata.StartConfigurationSessionInput{ApplicationIdentifier: &app,
 		EnvironmentIdentifier: &env, ConfigurationProfileIdentifier: &prof, RequiredMinimumPollIntervalInSeconds: aws.Int32(15)})).InitialConfigurationToken
 	return func() *appconfigdata.GetLatestConfigurationOutput {
+		k.svc.ForgetPollWait()
 		out := must(k.data.GetLatestConfiguration(ctx, &appconfigdata.GetLatestConfigurationInput{ConfigurationToken: tok}))
 		tok = out.NextPollConfigurationToken
 		return out
@@ -107,7 +109,7 @@ func TestResourcesAndErrors(t *testing.T) {
 	alarm := "arn:aws:cloudwatch:us-east-1:000000000000:alarm:errors"
 	e := must(c.CreateEnvironment(ctx, &appconfig.CreateEnvironmentInput{ApplicationId: a.Id, Name: aws.String("prod"),
 		Monitors: []types.Monitor{{AlarmArn: &alarm}}}))
-	if e.State != types.EnvironmentStateReadyForDeployment || len(e.Monitors) != 1 {
+	if e.State != "ReadyForDeployment" || len(e.Monitors) != 1 {
 		t.Fatalf("environment = %+v", e)
 	}
 	if u := must(c.UpdateEnvironment(ctx, &appconfig.UpdateEnvironmentInput{ApplicationId: a.Id, EnvironmentId: e.Id, Monitors: []types.Monitor{}})); len(u.Monitors) != 0 {
@@ -209,6 +211,19 @@ func TestResourcesAndErrors(t *testing.T) {
 	if g := must(c.GetEnvironment(ctx, &appconfig.GetEnvironmentInput{ApplicationId: a.Id, EnvironmentId: e.Id})); *g.Name != "prod" {
 		t.Fatalf("restored environment = %+v", g)
 	}
+	// a parent with children is not deleted
+	if _, err := c.DeleteApplication(ctx, &appconfig.DeleteApplicationInput{ApplicationId: a.Id}); code(err) != "BadRequestException" ||
+		!strings.Contains(err.Error(), "because there are still environments existing under it.") {
+		t.Fatalf("delete an application with an environment: %v", err)
+	}
+	if _, err := c.DeleteConfigurationProfile(ctx, &appconfig.DeleteConfigurationProfileInput{ApplicationId: a.Id, ConfigurationProfileId: p.Id}); code(err) != "BadRequestException" {
+		t.Fatalf("delete a profile with a hosted version: %v", err)
+	}
+	must(c.DeleteHostedConfigurationVersion(ctx, &appconfig.DeleteHostedConfigurationVersionInput{ApplicationId: a.Id, ConfigurationProfileId: p.Id, VersionNumber: aws.Int32(1)}))
+	for _, l := range must(c.ListConfigurationProfiles(ctx, &appconfig.ListConfigurationProfilesInput{ApplicationId: a.Id})).Items {
+		must(c.DeleteConfigurationProfile(ctx, &appconfig.DeleteConfigurationProfileInput{ApplicationId: a.Id, ConfigurationProfileId: l.Id}))
+	}
+	must(c.DeleteEnvironment(ctx, &appconfig.DeleteEnvironmentInput{ApplicationId: a.Id, EnvironmentId: e.Id}))
 	must(c.DeleteApplication(ctx, &appconfig.DeleteApplicationInput{ApplicationId: a.Id}))
 	if _, err := c.GetApplication(ctx, &appconfig.GetApplicationInput{ApplicationId: a.Id}); code(err) != "ResourceNotFoundException" {
 		t.Fatalf("deleted application: %v", err)
@@ -221,7 +236,7 @@ func TestDeploymentsAndSessions(t *testing.T) {
 	app, env, prof := k.fixture("", nil, nil)
 	v1 := k.version(app, prof, `{"color":"red"}`)
 	d := must(k.deploy(app, env, prof, v1, "AppConfig.AllAtOnce"))
-	if d.State != types.DeploymentStateDeploying || d.DeploymentNumber != 1 || *d.GrowthFactor != 100 || d.FinalBakeTimeInMinutes != 10 || *d.ConfigurationName != "settings" {
+	if d.State != types.DeploymentStateBaking || d.DeploymentNumber != 1 || *d.GrowthFactor != 100 || d.FinalBakeTimeInMinutes != 10 || *d.ConfigurationName != "settings" {
 		t.Fatalf("deployment = %+v", d)
 	}
 	if _, err := k.deploy(app, env, prof, v1, "AppConfig.AllAtOnce"); code(err) != "ConflictException" {
@@ -235,8 +250,22 @@ func TestDeploymentsAndSessions(t *testing.T) {
 	tok := must(k.data.StartConfigurationSession(ctx, &appconfigdata.StartConfigurationSessionInput{ApplicationIdentifier: &app,
 		EnvironmentIdentifier: &env, ConfigurationProfileIdentifier: &prof})).InitialConfigurationToken
 	must(k.data.GetLatestConfiguration(ctx, &appconfigdata.GetLatestConfigurationInput{ConfigurationToken: tok}))
-	if _, err := k.data.GetLatestConfiguration(ctx, &appconfigdata.GetLatestConfigurationInput{ConfigurationToken: tok}); code(err) != "BadRequestException" {
-		t.Fatalf("a used token: %v", err)
+	if out, err := k.data.GetLatestConfiguration(ctx, &appconfigdata.GetLatestConfigurationInput{ConfigurationToken: tok}); err != nil || string(out.Configuration) != `{"color":"red"}` {
+		t.Fatalf("a used token is good again: %v", err)
+	}
+	// With no RequiredMinimumPollIntervalInSeconds, AWS suggests 60 s but takes the next poll at once.
+	free := must(k.data.GetLatestConfiguration(ctx, &appconfigdata.GetLatestConfigurationInput{ConfigurationToken: tok}))
+	if free.NextPollIntervalInSeconds != 60 {
+		t.Fatalf("default interval %d, want 60", free.NextPollIntervalInSeconds)
+	}
+	if _, err := k.data.GetLatestConfiguration(ctx, &appconfigdata.GetLatestConfigurationInput{ConfigurationToken: free.NextPollConfigurationToken}); err != nil {
+		t.Fatalf("a session with no required interval refused an early poll: %v", err)
+	}
+	if _, err := k.data.GetLatestConfiguration(ctx, &appconfigdata.GetLatestConfigurationInput{ConfigurationToken: aws.String("junk")}); code(err) != "BadRequestException" {
+		t.Fatalf("a made-up token: %v", err)
+	}
+	if _, err := k.data.GetLatestConfiguration(ctx, &appconfigdata.GetLatestConfigurationInput{ConfigurationToken: poll().NextPollConfigurationToken}); !strings.Contains(fmt.Sprint(err), "Request too early") {
+		t.Fatalf("a poll before the interval: %v", err)
 	}
 	if out := poll(); len(out.Configuration) != 0 {
 		t.Fatalf("unchanged config should come back empty, got %q", out.Configuration)
@@ -248,12 +277,16 @@ func TestDeploymentsAndSessions(t *testing.T) {
 		got.EventLog[0].EventType != types.DeploymentEventTypeDeploymentCompleted || got.EventLog[len(got.EventLog)-1].TriggeredBy != types.TriggeredByUser {
 		t.Fatalf("after the bake = %+v", got)
 	}
-	if e := must(k.ac.GetEnvironment(ctx, &appconfig.GetEnvironmentInput{ApplicationId: &app, EnvironmentId: &env})); e.State != types.EnvironmentStateReadyForDeployment {
+	if e := must(k.ac.GetEnvironment(ctx, &appconfig.GetEnvironmentInput{ApplicationId: &app, EnvironmentId: &env})); e.State != "ReadyForDeployment" {
 		t.Fatalf("environment = %s", e.State)
 	}
 
 	v2 := k.version(app, prof, `{"color":"blue"}`)
 	must(k.deploy(app, env, prof, v2, "AppConfig.Linear50PercentEvery30Seconds"))
+	if out := poll(); len(out.Configuration) != 0 {
+		t.Fatalf("a rollout at 0%% serves nothing new, got %q", out.Configuration)
+	}
+	k.svc.Tick(time.Now().Add(61 * time.Second)) // past the 100% step: baking
 	if out := poll(); string(out.Configuration) != `{"color":"blue"}` {
 		t.Fatalf("after a new deployment = %q", out.Configuration)
 	}
@@ -302,12 +335,6 @@ func TestFeatureFlags(t *testing.T) {
 	if !reflect.DeepEqual(flags, want) {
 		t.Fatalf("flag values = %v, want %v", flags, want)
 	}
-	// in real time a deployment completes within seconds
-	for deadline := time.Now().Add(10 * time.Second); k.deployment(app, env, 1).State != types.DeploymentStateComplete; time.Sleep(100 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("still %s", k.deployment(app, env, 1).State)
-		}
-	}
 }
 
 func TestValidators(t *testing.T) {
@@ -330,19 +357,24 @@ func TestValidators(t *testing.T) {
 		"hosts": {"type": "array", "items": {"type": "string"}, "maxItems": 2}}}`
 	app, env, prof := k.fixture("", []types.Validator{{Type: types.ValidatorTypeJsonSchema, Content: aws.String(schema)},
 		{Type: types.ValidatorTypeLambda, Content: aws.String("arn:aws:lambda:us-east-1:000000000000:function:check")}}, nil)
-	bad := k.version(app, prof, `{"port": 70000, "mode": "c", "hosts": ["x", 1, "z"]}`)
-	_, err := k.deploy(app, env, prof, bad, "AppConfig.AllAtOnce")
-	if code(err) != "BadRequestException" {
-		t.Fatalf("an invalid version deployed: %v", err)
-	}
-	for _, want := range []string{"$.port is over its maximum", "$.mode is not one of", "$.hosts[1] is not of type string", "$.hosts is over its maxItems"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("%v\nshould say %q", err, want)
+	for doc, want := range map[string]string{
+		`{"port": 70000}`:                       `numeric instance is greater than the required maximum (maximum: 65535, found: 70000)" - parent node: /port]`,
+		`{"port": 1, "mode": "c"}`:              `not found in enum (possible values: [a b])" - parent node: /mode]`,
+		`{"port": 1, "hosts": ["x", 1]}`:        `instance type (integer) does not match any allowed primitive type (allowed: [\"string\"])" - parent node: /hosts/1]`,
+		`{"port": 1, "hosts": ["x", "y", "z"]}`: `array is too long: must have at most 2 elements but instance has 3 elements" - parent node: /hosts]`,
+		`{"mode": "a"}`:                         `object has missing required properties ([\"port\"])" - parent node: /]`,
+		`{"port": "80"}`:                        `instance type (string) does not match any allowed primitive type (allowed: [\"integer\"])" - parent node: /port]`,
+	} {
+		bad := k.version(app, prof, doc)
+		_, err := k.deploy(app, env, prof, bad, "AppConfig.AllAtOnce")
+		if code(err) != "BadRequestException" || !strings.Contains(err.Error(), "Could not build JSON schema from invalid input:\n "+schema+".\n Original error message:\n[message: \"") ||
+			!strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v\nshould say %q", doc, err, want)
 		}
 	}
 	missing := k.version(app, prof, `{"mode": "a"}`)
 	if _, err := k.ac.ValidateConfiguration(ctx, &appconfig.ValidateConfigurationInput{ApplicationId: &app, ConfigurationProfileId: &prof,
-		ConfigurationVersion: &missing}); code(err) != "BadRequestException" || !strings.Contains(err.Error(), "$.port is required") {
+		ConfigurationVersion: &missing}); code(err) != "BadRequestException" {
 		t.Fatalf("missing port: %v", err)
 	}
 	forbidden := k.version(app, prof, `{"port": 80, "hosts": ["forbidden"]}`)
@@ -353,7 +385,7 @@ func TestValidators(t *testing.T) {
 	must(k.ac.ValidateConfiguration(ctx, &appconfig.ValidateConfigurationInput{ApplicationId: &app, ConfigurationProfileId: &prof, ConfigurationVersion: &good}))
 	must(k.deploy(app, env, prof, good, "AppConfig.AllAtOnce"))
 
-	_, err = k.ac.CreateConfigurationProfile(ctx, &appconfig.CreateConfigurationProfileInput{ApplicationId: &app, Name: aws.String("x"), LocationUri: aws.String("hosted"),
+	_, err := k.ac.CreateConfigurationProfile(ctx, &appconfig.CreateConfigurationProfileInput{ApplicationId: &app, Name: aws.String("x"), LocationUri: aws.String("hosted"),
 		Validators: []types.Validator{{Type: types.ValidatorTypeJsonSchema, Content: aws.String("{not json")}}})
 	if code(err) != "BadRequestException" {
 		t.Fatalf("a schema that is not JSON: %v", err)
@@ -383,7 +415,7 @@ func TestRollbackOnAlarm(t *testing.T) {
 		d.EventLog[1].TriggeredBy != types.TriggeredByCloudwatchAlarm || !strings.Contains(*d.EventLog[1].Description, alarm) {
 		t.Fatalf("with the alarm firing = %+v", d)
 	}
-	if e := must(k.ac.GetEnvironment(ctx, &appconfig.GetEnvironmentInput{ApplicationId: &app, EnvironmentId: &env})); e.State != types.EnvironmentStateRolledBack {
+	if e := must(k.ac.GetEnvironment(ctx, &appconfig.GetEnvironmentInput{ApplicationId: &app, EnvironmentId: &env})); e.State != "RolledBack" {
 		t.Fatalf("environment = %s", e.State)
 	}
 	if out := k.session(app, env, prof)(); string(out.Configuration) != `"one"` {
@@ -415,5 +447,17 @@ func TestIonAccept(t *testing.T) {
 		if ct, _ := poll(accept); ct != "application/json" {
 			t.Errorf("%q -> %q", accept, ct)
 		}
+	}
+}
+
+// A bad paging token and the account settings default.
+func TestPagingSettings(t *testing.T) {
+	k := setup(t)
+	if _, err := k.ac.ListApplications(ctx, &appconfig.ListApplicationsInput{NextToken: aws.String("abc")}); code(err) != "BadRequestException" ||
+		!strings.Contains(err.Error(), "Invalid nextToken parameter abc.") {
+		t.Fatalf("bad token: %v", err)
+	}
+	if s := must(k.ac.GetAccountSettings(ctx, &appconfig.GetAccountSettingsInput{})); s.DeletionProtection == nil || *s.DeletionProtection.ProtectionPeriodInMinutes != 60 {
+		t.Fatalf("settings: %+v", s.DeletionProtection)
 	}
 }

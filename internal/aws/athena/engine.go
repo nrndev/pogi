@@ -81,6 +81,9 @@ ThreadingHTTPServer(('', 8080), Handler).serve_forever()
 // query runs a SELECT on DuckDB: the Glue tables it names become views over
 // copies of their S3 files, in schemas of an awsdatacatalog database.
 func (j *job) query(sql string) (*result, error) {
+	if err := j.checkRefs(sql, j.catalog); err != nil {
+		return nil, err
+	}
 	url, root, err := j.s.eng.Start(j.ctx)
 	if err != nil {
 		return nil, err

@@ -144,7 +144,14 @@ func TestFIFOAndDeadLetters(t *testing.T) {
 	}
 	must(c.ChangeMessageVisibility(ctx, &sqs.ChangeMessageVisibilityInput{QueueUrl: dlq.QueueUrl, ReceiptHandle: d.Messages[0].ReceiptHandle, VisibilityTimeout: 0}))
 	must(c.StartMessageMoveTask(ctx, &sqs.StartMessageMoveTaskInput{SourceArn: aws.String("arn:aws:sqs:us-east-1:000000000000:dead")}))
-	attrs := must(c.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{QueueUrl: src.QueueUrl, AttributeNames: []types.QueueAttributeName{"ApproximateNumberOfMessages"}}))
+	var attrs *sqs.GetQueueAttributesOutput
+	for range 100 { // a move task runs in the background, for at least a couple of seconds
+		attrs = must(c.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{QueueUrl: src.QueueUrl, AttributeNames: []types.QueueAttributeName{"ApproximateNumberOfMessages"}}))
+		if attrs.Attributes["ApproximateNumberOfMessages"] == "1" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if attrs.Attributes["ApproximateNumberOfMessages"] != "1" {
 		t.Fatalf("redrive back = %v", attrs.Attributes)
 	}

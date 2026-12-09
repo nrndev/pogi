@@ -1,16 +1,21 @@
 package generic
 
-import (
-	"regexp"
-	"strings"
-	"testing"
-)
+import "testing"
 
-// Every catalog entry names an AWS page as its source.
-func TestServiceQuotaSources(t *testing.T) {
-	for _, q := range quotaCatalog {
-		if !strings.HasPrefix(q.src, "https://docs.aws.amazon.com/") || !regexp.MustCompile(`^L-[0-9A-F]{8}$`).MatchString(q.code) {
-			t.Errorf("%s %s: src %q", q.svc, q.code, q.src)
+// The embedded catalog loads, every quota has a code and a value, and every quota's service is listed.
+func TestServiceQuotaCatalog(t *testing.T) {
+	c := quotaCat()
+	if len(c.Services) < 283 || findQuota("vpc", "L-F678F1CE") == nil {
+		t.Fatalf("catalog too small: %d services", len(c.Services))
+	}
+	for svc, qs := range c.Quotas {
+		if c.Services[svc] == "" {
+			t.Errorf("%s has quotas but no service name", svc)
+		}
+		for _, q := range qs {
+			if q["QuotaCode"] == nil || q["Value"] == nil {
+				t.Errorf("%s: incomplete quota %v", svc, q)
+			}
 		}
 	}
 }

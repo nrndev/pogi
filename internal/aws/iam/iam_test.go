@@ -515,8 +515,10 @@ func TestTagRules(t *testing.T) {
 	}
 }
 
-// floci #4668 #4629: a denied JSON-protocol request answers 400
-// AccessDeniedException, and aws:PrincipalIsAWSService is "false" for IAM callers.
+// floci #4668 #4629: a denied JSON-protocol request answers 400, and aws:PrincipalIsAWSService is "false" for
+// IAM callers. SQS is query-compatible: like AWS (wire/sqs/unsigned-and-interior-tab-header-requests-to-a-queue),
+// pogi sends x-amzn-query-error: AccessDenied;Sender beside the AccessDeniedException body, so the SDK reports
+// AccessDenied.
 func TestDenialStatusAndPrincipalIsAWSService(t *testing.T) {
 	ctx := context.Background()
 	h, url := core.ServeTest(t, func(h *core.Hub) core.Service { return iamsvc.New(h) }, func(h *core.Hub) core.Service { return sqssvc.New(h) })
@@ -532,7 +534,7 @@ func TestDenialStatusAndPrincipalIsAWSService(t *testing.T) {
 	}
 	_, err := queues("nobody", "").CreateQueue(ctx, &sqs.CreateQueueInput{QueueName: aws.String("q")})
 	var re *awshttp.ResponseError
-	if !errors.As(err, &re) || re.HTTPStatusCode() != 400 || apiCode(err) != "AccessDeniedException" {
+	if !errors.As(err, &re) || re.HTTPStatusCode() != 400 || apiCode(err) != "AccessDenied" {
 		t.Errorf("JSON-protocol denial: %v", err)
 	}
 	allow := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*","Condition":{"Bool":{"aws:PrincipalIsAWSService":"false"}}}]}`

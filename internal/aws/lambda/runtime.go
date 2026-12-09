@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/nrndev/pogi/internal/aws/route53"
@@ -49,6 +50,7 @@ type spec struct {
 	role               string // execution role; the function's credentials act as it
 	timeout            time.Duration
 	memory             int
+	arch               string   // Architectures[0]: x86_64 or arm64
 	vpcSubnets         []string // VpcConfig.SubnetIds: where the function's container resolves private zones
 }
 
@@ -499,7 +501,7 @@ func (p *pool) start(s *spec) (*instance, error) {
 		r.Close()
 		w.Close()
 		in.srv.Close()
-		return nil, core.Errorf(502, "InvalidRuntimeException", "cannot start %s runtime: %v", s.runtime, err)
+		return nil, core.Errorf(502, "InvalidRuntimeException", "cannot start %s runtime: %v", s.runtime, startHint(s, err))
 	}
 	in.cmd = cmd
 	p.mu.Lock()
@@ -660,6 +662,9 @@ func (p *pool) initLimit() time.Duration { return cmp.Or(p.svc.hub.Cfg.LambdaIni
 func (p *pool) dockerAvailable() bool { return p.svc.hub.Docker().Available() }
 
 func (p *pool) nativeCmd(s *spec, env map[string]string, port, endpoint string) (*exec.Cmd, error) {
+	if err := linkSDKs(p.svc.hub.Cfg.DataDir); err != nil {
+		p.svc.hub.Log.Warn("lambda: cannot link the default AWS SDKs into the data dir; functions run without them", "err", err)
+	}
 	dir, err := p.codeDir(s)
 	if err != nil {
 		return nil, err
@@ -730,6 +735,8 @@ func hostEnv() []string {
 	}
 	return out
 }
+
+var _ = docker.RegisterImage("lambda", "public.ecr.aws/lambda/provided:al2023") // for --lambda docker
 
 // runtimeImage maps a Lambda runtime to its AWS base image: python3.12 →
 // python:3.12, nodejs20.x → nodejs:20, java21, dotnet8, ruby3.3, provided.al2023.
@@ -933,6 +940,33 @@ func exists(path string) bool { _, err := os.Stat(path); return err == nil }
 // below it, so Node's module lookup finds the SDK without NODE_PATH.
 func SDKDir(dataDir string) string { return filepath.Join(dataDir, "lambda") }
 
+// linkSDKs lets a data dir with no SDKs use the ones `pogi lambda-sdks` put in the default data dir (~/.pogi), so a
+// pogi started with --data-dir still has boto3 and the AWS SDK for JavaScript. It links them rather than adding a
+// search path, because Node's ES modules find packages only by walking up from the code, which is unpacked below
+// SDKDir. SDKs the data dir has of its own stay.
+func linkSDKs(dataDir string) error {
+	home, err := os.UserHomeDir()
+	if dataDir == "" || err != nil {
+		return nil
+	}
+	own, def := SDKDir(dataDir), SDKDir(filepath.Join(home, ".pogi"))
+	if filepath.Clean(own) == filepath.Clean(def) {
+		return nil
+	}
+	for _, name := range []string{"python", "node_modules"} {
+		if _, err := os.Lstat(filepath.Join(own, name)); err == nil || !exists(filepath.Join(def, name)) {
+			continue
+		}
+		if err := os.MkdirAll(own, 0o755); err != nil {
+			return err
+		}
+		if err := os.Symlink(filepath.Join(def, name), filepath.Join(own, name)); err != nil && !os.IsExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 // waiting says what a function that did not start in time was waiting for, and when each part got ready
 // after the instance started, so the error points at the slow part.
 func (in *instance) waiting() string {
@@ -956,4 +990,23 @@ func (in *instance) waiting() string {
 		}
 	}
 	return out
+}
+
+// hostArch is this machine's CPU as Lambda names it.
+func hostArch() string {
+	if runtime.GOARCH == "arm64" {
+		return "arm64"
+	}
+	return "x86_64"
+}
+
+// startHint adds to a start error what to do when the cause is a program built for another CPU:
+// the kernel answers "exec format error" (ENOEXEC) when it cannot run the file.
+func startHint(s *spec, err error) error {
+	if s.arch == "" || s.arch == hostArch() || !errors.Is(err, syscall.ENOEXEC) {
+		return err
+	}
+	return fmt.Errorf("%w: the function is built for %s but this machine is %s. Register qemu binfmt for %s "+
+		"(docker run --privileged --rm tonistiigi/binfmt --install %s), or build the function for %s",
+		err, s.arch, hostArch(), s.arch, strings.ReplaceAll(s.arch, "x86_64", "amd64"), hostArch())
 }

@@ -1,6 +1,8 @@
 package cloudformation
 
 import (
+	"encoding/json"
+	"strconv"
 	"strings"
 
 	"github.com/nrndev/pogi/internal/core"
@@ -63,6 +65,52 @@ var listers = map[string]func(c *pctx) map[string]map[string]any{
 		}
 		return res
 	},
+	"AWS::DynamoDB::Table": func(c *pctx) map[string]map[string]any {
+		res := map[string]map[string]any{}
+		next := ""
+		for {
+			var out struct {
+				TableNames             []string
+				LastEvaluatedTableName string
+			}
+			in := map[string]any{}
+			if next != "" {
+				in["ExclusiveStartTableName"] = next
+			}
+			if c.call("DynamoDB_20120810", "ListTables", in, &out) != nil {
+				return res
+			}
+			for _, n := range out.TableNames {
+				res[n] = map[string]any{"TableName": n}
+			}
+			if next = out.LastEvaluatedTableName; next == "" {
+				return res
+			}
+		}
+	},
+	"AWS::SSM::Parameter": func(c *pctx) map[string]map[string]any {
+		res := map[string]map[string]any{}
+		next := ""
+		for {
+			var out struct {
+				Parameters []struct{ Name, Type string }
+				NextToken  string
+			}
+			in := map[string]any{}
+			if next != "" {
+				in["NextToken"] = next
+			}
+			if c.call("AmazonSSM", "DescribeParameters", in, &out) != nil {
+				return res
+			}
+			for _, p := range out.Parameters {
+				res[p.Name] = map[string]any{"Name": p.Name, "Type": p.Type}
+			}
+			if next = out.NextToken; next == "" {
+				return res
+			}
+		}
+	},
 	"AWS::Logs::LogGroup": func(c *pctx) map[string]map[string]any {
 		res := map[string]map[string]any{}
 		next := ""
@@ -96,4 +144,124 @@ func (s *Service) ListResources(account, region, typ string) (res map[string]map
 		return nil, false
 	}
 	return l(s.handlerCtx(account, region, typ)), true
+}
+
+// readers read one resource of a type from its own service, however it was made, in Cloud Control's
+// property names (nil: the resource is not there). A type without one is known only by what Cloud Control made.
+var readers = map[string]func(c *pctx, id string) map[string]any{
+	"AWS::SQS::Queue": func(c *pctx, url string) map[string]any {
+		var out struct{ Attributes map[string]string }
+		if c.call("AmazonSQS", "GetQueueAttributes", map[string]any{"QueueUrl": url, "AttributeNames": []string{"All"}}, &out) != nil {
+			return nil
+		}
+		a := out.Attributes
+		res := map[string]any{"QueueUrl": url, "QueueName": lastSegment(url), "Arn": a["QueueArn"]}
+		for _, k := range []string{"DelaySeconds", "MaximumMessageSize", "MessageRetentionPeriod", "ReceiveMessageWaitTimeSeconds", "VisibilityTimeout", "KmsDataKeyReusePeriodSeconds"} {
+			if n, err := strconv.Atoi(a[k]); err == nil {
+				res[k] = n
+			}
+		}
+		for _, k := range []string{"FifoQueue", "ContentBasedDeduplication", "SqsManagedSseEnabled"} {
+			if b, err := strconv.ParseBool(a[k]); err == nil && (b || k == "SqsManagedSseEnabled") {
+				res[k] = b
+			}
+		}
+		for _, k := range []string{"KmsMasterKeyId", "DeduplicationScope", "FifoThroughputLimit"} {
+			if a[k] != "" {
+				res[k] = a[k]
+			}
+		}
+		for _, k := range []string{"RedrivePolicy", "RedriveAllowPolicy"} {
+			var v any
+			if json.Unmarshal([]byte(a[k]), &v) == nil && a[k] != "" {
+				res[k] = v
+			}
+		}
+		return res
+	},
+	"AWS::SSM::Parameter": func(c *pctx, name string) map[string]any {
+		var got struct {
+			Parameter struct{ Name, Type, Value, DataType, ARN string }
+		}
+		if c.call("AmazonSSM", "GetParameter", map[string]any{"Name": name}, &got) != nil {
+			return nil
+		}
+		res := map[string]any{"Name": got.Parameter.Name, "Type": got.Parameter.Type, "Value": got.Parameter.Value, "DataType": got.Parameter.DataType, "Arn": got.Parameter.ARN}
+		var tags struct{ TagList []struct{ Key, Value string } }
+		if c.call("AmazonSSM", "ListTagsForResource", map[string]any{"ResourceType": "Parameter", "ResourceId": name}, &tags) == nil && len(tags.TagList) > 0 {
+			m := map[string]any{}
+			for _, t := range tags.TagList {
+				m[t.Key] = t.Value
+			}
+			res["Tags"] = m
+		}
+		var d struct {
+			Parameters []struct{ Description, AllowedPattern, Tier string }
+		}
+		in := map[string]any{"ParameterFilters": []map[string]any{{"Key": "Name", "Option": "Equals", "Values": []string{name}}}}
+		if c.call("AmazonSSM", "DescribeParameters", in, &d) == nil && len(d.Parameters) > 0 {
+			for k, v := range map[string]string{"Description": d.Parameters[0].Description, "AllowedPattern": d.Parameters[0].AllowedPattern, "Tier": d.Parameters[0].Tier} {
+				if v != "" {
+					res[k] = v
+				}
+			}
+		}
+		return res
+	},
+	"AWS::DynamoDB::Table": func(c *pctx, name string) map[string]any {
+		var out struct {
+			Table struct {
+				TableName, TableArn  string
+				KeySchema            []map[string]any
+				AttributeDefinitions []map[string]any
+				BillingModeSummary   struct{ BillingMode string }
+			}
+		}
+		if c.call("DynamoDB_20120810", "DescribeTable", map[string]any{"TableName": name}, &out) != nil {
+			return nil
+		}
+		t := out.Table
+		res := map[string]any{"TableName": t.TableName, "Arn": t.TableArn, "KeySchema": t.KeySchema, "AttributeDefinitions": t.AttributeDefinitions}
+		if t.BillingModeSummary.BillingMode != "" {
+			res["BillingMode"] = t.BillingModeSummary.BillingMode
+		}
+		return res
+	},
+	"AWS::S3::Bucket": func(c *pctx, name string) map[string]any {
+		if c.rest("s3", "HEAD", "/"+name, nil, nil) != nil {
+			return nil
+		}
+		return map[string]any{"BucketName": name, "Arn": "arn:aws:s3:::" + name}
+	},
+	"AWS::Logs::LogGroup": func(c *pctx, name string) map[string]any {
+		var out struct {
+			LogGroups []struct {
+				LogGroupName, Arn string
+				RetentionInDays   int
+			}
+		}
+		if c.call("Logs_20140328", "DescribeLogGroups", map[string]any{"logGroupNamePrefix": name}, &out) != nil {
+			return nil
+		}
+		for _, g := range out.LogGroups {
+			if g.LogGroupName == name {
+				res := map[string]any{"LogGroupName": name, "Arn": g.Arn}
+				if g.RetentionInDays > 0 {
+					res["RetentionInDays"] = g.RetentionInDays
+				}
+				return res
+			}
+		}
+		return nil
+	},
+}
+
+// ReadResource reads a resource from its own service. handled is false when pogi cannot read the type that way;
+// props is nil when the resource is not there.
+func (s *Service) ReadResource(account, region, typ, id string) (props map[string]any, handled bool) {
+	r := readers[typ]
+	if r == nil {
+		return nil, false
+	}
+	return r(s.handlerCtx(account, region, typ), id), true
 }

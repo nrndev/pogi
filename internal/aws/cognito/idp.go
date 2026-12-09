@@ -65,8 +65,8 @@ func checkDetails(typ string, d map[string]string) error {
 	return nil
 }
 
-func errNoProvider(name string) error {
-	return core.Errorf(400, "ResourceNotFoundException", "Identity provider %s does not exist.", name)
+func errNoProvider(name, pool string) error {
+	return core.Errorf(400, "ResourceNotFoundException", "Identity provider %s for tenantId %s does not exist.", name, pool)
 }
 
 // identifierTaken reports whether another provider of the pool already uses an identifier; lock held.
@@ -93,11 +93,14 @@ func (s *Service) createIdentityProvider(c *core.Ctx, in *idpInput) (any, error)
 	case err != nil:
 		return nil, err
 	case p.Providers[in.ProviderName] != nil:
-		return nil, core.Errorf(400, "DuplicateProviderException", "A provider with the name %s already exists in this user pool.", in.ProviderName)
+		return nil, core.Errorf(400, "DuplicateProviderException", "%s already exists for tenant %s.", in.ProviderName, p.ID)
 	case p.identifierTaken(in.IdpIdentifiers, ""):
 		return nil, core.Errorf(400, "DuplicateProviderException", "An IdP identifier is already used by another provider in this user pool.")
 	}
 	now := core.Time(time.Now())
+	if in.AttributeMapping == nil && in.ProviderType == "OIDC" {
+		in.AttributeMapping = map[string]string{"username": "sub"}
+	}
 	idp := &IdentityProvider{UserPoolId: p.ID, ProviderName: in.ProviderName, ProviderType: in.ProviderType, ProviderDetails: in.ProviderDetails,
 		AttributeMapping: in.AttributeMapping, IdpIdentifiers: in.IdpIdentifiers, CreationDate: now, LastModifiedDate: now}
 	p.Providers[idp.ProviderName] = idp
@@ -112,7 +115,7 @@ func (s *Service) provider(poolID, name string) (*Pool, *IdentityProvider, error
 	}
 	idp := p.Providers[name]
 	if idp == nil {
-		return nil, nil, errNoProvider(name)
+		return nil, nil, errNoProvider(name, p.ID)
 	}
 	return p, idp, nil
 }
@@ -139,7 +142,7 @@ func (s *Service) getIdentityProviderByIdentifier(c *core.Ctx, in *idpInput) (an
 			return map[string]any{"IdentityProvider": idp}, nil
 		}
 	}
-	return nil, errNoProvider(in.IdpIdentifier)
+	return nil, errNoProvider(in.IdpIdentifier, p.ID)
 }
 
 func (s *Service) updateIdentityProvider(c *core.Ctx, in *idpInput) (any, error) {

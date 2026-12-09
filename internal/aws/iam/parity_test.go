@@ -54,7 +54,7 @@ func TestSSHPublicKeys(t *testing.T) {
 	if _, err := c.UploadSSHPublicKey(ctx, &iam.UploadSSHPublicKeyInput{UserName: aws.String("u"), SSHPublicKeyBody: aws.String(body)}); code(err) != "DuplicateSSHPublicKey" {
 		t.Errorf("duplicate upload: %q", code(err))
 	}
-	if _, err := c.UploadSSHPublicKey(ctx, &iam.UploadSSHPublicKeyInput{UserName: aws.String("u"), SSHPublicKeyBody: aws.String("not a key")}); code(err) != "InvalidPublicKey" {
+	if _, err := c.UploadSSHPublicKey(ctx, &iam.UploadSSHPublicKeyInput{UserName: aws.String("u"), SSHPublicKeyBody: aws.String("not a key")}); code(err) != "UnrecognizedPublicKeyEncoding" {
 		t.Errorf("bad key: %q", code(err))
 	}
 	for enc, want := range map[types.EncodingType]string{types.EncodingTypeSsh: "ssh-ed25519 ", types.EncodingTypePem: "-----BEGIN PUBLIC KEY-----"} {

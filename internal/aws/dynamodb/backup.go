@@ -72,12 +72,12 @@ func (b *Backup) details() map[string]any {
 func (b *Backup) description() map[string]any {
 	t := b.Table
 	src := map[string]any{"TableName": t.Name, "TableId": t.ID, "TableArn": t.arn(), "TableSizeBytes": t.size(), "KeySchema": t.Keys,
-		"TableCreationDateTime": core.Unix(t.Created), "ProvisionedThroughput": throughputDesc(t.Throughput), "ItemCount": len(t.Items), "BillingMode": t.Billing}
+		"TableCreationDateTime": core.Unix(t.Created), "ProvisionedThroughput": throughputDesc(t.Throughput, time.Time{}, time.Time{}), "ItemCount": len(t.Items), "BillingMode": t.Billing}
 	feat := map[string]any{}
 	if len(t.GSIs) > 0 {
 		var l []map[string]any
 		for _, ix := range t.GSIs {
-			l = append(l, map[string]any{"IndexName": ix.IndexName, "KeySchema": ix.KeySchema, "Projection": ix.Projection, "ProvisionedThroughput": throughputDesc(ix.ProvisionedThroughput)})
+			l = append(l, map[string]any{"IndexName": ix.IndexName, "KeySchema": ix.KeySchema, "Projection": ix.Projection, "ProvisionedThroughput": throughputDesc(ix.ProvisionedThroughput, time.Time{}, time.Time{})})
 		}
 		feat["GlobalSecondaryIndexes"] = l
 	}
@@ -113,7 +113,9 @@ func (s *Service) createBackup(c *core.Ctx, in *struct{ TableName, BackupName st
 		Account: t.Account, Region: t.Region, Created: now, Table: t.clone()}
 	s.st.Backups[b.Arn] = b
 	s.j.Put("b/"+b.Arn, b)
-	return map[string]any{"BackupDetails": b.details()}, nil
+	d := b.details()
+	d["BackupStatus"] = "CREATING" // it is ready by the time anyone asks
+	return map[string]any{"BackupDetails": d}, nil
 }
 
 func (s *Service) listBackups(c *core.Ctx, in *struct {

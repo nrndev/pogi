@@ -45,13 +45,37 @@ func rtFreePort(t *testing.T) int {
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
+// rtBin is the pogi binary the port tests run, built once per test run. Each test used to build its own: three
+// full builds (with -race in the gate) on a busy machine outlasted the package's time limit, though each test alone
+// passed. TestMain removes it.
+var rtBin struct {
+	once      sync.Once
+	dir, path string
+	out       []byte
+	err       error
+}
+
 func rtBuildPogi(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "pogi")
-	if out, err := exec.Command("go", append(goBuildArgs(), "-o", bin, ".")...).CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
+	rtBin.once.Do(func() {
+		if rtBin.dir, rtBin.err = os.MkdirTemp("", "pogi-rt-"); rtBin.err != nil {
+			return
+		}
+		rtBin.path = filepath.Join(rtBin.dir, "pogi")
+		rtBin.out, rtBin.err = exec.Command("go", append(goBuildArgs(), "-o", rtBin.path, ".")...).CombinedOutput()
+	})
+	if rtBin.err != nil {
+		t.Fatalf("build: %v\n%s", rtBin.err, rtBin.out)
 	}
-	return bin
+	return rtBin.path
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if rtBin.dir != "" {
+		os.RemoveAll(rtBin.dir)
+	}
+	os.Exit(code)
 }
 
 func rtPogiCmd(t *testing.T, bin string, args ...string) (*exec.Cmd, *rtBuf) {

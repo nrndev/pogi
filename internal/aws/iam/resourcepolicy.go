@@ -29,7 +29,7 @@ type resourcePolicy struct {
 
 // resources say what a policy of each service is called.
 var policyNames = map[string]string{"sqs": "the queue policy of", "sns": "the topic policy of", "kms": "the key policy of",
-	"lambda": "the function policy of", "secretsmanager": "the resource policy of secret"}
+	"lambda": "the function policy of", "secretsmanager": "the resource policy of secret", "dynamodb": "the resource policy of table"}
 
 // resourcePolicyOf finds the policy of the resource an access names. ok is false when the resource has
 // no policy kind here, or does not exist (the service answers that itself).
@@ -49,7 +49,7 @@ func (s *Service) resourcePolicyOf(hub *core.Hub, a access) (rp resourcePolicy, 
 		}
 		doc, owner, found := bp.BucketPolicy(bucket)
 		return resourcePolicy{doc: doc, owner: owner, label: "the bucket policy of `" + bucket + "`"}, found
-	case "sqs", "sns", "kms", "lambda", "secretsmanager":
+	case "sqs", "sns", "kms", "lambda", "secretsmanager", "dynamodb":
 		src, isSrc := hub.Service(svc).(policySource)
 		if !isSrc || !strings.HasPrefix(action, svc+":") {
 			return rp, false
@@ -58,7 +58,7 @@ func (s *Service) resourcePolicyOf(hub *core.Hub, a access) (rp resourcePolicy, 
 		return resourcePolicy{doc, account, policyNames[svc] + " " + name, svc == "kms"}, found
 	case "iam":
 		role, isRole := strings.CutPrefix(res, "role/")
-		if !isRole || !strings.HasPrefix(action, "sts:assumerole") {
+		if !isRole || !(strings.HasPrefix(action, "sts:assumerole") || action == "sts:tagsession" || action == "sts:setsourceidentity") {
 			return rp, false
 		}
 		role = role[strings.LastIndex(role, "/")+1:]
@@ -135,7 +135,7 @@ func policyPrincipal(p any, who actor, keys map[string]string) (direct, viaAccou
 func (s *Service) SessionPolicies(inline string, arns []string) ([]string, error) {
 	var docs []string
 	if inline != "" {
-		if err := checkDoc(inline, false); err != nil {
+		if err := checkDoc(inline, false, true); err != nil {
 			return nil, err
 		}
 		docs = append(docs, inline)

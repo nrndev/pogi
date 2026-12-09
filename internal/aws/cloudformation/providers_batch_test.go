@@ -7,11 +7,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/apigateway"
+	apigtypes "github.com/aws/aws-sdk-go-v2/service/apigateway/types"
 	"github.com/aws/aws-sdk-go-v2/service/appconfig"
 	"github.com/aws/aws-sdk-go-v2/service/appsync"
 	"github.com/aws/aws-sdk-go-v2/service/athena"
@@ -467,7 +469,8 @@ func TestDataTypes(t *testing.T) {
 "Assoc":{"Type":"AWS::SSM::Association","Properties":{"Name":{"Ref":"Doc"},"AssociationName":"nightly","Targets":[{"Key":"InstanceIds","Values":["i-0123456789abcdef0"]}],"ScheduleExpression":"rate(1 day)"}},
 "Vault":{"Type":"AWS::Backup::BackupVault","Properties":{"BackupVaultName":"vault"}},
 "Plan":{"Type":"AWS::Backup::BackupPlan","Properties":{"BackupPlan":{"BackupPlanName":"daily","BackupPlanRule":[{"RuleName":"d","TargetBackupVault":{"Ref":"Vault"},"ScheduleExpression":"cron(0 5 * * ? *)","Lifecycle":{"DeleteAfterDays":30}}]}}},
-"Sel":{"Type":"AWS::Backup::BackupSelection","Properties":{"BackupPlanId":{"Ref":"Plan"},"BackupSelection":{"SelectionName":"all","IamRoleArn":{"Fn::GetAtt":["Role","Arn"]},"Resources":["arn:aws:dynamodb:us-east-1:000000000000:table/t"]}}},
+"BkRole":{"Type":"AWS::IAM::Role","Properties":{"AssumeRolePolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"backup.amazonaws.com"},"Action":"sts:AssumeRole"}]}}},
+"Sel":{"Type":"AWS::Backup::BackupSelection","Properties":{"BackupPlanId":{"Ref":"Plan"},"BackupSelection":{"SelectionName":"all","IamRoleArn":{"Fn::GetAtt":["BkRole","Arn"]},"Resources":["arn:aws:dynamodb:us-east-1:000000000000:table/t"]}}},
 "App":{"Type":"AWS::KinesisAnalyticsV2::Application","Properties":{"ApplicationName":"flink","RuntimeEnvironment":"FLINK-1_18","ServiceExecutionRole":{"Fn::GetAtt":["Role","Arn"]}}}},
 "Outputs":{"Plan":{"Value":{"Ref":"Plan"}}}}`
 	st := deploy(t, c, "data", fmt.Sprintf(tpl, "a", "one"))
@@ -566,13 +569,17 @@ func TestApiGatewayModels(t *testing.T) {
 	st := deploy(t, c, "models", tpl)
 	wantStatus(t, c, st, types.StackStatusCreateComplete)
 	api := aws.String(outputs(st)["Api"])
-	if m := must(a.GetModels(ctx, &apigateway.GetModelsInput{RestApiId: api})).Items; len(m) != 1 || aws.ToString(m[0].Name) != "Pet" {
+	// AWS gives every REST API the models Empty and Error; the template adds Pet.
+	if m := must(a.GetModels(ctx, &apigateway.GetModelsInput{RestApiId: api})).Items; !slices.ContainsFunc(m, func(x apigtypes.Model) bool { return aws.ToString(x.Name) == "Pet" }) {
 		t.Fatalf("models %+v", m)
 	}
 	if v := must(a.GetRequestValidators(ctx, &apigateway.GetRequestValidatorsInput{RestApiId: api})).Items; len(v) != 1 || !v[0].ValidateRequestBody {
 		t.Fatalf("validators %+v", v)
 	}
-	if g := must(a.GetGatewayResponses(ctx, &apigateway.GetGatewayResponsesInput{RestApiId: api})).Items; len(g) != 1 {
+	// GetGatewayResponses lists AWS's defaults too; the template's DEFAULT_4XX is the one that is not a default.
+	if g := must(a.GetGatewayResponses(ctx, &apigateway.GetGatewayResponsesInput{RestApiId: api})).Items; !slices.ContainsFunc(g, func(x apigtypes.GatewayResponse) bool {
+		return x.ResponseType == apigtypes.GatewayResponseTypeDefault4xx && !x.DefaultResponse && x.ResponseParameters["gatewayresponse.header.Access-Control-Allow-Origin"] == "'*'"
+	}) {
 		t.Fatalf("gateway responses %+v", g)
 	}
 	root := must(a.GetResources(ctx, &apigateway.GetResourcesInput{RestApiId: api})).Items[0]
@@ -594,7 +601,8 @@ func TestTableAndSecretTypes(t *testing.T) {
 "Inline":{"Type":"AWS::SNS::TopicInlinePolicy","Properties":{"TopicArn":{"Ref":"Topic"},"PolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sns:Publish","Resource":{"Ref":"Topic"}}]}}},
 "Secret":{"Type":"AWS::SecretsManager::Secret","Properties":{"Name":"rotating"}},
 "Fn":{"Type":"AWS::Lambda::Function","Properties":{"Runtime":"python3.12","Handler":"i.h","Role":"arn:aws:iam::000000000000:role/r","Code":{"ZipFile":"def h(e,c): return 1"}}},
-"Rot":{"Type":"AWS::SecretsManager::RotationSchedule","Properties":{"SecretId":{"Ref":"Secret"},"RotationLambdaArn":{"Fn::GetAtt":["Fn","Arn"]},"RotateImmediatelyOnUpdate":false,"RotationRules":{"AutomaticallyAfterDays":30}}}},
+"Perm":{"Type":"AWS::Lambda::Permission","Properties":{"FunctionName":{"Ref":"Fn"},"Action":"lambda:InvokeFunction","Principal":"secretsmanager.amazonaws.com"}},
+"Rot":{"Type":"AWS::SecretsManager::RotationSchedule","DependsOn":"Perm","Properties":{"SecretId":{"Ref":"Secret"},"RotationLambdaArn":{"Fn::GetAtt":["Fn","Arn"]},"RotateImmediatelyOnUpdate":false,"RotationRules":{"AutomaticallyAfterDays":30}}}},
 "Outputs":{"Plain":{"Value":{"Ref":"Plain"}}}}`
 	st := deploy(t, c, "tbl", fmt.Sprintf(tpl, ""))
 	wantStatus(t, c, st, types.StackStatusCreateComplete)
@@ -622,7 +630,8 @@ func TestInfraTypes(t *testing.T) {
 "Svc":{"Type":"AWS::ServiceDiscovery::Service","Properties":{"Name":"api","NamespaceId":{"Fn::GetAtt":["Ns","Id"]},"DnsConfig":{"RoutingPolicy":"MULTIVALUE","DnsRecords":[{"Type":"A","TTL":60}]}}},
 "Inst":{"Type":"AWS::ServiceDiscovery::Instance","Properties":{"ServiceId":{"Ref":"Svc"},"InstanceId":"one","InstanceAttributes":{"AWS_INSTANCE_IPV4":"10.9.1.5"}}},
 "Logs":{"Type":"AWS::S3::Bucket"},
-"Trail":{"Type":"AWS::CloudTrail::Trail","Properties":{"S3BucketName":{"Ref":"Logs"},"IsLogging":true,"IsMultiRegionTrail":%s,"EventSelectors":[{"ReadWriteType":"All","IncludeManagementEvents":true}]}},
+"LogsPolicy":{"Type":"AWS::S3::BucketPolicy","Properties":{"Bucket":{"Ref":"Logs"},"PolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"cloudtrail.amazonaws.com"},"Action":["s3:GetBucketAcl","s3:PutObject"],"Resource":"*"}]}}},
+"Trail":{"Type":"AWS::CloudTrail::Trail","DependsOn":"LogsPolicy","Properties":{"S3BucketName":{"Ref":"Logs"},"IsLogging":true,"IsMultiRegionTrail":%s,"EventSelectors":[{"ReadWriteType":"All","IncludeManagementEvents":true}]}},
 "Role":{"Type":"AWS::IAM::Role","Properties":{"AssumeRolePolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"codebuild.amazonaws.com"},"Action":"sts:AssumeRole"}]}}},
 "Build":{"Type":"AWS::CodeBuild::Project","Properties":{"Name":"build","ServiceRole":{"Fn::GetAtt":["Role","Arn"]},"Source":{"Type":"NO_SOURCE","BuildSpec":"version: 0.2\nphases: {build: {commands: [echo hi]}}"},"Artifacts":{"Type":"NO_ARTIFACTS"},
  "Environment":{"Type":"LINUX_CONTAINER","Image":"aws/codebuild/standard:7.0","ComputeType":"BUILD_GENERAL1_SMALL"},"TimeoutInMinutes":%s}},
