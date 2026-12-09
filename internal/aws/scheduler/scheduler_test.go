@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/nrndev/pogi/internal/aws/generic"
 	schedsvc "github.com/nrndev/pogi/internal/aws/scheduler"
 	snssvc "github.com/nrndev/pogi/internal/aws/sns"
 	sqssvc "github.com/nrndev/pogi/internal/aws/sqs"
@@ -32,7 +33,11 @@ func must[T any](v T, err error) T {
 
 func setup(t *testing.T) (*schedsvc.Service, *scheduler.Client, *sqs.Client) {
 	var svc *schedsvc.Service
-	_, url := core.ServeTest(t, func(h *core.Hub) core.Service { svc = schedsvc.New(h); return svc },
+	_, url := core.ServeTest(t, func(h *core.Hub) core.Service {
+		h.CheckInput = generic.CheckInput // the model's input limits, as pogi's server sets them
+		svc = schedsvc.New(h)
+		return svc
+	},
 		func(h *core.Hub) core.Service { return sqssvc.New(h) })
 	cfg := awstest.Config(t, url)
 	return svc, scheduler.NewFromConfig(cfg), sqs.NewFromConfig(cfg)
@@ -151,7 +156,11 @@ func TestRecurringScheduleCRUD(t *testing.T) {
 // floci #1265 and #1669: universal targets aws-sdk:sns:publish and aws-sdk:sqs:sendMessage run the API call.
 func TestUniversalTargets(t *testing.T) {
 	var svc *schedsvc.Service
-	_, url := core.ServeTest(t, func(h *core.Hub) core.Service { svc = schedsvc.New(h); return svc },
+	_, url := core.ServeTest(t, func(h *core.Hub) core.Service {
+		h.CheckInput = generic.CheckInput // the model's input limits, as pogi's server sets them
+		svc = schedsvc.New(h)
+		return svc
+	},
 		func(h *core.Hub) core.Service { return sqssvc.New(h) }, func(h *core.Hub) core.Service { return snssvc.New(h) })
 	cfg := awstest.Config(t, url)
 	sc, sq := scheduler.NewFromConfig(cfg), sqs.NewFromConfig(cfg)
@@ -203,4 +212,39 @@ func TestTargetRoleAndInputChecks(t *testing.T) {
 	// JSON with a context attribute, and non-JSON for a non-templated target, are fine.
 	must(0, create("ok1", fn, role, `{"n":<aws.scheduler.attempt-number>}`))
 	must(0, create("ok2", "arn:aws:sqs:us-east-1:000000000000:q", role, "plain text"))
+}
+
+// A schedule with no time zone or retry policy reads back AWS's defaults.
+func TestGetScheduleDefaults(t *testing.T) {
+	_, sc, _ := setup(t)
+	must(sc.CreateSchedule(ctx, &scheduler.CreateScheduleInput{Name: aws.String("d"), ScheduleExpression: aws.String("rate(1 hour)"), FlexibleTimeWindow: off,
+		Target: &types.Target{Arn: aws.String("arn:aws:sqs:us-east-1:000000000000:q"), RoleArn: aws.String(role)}}))
+	got := must(sc.GetSchedule(ctx, &scheduler.GetScheduleInput{Name: aws.String("d")}))
+	rp := got.Target.RetryPolicy
+	if *got.ScheduleExpressionTimezone != "UTC" || *rp.MaximumEventAgeInSeconds != 86400 || *rp.MaximumRetryAttempts != 185 {
+		t.Fatalf("defaults: %q %+v", *got.ScheduleExpressionTimezone, rp)
+	}
+}
+
+// A run that cannot be delivered, with no retries left, lands in the dead-letter queue with the failure's detail.
+func TestDeadLetterAfterFailedDelivery(t *testing.T) {
+	svc, sc, sq := setup(t)
+	dlqArn, _ := queue(sq, "dlq")
+	dlq := must(sq.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String("dlq")}))
+	when := time.Now().Add(time.Minute).UTC()
+	must(sc.CreateSchedule(ctx, &scheduler.CreateScheduleInput{Name: aws.String("dead"), FlexibleTimeWindow: off,
+		ScheduleExpression: aws.String("at(" + when.Format("2006-01-02T15:04:05") + ")"),
+		Target: &types.Target{Arn: aws.String("arn:aws:sqs:us-east-1:000000000000:ghost"), RoleArn: aws.String(role), Input: aws.String("payload"),
+			RetryPolicy:      &types.RetryPolicy{MaximumRetryAttempts: aws.Int32(0)},
+			DeadLetterConfig: &types.DeadLetterConfig{Arn: aws.String(dlqArn)}}}))
+	svc.Tick(when.Add(time.Second))
+	r := must(sq.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{QueueUrl: dlq.QueueUrl, MessageAttributeNames: []string{"All"}}))
+	if len(r.Messages) != 1 {
+		t.Fatalf("dead letters: %d", len(r.Messages))
+	}
+	m := r.Messages[0]
+	if got := *m.MessageAttributes["ERROR_CODE"].StringValue; got != "AWS.SimpleQueueService.NonExistentQueue" ||
+		*m.MessageAttributes["RETRY_ATTEMPTS"].StringValue != "0" || !strings.Contains(*m.Body, `"MessageBody":"payload"`) {
+		t.Fatalf("dead letter: %s %v", *m.Body, m.MessageAttributes)
+	}
 }

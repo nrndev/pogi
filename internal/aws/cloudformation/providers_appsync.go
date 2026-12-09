@@ -155,7 +155,7 @@ func init() {
 	register("AWS::Scheduler::ScheduleGroup", &provider{
 		create: func(c *pctx, p map[string]any) (string, map[string]any, error) {
 			name := or(str(p["Name"]), c.name(64, false))
-			in := map[string]any{}
+			in := map[string]any{"ClientToken": c.name(36, false)} // Scheduler wants a token on group calls
 			if t := tagList(p["Tags"]); len(t) > 0 {
 				in["Tags"] = t
 			}
@@ -166,7 +166,7 @@ func init() {
 			return name, map[string]any{"Arn": out.ScheduleGroupArn, "Name": name}, nil
 		},
 		del: func(c *pctx, phys string, p map[string]any) error {
-			return c.rest("scheduler", "DELETE", "/schedule-groups/"+url.PathEscape(phys), nil, nil)
+			return c.rest("scheduler", "DELETE", "/schedule-groups/"+url.PathEscape(phys)+"?clientToken="+url.QueryEscape(c.name(36, false)), nil, nil)
 		},
 	})
 }

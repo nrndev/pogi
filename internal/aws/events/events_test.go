@@ -458,6 +458,7 @@ func TestCronSpecials(t *testing.T) {
 		"cron(0 12 LW * ? *)":     "2026-01-30 12:00", // 31 Jan 2026 is a Saturday
 		"cron(0 12 3W * ? *)":     "2026-01-02 12:00", // 3 Jan is a Saturday, so the Friday
 		"cron(15 10 ? * 6L *)":    "2026-01-30 10:15", // last Friday
+		"cron(0 12 ? * L *)":      "2026-01-03 12:00", // L alone: every Saturday, not only the month's last
 		"cron(0 12 ? * 3#2 *)":    "2026-01-13 12:00", // second Tuesday
 		"cron(0/30 20-2 ? * * *)": "2026-01-01 00:00", // the hour range wraps past midnight
 	} {
