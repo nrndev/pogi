@@ -114,6 +114,8 @@ func parseCron(arg string) (Schedule, error) {
 	c.month = field(f[3], 1, 12, monthNames)
 	switch d := f[4]; {
 	case d == "?":
+	case d == "L": // a lone L is the last day of every week: each Saturday (nL is the last weekday n of the month)
+		c.dow = field("7", 1, 7, dayNames)
 	case strings.HasSuffix(d, "L") && len(d) > 1:
 		c.dowOf, err = cronValue(strings.TrimSuffix(d, "L"), 1, 7, dayNames)
 		c.dowLast = c.dowOf
