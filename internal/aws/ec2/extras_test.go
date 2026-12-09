@@ -80,12 +80,13 @@ func TestTransitGateways(t *testing.T) {
 	}
 
 	peer := must(c.CreateTransitGatewayPeeringAttachment(ctx, &ec2.CreateTransitGatewayPeeringAttachmentInput{TransitGatewayId: a.TransitGatewayId,
-		PeerTransitGatewayId: b.TransitGatewayId, PeerAccountId: aws.String("000000000000"), PeerRegion: aws.String("us-east-1")})).TransitGatewayPeeringAttachment
-	if peer.State != types.TransitGatewayAttachmentStatePendingAcceptance || *peer.RequesterTgwInfo.TransitGatewayId != *a.TransitGatewayId || *peer.AccepterTgwInfo.Region != "us-east-1" {
+		PeerTransitGatewayId: b.TransitGatewayId, PeerAccountId: aws.String("000000000000"), PeerRegion: aws.String("us-west-2")})).TransitGatewayPeeringAttachment
+	if peer.State != types.TransitGatewayAttachmentStatePendingAcceptance || *peer.RequesterTgwInfo.TransitGatewayId != *a.TransitGatewayId || *peer.AccepterTgwInfo.Region != "us-west-2" {
 		t.Fatalf("peering = %+v", peer)
 	}
 	roundTrip(t, hub)
-	acc := must(c.AcceptTransitGatewayPeeringAttachment(ctx, &ec2.AcceptTransitGatewayPeeringAttachmentInput{TransitGatewayAttachmentId: peer.TransitGatewayAttachmentId})).TransitGatewayPeeringAttachment
+	west := ec2.NewFromConfig(func() aws.Config { cfg := awstest.Config(t, url); cfg.Region = "us-west-2"; return cfg }())
+	acc := must(west.AcceptTransitGatewayPeeringAttachment(ctx, &ec2.AcceptTransitGatewayPeeringAttachmentInput{TransitGatewayAttachmentId: peer.TransitGatewayAttachmentId})).TransitGatewayPeeringAttachment
 	if acc.State != types.TransitGatewayAttachmentStateAvailable {
 		t.Fatalf("accepted = %+v", acc)
 	}

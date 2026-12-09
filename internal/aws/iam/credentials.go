@@ -121,7 +121,7 @@ func (s *Service) createVirtualMFADevice(c *core.Ctx, in *struct {
 	if err := checkName("virtualMFADeviceName", in.VirtualMFADeviceName, 226); err != nil {
 		return nil, err
 	}
-	if err := checkTags(in.Tags, false); err != nil {
+	if err := checkTags(in.Tags, false, true); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()

@@ -7,6 +7,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **IAM: SAML encryption and more of policy simulation.** SAML providers take private keys (up to 10) and an assertion encryption mode. `SimulateCustomPolicy` and `SimulatePrincipalPolicy` report the permissions boundary's decision, and `ListEntitiesForPolicy` takes a usage filter.
+
+### Changed
+
+- **S3 answers bad requests as S3 does.** Copy, range, checksum, multipart, ACL, Block Public Access, object lock and delete calls return S3's errors and headers.
+  - New buckets keep S3's defaults, Block Public Access on and ACLs off, and now enforce them. A public bucket policy or a public ACL on a new bucket is refused with `AccessDenied`, as on AWS. Call `DeletePublicAccessBlock` first.
+  - A write to a bucket with ACLs off may carry only an owner-only canned ACL: `private`, `bucket-owner-full-control` or `bucket-owner-read`.
+- **IAM checks more, with AWS's wording.** Policy syntax errors and trust policy principals are checked as AWS checks them. Policies under `aws-service-role/` can't be attached. `ListPolicies` no longer returns tags or descriptions, and inline policy names match whatever their case.
+
 ## [0.4.2] - 2026-12-10
 
 ### Added
