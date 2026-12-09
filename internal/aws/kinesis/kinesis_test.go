@@ -67,6 +67,7 @@ func read(t *testing.T, c *kinesis.Client, stream, shard string) []types.Record 
 func TestWriteThroughputQuota(t *testing.T) {
 	once := func(o *kinesis.Options) { o.RetryMaxAttempts = 1 } // see the throttle error, not a retry
 	c, _ := setup(t)
+	kinesissvc.FreezeQuotas(t) // the quota refills 1 MiB a second: a slow machine would see it refill between writes
 	must(c.CreateStream(ctx, &kinesis.CreateStreamInput{StreamName: aws.String("hot"), ShardCount: aws.Int32(1)}))
 	big := make([]byte, 1<<20-64)
 	must(c.PutRecord(ctx, &kinesis.PutRecordInput{StreamName: aws.String("hot"), PartitionKey: aws.String("k"), Data: big}))
@@ -79,8 +80,7 @@ func TestWriteThroughputQuota(t *testing.T) {
 	if n := len(read(t, c, "hot", "shardId-000000000000")); n != 2 {
 		t.Fatalf("shard holds %d records, want 2", n)
 	}
-	// PutRecords on a fresh stream, all three in one call: the quota refills at 1 MiB a second, so separate
-	// calls on a slow machine could see it refilled in between
+	// PutRecords on a fresh stream, all three in one call
 	must(c.CreateStream(ctx, &kinesis.CreateStreamInput{StreamName: aws.String("hot2"), ShardCount: aws.Int32(1)}))
 	entry := types.PutRecordsRequestEntry{PartitionKey: aws.String("k"), Data: big}
 	out := must(c.PutRecords(ctx, &kinesis.PutRecordsInput{StreamName: aws.String("hot2"), Records: []types.PutRecordsRequestEntry{entry, entry, entry}}, once))

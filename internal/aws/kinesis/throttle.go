@@ -1,6 +1,7 @@
 package kinesis
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/nrndev/pogi/internal/core"
@@ -12,8 +13,15 @@ type bucket struct {
 	at     time.Time
 }
 
+// frozen, when a test sets it, is the quotas' clock: they stop refilling, so quota tests
+// give the same answer on a slow machine as on a fast one.
+var frozen atomic.Pointer[time.Time]
+
 func (b *bucket) refill(rate, cap float64) {
 	now := time.Now()
+	if f := frozen.Load(); f != nil {
+		now = *f
+	}
 	if b.at.IsZero() {
 		b.tokens = cap
 	} else {
