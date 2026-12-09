@@ -22,21 +22,27 @@ import (
 
 // Execution is a run of a pipeline.
 type Execution struct {
-	ID        string                       `json:"id"`
-	Pipeline  string                       `json:"pipeline"`
-	Version   int                          `json:"version"`
-	Status    string                       `json:"status"` // InProgress | Stopping | Stopped | Succeeded | Failed
-	Summary   string                       `json:"summary,omitempty"`
-	Stopped   string                       `json:"stopped,omitempty"` // why it was stopped
-	Mode      string                       `json:"mode"`
-	Trigger   string                       `json:"trigger"`
-	Started   time.Time                    `json:"started"`
-	Updated   time.Time                    `json:"updated"`
-	Stages    map[string]string            `json:"stages"`    // stage → status
-	Actions   []*ActionRun                 `json:"actions"`   // oldest first
-	Artifacts map[string]location          `json:"artifacts"` // artifact → where it is
-	Outputs   map[string]map[string]string `json:"outputs"`   // namespace → variables; "variables" are the pipeline's
-	Revisions []revision                   `json:"revisions,omitempty"`
+	ID          string                       `json:"id"`
+	Pipeline    string                       `json:"pipeline"`
+	Version     int                          `json:"version"`
+	Status      string                       `json:"status"` // InProgress | Stopping | Stopped | Succeeded | Failed
+	Summary     string                       `json:"summary,omitempty"`
+	Stopped     string                       `json:"stopped,omitempty"` // why it was stopped
+	Mode        string                       `json:"mode"`
+	Trigger     string                       `json:"trigger"`
+	TriggerType string                       `json:"triggerType,omitempty"`
+	Token       string                       `json:"token,omitempty"` // the clientRequestToken it started with
+	Type        string                       `json:"type,omitempty"`  // ROLLBACK, else STANDARD
+	RollbackOf  string                       `json:"rollbackOf,omitempty"`
+	Override    map[string]string            `json:"override,omitempty"` // source action → revision to read
+	Started     time.Time                    `json:"started"`
+	Updated     time.Time                    `json:"updated"`
+	Stages      map[string]string            `json:"stages"`    // stage → status
+	Actions     []*ActionRun                 `json:"actions"`   // oldest first
+	Artifacts   map[string]location          `json:"artifacts"` // artifact → where it is
+	Outputs     map[string]map[string]string `json:"outputs"`   // namespace → variables; "variables" are the pipeline's
+	Revisions   []revision                   `json:"revisions,omitempty"`
+	HeldAt      string                       `json:"-"` // the stage whose closed transition it waits at
 }
 
 type location struct {
@@ -71,8 +77,15 @@ type ActionRun struct {
 	Summary       string            `json:"summary,omitempty"`
 	External      string            `json:"external,omitempty"` // build, stack, deployment, job or execution
 	Token         string            `json:"token,omitempty"`    // a manual approval's
-	Job           string            `json:"job,omitempty"`      // a Lambda invoke's
-	Result        string            `json:"result,omitempty"`   // what PutApprovalResult or PutJob*Result said
+	Job           string            `json:"job,omitempty"`      // a Lambda invoke's or custom action's
+	Type          typeID            `json:"type"`
+	Custom        bool              `json:"custom,omitempty"` // a custom action: a worker polls for its job
+	AckNonce      string            `json:"ackNonce,omitempty"`
+	By            string            `json:"by,omitempty"`      // who approved or rejected it
+	Acked         bool              `json:"acked,omitempty"`   // the worker acknowledged the job
+	Nonces        []string          `json:"nonces,omitempty"`  // handed out by PollForJobs, valid until the job is acknowledged
+	Pending       []artifact        `json:"pending,omitempty"` // output artifacts the worker writes
+	Result        string            `json:"result,omitempty"`  // what PutApprovalResult or PutJob*Result said
 	ResultSummary string            `json:"resultSummary,omitempty"`
 	Error         *errorDetails     `json:"error,omitempty"`
 	Started       time.Time         `json:"started"`
@@ -83,6 +96,12 @@ type ActionRun struct {
 }
 
 var errStopped = errors.New("the execution was stopped")
+var errSuperseded = errors.New("a newer execution replaced this one")
+
+// actionErr is a failure CodePipeline reports under its own error code.
+type actionErr struct{ code, msg string }
+
+func (e *actionErr) Error() string { return e.msg }
 
 // poll is how often a waiting action looks again.
 const poll = 250 * time.Millisecond
@@ -117,25 +136,56 @@ func (s *Service) stopping(e *Execution) bool {
 	return e.Status == "Stopping"
 }
 
+// startDelay is how long a new execution waits before its first action, as
+// CodePipeline queues one for a moment. It lets a pipeline created and
+// changed in a script settle before anything runs.
+// ponytail: fixed; AWS's wait varies.
+const startDelay = 1500 * time.Millisecond
+
+// queued waits startDelay, or until the execution is stopped or pogi closes.
+func (s *Service) queued(e *Execution) {
+	end := time.Now().Add(startDelay)
+	for time.Now().Before(end) && !s.stopping(e) {
+		select {
+		case <-s.quit:
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // run takes an execution through the stages from the one at from; mode
 // FAILED_ACTIONS reruns only that stage's failed actions.
 func (s *Service) run(account, region string, e *Execution, d decl, from int, mode string) {
 	defer s.wg.Done()
 	status, summary := "Succeeded", ""
-	for _, st := range d.Stages[from:] {
+	if from == 0 {
+		s.queued(e)
+	}
+	for i, st := range d.Stages[from:] {
 		if s.stopping(e) {
 			status = "Stopped"
 			break
 		}
-		s.set(e, func() { e.Stages[st.Name] = "InProgress" })
-		err := s.stage(account, region, e, d, st, mode)
+		err := error(nil)
+		if from+i > 0 && mode == "ALL_ACTIONS" { // a retry of a stage is not held
+			err = s.held(account, region, e, st.Name)
+		}
+		if err == nil {
+			s.set(e, func() { e.Stages[st.Name] = "InProgress" })
+			err = s.stage(account, region, e, d, st, mode)
+		}
 		mode = "ALL_ACTIONS"
 		if err != nil {
 			status, summary = "Failed", err.Error()
 			if errors.Is(err, errStopped) {
 				status, summary = "Stopped", ""
 			}
-			s.set(e, func() { e.Stages[st.Name] = status })
+			stageStatus := status
+			if errors.Is(err, errSuperseded) {
+				status, summary, stageStatus = "Superseded", "", "Cancelled"
+			}
+			s.set(e, func() { e.Stages[st.Name] = stageStatus })
 			break
 		}
 		s.set(e, func() { e.Stages[st.Name] = "Succeeded" })
@@ -204,6 +254,7 @@ func (s *Service) action(account, region string, e *Execution, d decl, stage str
 		j.config[k] = e.resolve(v)
 	}
 	var missing []string
+	j.inputs = []artifact{}
 	for _, in := range a.InputArtifacts {
 		loc, ok := e.Artifacts[in.Name]
 		if !ok {
@@ -211,8 +262,8 @@ func (s *Service) action(account, region string, e *Execution, d decl, stage str
 		}
 		j.inputs = append(j.inputs, artifact{in.Name, loc})
 	}
-	j.r = &ActionRun{ID: core.UUID(), Stage: stage, Name: a.Name, Status: "InProgress", Started: now, Updated: now,
-		Input: map[string]any{"actionTypeId": a.ActionTypeId, "configuration": a.Configuration, "resolvedConfiguration": j.config,
+	j.r = &ActionRun{ID: core.UUID(), Stage: stage, Name: a.Name, Type: typeID(a.ActionTypeId), Status: "InProgress", Started: now, Updated: now,
+		Input: map[string]any{"actionTypeId": map[string]string{"__type": "ActionTypeId", "category": a.ActionTypeId.Category, "owner": a.ActionTypeId.Owner, "provider": a.ActionTypeId.Provider, "version": a.ActionTypeId.Version}, "configuration": a.Configuration, "resolvedConfiguration": j.config,
 			"roleArn": a.RoleArn, "region": cmp.Or(a.Region, region), "inputArtifacts": j.inputs, "namespace": a.Namespace}}
 	e.Actions = append(e.Actions, j.r)
 	s.mu.Unlock()
@@ -230,6 +281,9 @@ func (s *Service) action(account, region string, e *Execution, d decl, stage str
 		r.Status = "Abandoned"
 	case err != nil:
 		r.Status, r.Error = "Failed", &errorDetails{"JobFailed", err.Error()}
+		if ae := new(actionErr); errors.As(err, &ae) {
+			r.Error = &errorDetails{ae.code, ae.msg}
+		}
 	default:
 		r.Status = "Succeeded"
 		for _, o := range r.Outputs {
@@ -245,6 +299,9 @@ func (s *Service) action(account, region string, e *Execution, d decl, stage str
 // do runs the action's provider.
 func (j *job) do() error {
 	t := j.a.ActionTypeId
+	if t.Owner == "Custom" {
+		return j.custom()
+	}
 	switch t.Category + "/" + t.Owner + "/" + t.Provider {
 	case "Source/AWS/S3":
 		return j.s3Source()
@@ -281,6 +338,9 @@ func (j *job) set(f func()) { j.s.set(j.e, f) }
 // wait polls check until it is done, the execution stops or pogi closes.
 func (j *job) wait(check func() (bool, error)) error {
 	for {
+		j.s.mu.Lock()
+		wake := j.s.wake
+		j.s.mu.Unlock()
 		if done, err := check(); done || err != nil {
 			return err
 		}
@@ -290,33 +350,51 @@ func (j *job) wait(check func() (bool, error)) error {
 		select {
 		case <-j.s.quit:
 			return errStopped
+		case <-wake:
 		case <-time.After(poll):
 		}
 	}
+}
+
+// store is the artifact store for a region.
+func (d decl) store(region string) *store {
+	if st, ok := d.ArtifactStores[region]; ok {
+		return &st
+	}
+	return d.ArtifactStore
 }
 
 // out is a new location in the artifact store, named as CodePipeline names
 // them: <pipeline>/<artifact>/<random>, cut to 20 and 10 characters.
 func (j *job) out(name string) location {
 	bucket := ""
-	if st, ok := j.d.ArtifactStores[j.region]; ok {
+	if st := j.d.store(j.region); st != nil {
 		bucket = st.Location
-	} else if j.d.ArtifactStore != nil {
-		bucket = j.d.ArtifactStore.Location
 	}
 	return location{bucket, path.Join(j.d.Name[:min(20, len(j.d.Name))], name[:min(10, len(name))], core.RandString(7, core.AlphaNum))}
 }
 
-func (j *job) get(l location) ([]byte, http.Header, error) {
-	status, h, body := j.s.hub.Do(j.account, j.region, "s3", http.MethodGet, (&url.URL{Path: "/" + l.Bucket + "/" + l.Key}).EscapedPath(), nil, nil)
+func (j *job) get(l location) ([]byte, http.Header, error) { return j.getVersion(l, "") }
+
+// getVersion reads an S3 object, at one version when version is set.
+func (j *job) getVersion(l location, version string) ([]byte, http.Header, error) {
+	path := (&url.URL{Path: "/" + l.Bucket + "/" + l.Key}).EscapedPath()
+	if version != "" {
+		path += "?versionId=" + url.QueryEscape(version)
+	}
+	status, h, body := j.s.hub.Do(j.account, j.region, "s3", http.MethodGet, path, nil, nil)
 	if status != http.StatusOK {
-		return nil, nil, fmt.Errorf("cannot get s3://%s/%s (HTTP %d)", l.Bucket, l.Key, status)
+		return nil, nil, fmt.Errorf("cannot get s3://%s/%s (HTTP %d) %s", l.Bucket, l.Key, status, strings.TrimSpace(string(body)))
 	}
 	return body, h, nil
 }
 
 func (j *job) put(l location, body []byte) error {
-	status, _, _ := j.s.hub.Do(j.account, j.region, "s3", http.MethodPut, (&url.URL{Path: "/" + l.Bucket + "/" + l.Key}).EscapedPath(), nil, body)
+	var h http.Header
+	if st := j.d.store(j.region); st != nil && st.EncryptionKey != nil && st.EncryptionKey.Type == "KMS" {
+		h = http.Header{"X-Amz-Server-Side-Encryption": {"aws:kms"}, "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id": {st.EncryptionKey.ID}}
+	}
+	status, _, _ := j.s.hub.Do(j.account, j.region, "s3", http.MethodPut, (&url.URL{Path: "/" + l.Bucket + "/" + l.Key}).EscapedPath(), h, body)
 	if status != http.StatusOK {
 		return fmt.Errorf("cannot put s3://%s/%s (HTTP %d)", l.Bucket, l.Key, status)
 	}
@@ -386,13 +464,21 @@ func zipOf(name string, body []byte) []byte {
 
 func (j *job) s3Source() error {
 	src := location{j.config["S3Bucket"], j.config["S3ObjectKey"]}
-	body, h, err := j.get(src)
+	var pin string
+	j.s.mu.Lock()
+	pin = j.e.Override[j.a.Name]
+	j.s.mu.Unlock()
+	body, h, err := j.getVersion(src, pin)
 	if err != nil {
-		return err
+		if strings.Contains(err.Error(), "NoSuchBucket") {
+			return &actionErr{"ConfigurationError", "[No bucket with the name " + src.Bucket + " was found]"}
+		}
+		return &actionErr{"RevisionUnavailable", "[The specified key does not exist.]"}
 	}
 	etag, version := strings.Trim(h.Get("ETag"), `"`), h.Get("X-Amz-Version-Id")
 	j.vars(map[string]string{"BucketName": src.Bucket, "ObjectKey": src.Key, "ETag": etag, "VersionId": version})
-	j.revision(cmp.Or(version, etag), "s3://"+src.Bucket+"/"+src.Key)
+	j.external(cmp.Or(version, etag), "Amazon S3 version id: "+cmp.Or(version, etag))
+	j.revision(cmp.Or(version, etag), "Amazon S3 version id: "+cmp.Or(version, etag))
 	return j.emit(body)
 }
 
@@ -706,8 +792,8 @@ func (j *job) ecsDeploy() error {
 
 // approval waits for PutApprovalResult with the action's token.
 func (j *job) approval() error {
-	token := core.UUID()
-	j.set(func() { j.r.Token = token })
+	token := j.r.ID // AWS makes an approval's token its action execution id
+	j.set(func() { j.r.Token, j.r.External = token, token })
 	if topic := j.config["NotificationArn"]; topic != "" {
 		msg, _ := json.Marshal(map[string]any{"approval": map[string]string{"pipelineName": j.d.Name, "stageName": j.r.Stage, "actionName": j.a.Name,
 			"token": token, "customData": j.config["CustomData"], "externalEntityLink": j.config["ExternalEntityLink"]}})
@@ -758,7 +844,7 @@ func (j *job) lambda() error {
 		"actionConfiguration": map[string]any{"configuration": map[string]string{"FunctionName": fn, "UserParameters": j.config["UserParameters"]}},
 		"inputArtifacts":      ins, "outputArtifacts": outs,
 		"artifactCredentials": map[string]string{"accessKeyId": j.account, "secretAccessKey": "test", "sessionToken": ""}}}})
-	j.set(func() { j.r.Job, j.r.External = id, id })
+	j.set(func() { j.r.Job, j.r.External, j.r.Acked = id, id, true })
 	core.Go("codepipeline.lambda", func() {
 		if _, err := j.s.hub.Invoke(arn, payload); err != nil {
 			j.set(func() {

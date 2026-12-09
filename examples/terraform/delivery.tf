@@ -11,7 +11,33 @@ resource "aws_s3_bucket" "trail_logs" {
   force_destroy = true
 }
 
+# CloudTrail writes only to a bucket whose policy lets it
+resource "aws_s3_bucket_policy" "trail_logs" {
+  bucket = aws_s3_bucket.trail_logs.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "AclCheck"
+        Effect    = "Allow"
+        Principal = { Service = "cloudtrail.amazonaws.com" }
+        Action    = "s3:GetBucketAcl"
+        Resource  = aws_s3_bucket.trail_logs.arn
+      },
+      {
+        Sid       = "Write"
+        Effect    = "Allow"
+        Principal = { Service = "cloudtrail.amazonaws.com" }
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.trail_logs.arn}/audit/AWSLogs/${data.aws_caller_identity.current.account_id}/*"
+        Condition = { StringEquals = { "s3:x-amz-acl" = "bucket-owner-full-control" } }
+      },
+    ]
+  })
+}
+
 resource "aws_cloudtrail" "main" {
+  depends_on                 = [aws_s3_bucket_policy.trail_logs]
   name                       = "tf-trail"
   s3_bucket_name             = aws_s3_bucket.trail_logs.id
   s3_key_prefix              = "audit"
@@ -83,10 +109,19 @@ resource "aws_codedeploy_deployment_config" "canary" {
   }
 }
 
+# A service role must exist and trust its service
+resource "aws_iam_role" "codedeploy" {
+  name = "tf-codedeploy"
+  assume_role_policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Principal = { Service = "codedeploy.amazonaws.com" }, Action = "sts:AssumeRole" }]
+  })
+}
+
 resource "aws_codedeploy_deployment_group" "group" {
   app_name               = aws_codedeploy_app.app.name
   deployment_group_name  = "tf-group"
-  service_role_arn       = "${local.delivery_iam}:role/codedeploy"
+  service_role_arn       = aws_iam_role.codedeploy.arn
   deployment_config_name = aws_codedeploy_deployment_config.canary.id
   deployment_style {
     deployment_option = "WITH_TRAFFIC_CONTROL"
@@ -104,9 +139,17 @@ resource "aws_s3_bucket" "pipeline_artifacts" {
   force_destroy = true
 }
 
+resource "aws_iam_role" "pipeline" {
+  name = "tf-pipeline"
+  assume_role_policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Principal = { Service = "codepipeline.amazonaws.com" }, Action = "sts:AssumeRole" }]
+  })
+}
+
 resource "aws_codepipeline" "release" {
   name     = "tf-release"
-  role_arn = "${local.delivery_iam}:role/pipeline"
+  role_arn = aws_iam_role.pipeline.arn
   artifact_store {
     location = aws_s3_bucket.pipeline_artifacts.bucket
     type     = "S3"

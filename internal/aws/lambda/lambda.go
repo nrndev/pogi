@@ -43,26 +43,31 @@ type Service struct {
 }
 
 type state struct {
-	Functions map[string]*Function `json:"functions"` // account/region/name
-	Mappings  map[string]*Mapping  `json:"mappings"`  // UUID
-	Layers    map[string]*Layer    `json:"layers"`    // account/region/name
+	Functions         map[string]*Function         `json:"functions"`                   // account/region/name
+	Mappings          map[string]*Mapping          `json:"mappings"`                    // UUID
+	Layers            map[string]*Layer            `json:"layers"`                      // account/region/name
+	CodeSigning       map[string]*CodeSigning      `json:"codeSigning,omitempty"`       // by id
+	CapacityProviders map[string]*CapacityProvider `json:"capacityProviders,omitempty"` // account/region/name
 }
 
 // Function is a function with its $LATEST config, versions and aliases.
 type Function struct {
-	Name        string                  `json:"name"`
-	Account     string                  `json:"account"`
-	Region      string                  `json:"region"`
-	Latest      *Config                 `json:"latest"`
-	Versions    map[string]*Config      `json:"versions,omitempty"`
-	NextVersion int                     `json:"nextVersion"`
-	Aliases     map[string]*Alias       `json:"aliases,omitempty"`
-	Policy      []map[string]any        `json:"policy,omitempty"`
-	Tags        map[string]string       `json:"tags,omitempty"`
-	Reserved    *int                    `json:"reserved,omitempty"`
-	Provisioned map[string]*Provisioned `json:"provisioned,omitempty"` // version or alias → provisioned concurrency
-	URL         *URLConfig              `json:"url,omitempty"`
-	EventInvoke map[string]any          `json:"eventInvoke,omitempty"`
+	Name                                                          string                    `json:"name"`
+	Account                                                       string                    `json:"account"`
+	Region                                                        string                    `json:"region"`
+	Latest                                                        *Config                   `json:"latest"`
+	Versions                                                      map[string]*Config        `json:"versions,omitempty"`
+	NextVersion                                                   int                       `json:"nextVersion"`
+	Aliases                                                       map[string]*Alias         `json:"aliases,omitempty"`
+	Policy                                                        []map[string]any          `json:"policy,omitempty"`
+	Tags                                                          map[string]string         `json:"tags,omitempty"`
+	Reserved                                                      *int                      `json:"reserved,omitempty"`
+	Provisioned                                                   map[string]*Provisioned   `json:"provisioned,omitempty"` // version or alias → provisioned concurrency
+	URL                                                           *URLConfig                `json:"url,omitempty"`
+	EventInvoke                                                   map[string]any            `json:"eventInvoke,omitempty"`  // saved by older versions: one config for $LATEST
+	EventInvokes                                                  map[string]map[string]any `json:"eventInvokes,omitempty"` // by qualifier
+	PolicyID                                                      string                    `json:"policyId,omitempty"`     // the Id of a policy put whole
+	RecursiveLoop, RuntimeUpdateOn, RuntimeVersionArn, SigningArn string                    `json:",omitempty"`
 }
 
 // Config is one immutable (or $LATEST) function configuration.
@@ -128,14 +133,17 @@ type Layer struct {
 
 // LayerVersion is one published layer version.
 type LayerVersion struct {
-	Version     int       `json:"version"`
-	Zip         []byte    `json:"zip"`
-	Sha         string    `json:"sha"`
-	Description string    `json:"description,omitempty"`
-	License     string    `json:"license,omitempty"`
-	Runtimes    []string  `json:"runtimes,omitempty"`
-	Archs       []string  `json:"archs,omitempty"`
-	Created     time.Time `json:"created"`
+	Version     int              `json:"version"`
+	Zip         []byte           `json:"zip"`
+	Sha         string           `json:"sha"`
+	Description string           `json:"description,omitempty"`
+	License     string           `json:"license,omitempty"`
+	Runtimes    []string         `json:"runtimes,omitempty"`
+	Archs       []string         `json:"archs,omitempty"`
+	Created     time.Time        `json:"created"`
+	Policy      []map[string]any `json:"policy,omitempty"` // statements of AddLayerVersionPermission
+	PolicyRev   string           `json:"policyRev,omitempty"`
+	HadPolicy   bool             `json:"hadPolicy,omitempty"` // a statement was added once (the error after the last one is removed reads differently)
 }
 
 // New creates the Lambda service.
@@ -261,6 +269,7 @@ func (s *Service) routes() {
 	s.route("PUT "+fn+"/configuration", "UpdateFunctionConfiguration", s.updateConfiguration)
 	s.route("PUT "+fn+"/code", "UpdateFunctionCode", s.updateCode)
 	s.route("POST "+fn+"/invocations", "Invoke", s.invoke)
+	s.route("POST /2021-11-15/functions/{name}/response-streaming-invocations", "InvokeWithResponseStream", s.invokeStream)
 	s.route("POST /2014-11-13/functions/{name}/invoke-async/", "InvokeAsync", s.invokeAsyncLegacy)
 	s.route("POST "+fn+"/versions", "PublishVersion", s.publishVersion)
 	s.route("GET "+fn+"/versions", "ListVersionsByFunction", s.listVersions)
@@ -289,15 +298,30 @@ func (s *Service) routes() {
 	s.route("GET /2019-09-25/functions/{name}/event-invoke-config", "GetFunctionEventInvokeConfig", s.getEventInvoke)
 	s.route("DELETE /2019-09-25/functions/{name}/event-invoke-config", "DeleteFunctionEventInvokeConfig", s.deleteEventInvoke)
 	s.route("GET /2019-09-25/functions/{name}/event-invoke-config/list", "ListFunctionEventInvokeConfigs", s.listEventInvokes)
-	s.route("GET /2020-06-30/functions/{name}/code-signing-config", "GetFunctionCodeSigningConfig", s.static(func(name string) any {
-		return map[string]string{"CodeSigningConfigArn": "", "FunctionName": name}
-	}))
-	s.route("GET /2021-07-20/functions/{name}/runtime-management-config", "GetRuntimeManagementConfig", s.static(func(string) any {
-		return map[string]string{"UpdateRuntimeOn": "Auto"}
-	}))
-	s.route("GET /2024-08-31/functions/{name}/recursion-config", "GetFunctionRecursionConfig", s.static(func(string) any {
-		return map[string]string{"RecursiveLoop": "Terminate"}
-	}))
+	s.route("GET /2020-06-30/functions/{name}/code-signing-config", "GetFunctionCodeSigningConfig", s.getFunctionSigning)
+	s.route("PUT /2020-06-30/functions/{name}/code-signing-config", "PutFunctionCodeSigningConfig", s.putFunctionSigning)
+	s.route("DELETE /2020-06-30/functions/{name}/code-signing-config", "DeleteFunctionCodeSigningConfig", s.deleteFunctionSigning)
+	s.route("POST /2020-04-22/code-signing-configs/", "CreateCodeSigningConfig", s.createSigning)
+	s.route("GET /2020-04-22/code-signing-configs/", "ListCodeSigningConfigs", s.listSigning)
+	s.route("GET /2020-04-22/code-signing-configs/{arn}", "GetCodeSigningConfig", s.getSigning)
+	s.route("PUT /2020-04-22/code-signing-configs/{arn}", "UpdateCodeSigningConfig", s.updateSigning)
+	s.route("DELETE /2020-04-22/code-signing-configs/{arn}", "DeleteCodeSigningConfig", s.deleteSigning)
+	s.route("GET /2020-04-22/code-signing-configs/{arn}/functions", "ListFunctionsByCodeSigningConfig", s.listFunctionsBySigning)
+	s.route("GET /2021-07-20/functions/{name}/runtime-management-config", "GetRuntimeManagementConfig", s.getRuntimeManagement)
+	s.route("PUT /2021-07-20/functions/{name}/runtime-management-config", "PutRuntimeManagementConfig", s.putRuntimeManagement)
+	s.route("GET /2024-08-31/functions/{name}/recursion-config", "GetFunctionRecursionConfig", s.getRecursionConfig)
+	s.route("PUT /2024-08-31/functions/{name}/recursion-config", "PutFunctionRecursionConfig", s.putRecursionConfig)
+	s.route("GET /2025-11-30/functions/{name}/function-scaling-config", "GetFunctionScalingConfig", s.scalingConfig)
+	s.route("PUT /2025-11-30/functions/{name}/function-scaling-config", "PutFunctionScalingConfig", s.scalingConfig)
+	s.route("POST /2025-11-30/capacity-providers", "CreateCapacityProvider", s.createProvider)
+	s.route("GET /2025-11-30/capacity-providers", "ListCapacityProviders", s.listProviders)
+	s.route("GET /2025-11-30/capacity-providers/{name}", "GetCapacityProvider", s.getProvider)
+	s.route("PUT /2025-11-30/capacity-providers/{name}", "UpdateCapacityProvider", s.updateProvider)
+	s.route("DELETE /2025-11-30/capacity-providers/{name}", "DeleteCapacityProvider", s.deleteProvider)
+	s.route("GET /2025-11-30/capacity-providers/{name}/function-versions", "ListFunctionVersionsByCapacityProvider", s.providerVersions)
+	s.route("PUT /2026-07-09/resource-policy/{arn}", "PutResourcePolicy", s.putResourcePolicy)
+	s.route("GET /2026-07-09/resource-policy/{arn}", "GetResourcePolicy", s.getResourcePolicy)
+	s.route("DELETE /2026-07-09/resource-policy/{arn}", "DeleteResourcePolicy", s.deleteResourcePolicy)
 	s.route("GET /2017-03-31/tags/{arn}", "ListTags", s.listTags)
 	s.route("POST /2017-03-31/tags/{arn}", "TagResource", s.tagResource)
 	s.route("DELETE /2017-03-31/tags/{arn}", "UntagResource", s.untagResource)
@@ -308,6 +332,7 @@ func (s *Service) routes() {
 	s.route("DELETE /2018-10-31/layers/{layer}/versions/{n}", "DeleteLayerVersion", s.deleteLayerVersion)
 	s.route("POST /2018-10-31/layers/{layer}/versions/{n}/policy", "AddLayerVersionPermission", s.layerPermission)
 	s.route("GET /2018-10-31/layers/{layer}/versions/{n}/policy", "GetLayerVersionPolicy", s.layerPolicy)
+	s.route("DELETE /2018-10-31/layers/{layer}/versions/{n}/policy/{sid}", "RemoveLayerVersionPermission", s.removeLayerPermission)
 	s.route("GET /2018-10-31/layers", "ListLayers", s.listLayers)
 	s.route("POST /2015-03-31/event-source-mappings/", "CreateEventSourceMapping", s.createMapping)
 	s.route("GET /2015-03-31/event-source-mappings/", "ListEventSourceMappings", s.listMappings)
@@ -524,6 +549,30 @@ func (in *configInput) apply(cfg *Config) {
 	}
 }
 
+var envKey = regexp.MustCompile(`^[a-zA-Z]([a-zA-Z0-9_])+$`)
+
+// check refuses settings that do not fit the function's package type or range, worded as AWS words them.
+func (in *configInput) check(pkg string) error {
+	switch {
+	case pkg == "Image" && in.Handler != nil && *in.Handler != "":
+		return invalid("The Handler parameter is not supported for functions created with container images.")
+	case pkg == "Zip" && in.ImageConfig != nil:
+		return invalid("The ImageConfig parameter is not supported for functions created with deployment packages.")
+	case in.EphemeralStorage != nil && in.EphemeralStorage.Size > 10240:
+		return core.Errorf(400, "ValidationException", "'EphemeralStorage.Size' value failed to satisfy constraint: Member must have value less than or equal to 10240")
+	case in.EphemeralStorage != nil && in.EphemeralStorage.Size < 512:
+		return core.Errorf(400, "ValidationException", "'EphemeralStorage.Size' value failed to satisfy constraint: Member must have value greater than or equal to 512")
+	}
+	if in.Environment != nil {
+		for k := range in.Environment.Variables {
+			if !envKey.MatchString(k) {
+				return core.Errorf(400, "ValidationException", "1 validation error detected: Value at 'environment.variables' failed to satisfy constraint: Map keys must satisfy constraint: [Member must satisfy regular expression pattern: [a-zA-Z]([a-zA-Z0-9_])+]")
+			}
+		}
+	}
+	return nil
+}
+
 var fnName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 func (s *Service) createFunction(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
@@ -549,6 +598,9 @@ func (s *Service) createFunction(w http.ResponseWriter, r *http.Request, c *core
 	if in.PackageType != "" && in.PackageType != cfg.PackageType {
 		return invalid("PackageType is %s but the code is a %s package.", in.PackageType, cfg.PackageType)
 	}
+	if err := in.check(cfg.PackageType); err != nil {
+		return err
+	}
 	cfg.Version, cfg.Timeout, cfg.MemorySize, cfg.Architectures = "$LATEST", 3, 128, in.Architectures
 	in.apply(&cfg)
 	if cfg.PackageType == "Zip" && (cfg.Runtime == "" || cfg.Handler == "") {
@@ -569,6 +621,9 @@ func (s *Service) createFunction(w http.ResponseWriter, r *http.Request, c *core
 	out := s.configJSON(f, &cfg)
 	if in.Publish {
 		out = s.configJSON(f, f.publish(""))
+	} else { // AWS answers Create before the function is ready; a later Get says Active
+		out["State"], out["StateReason"], out["StateReasonCode"] = "Pending", "The function is being created.", "Creating"
+		delete(out, "LastUpdateStatus")
 	}
 	core.RESTJSON(w, c, 201, out)
 	return nil
@@ -608,6 +663,8 @@ func (s *Service) configJSON(f *Function, cfg *Config) map[string]any {
 	}
 	if cfg.PackageType == "Zip" {
 		out["Runtime"], out["Handler"] = cfg.Runtime, cfg.Handler
+		// the runtime build the function runs on; one fixed id per runtime name
+		out["RuntimeVersionConfig"] = map[string]any{"RuntimeVersionArn": runtimeVersionArn(f.Region, cfg.Runtime)}
 	}
 	if ic := cfg.ImageConfig; ic != nil && (len(ic.EntryPoint) > 0 || len(ic.Command) > 0 || ic.WorkingDirectory != "") {
 		out["ImageConfigResponse"] = map[string]any{"ImageConfig": ic}
@@ -627,6 +684,19 @@ func (s *Service) configJSON(f *Function, cfg *Config) map[string]any {
 	}
 	if len(cfg.Vpc) > 0 {
 		out["VpcConfig"] = cfg.Vpc
+	}
+	return out
+}
+
+// updating marks an Update answer as AWS words it: the change is still being applied (a later Get says Successful).
+func updating(out map[string]any) {
+	out["LastUpdateStatus"], out["LastUpdateStatusReason"], out["LastUpdateStatusReasonCode"] = "InProgress", "The function is being created.", "Creating"
+}
+
+// listItem trims a configuration to what the List calls answer: no state fields and no runtime version.
+func listItem(out map[string]any) map[string]any {
+	for _, k := range []string{"State", "StateReason", "StateReasonCode", "LastUpdateStatus", "LastUpdateStatusReason", "LastUpdateStatusReasonCode", "RuntimeVersionConfig"} {
+		delete(out, k)
 	}
 	return out
 }
@@ -663,7 +733,10 @@ func (s *Service) getFunction(w http.ResponseWriter, r *http.Request, c *core.Ct
 	if cfg.PackageType == "Image" {
 		code = map[string]string{"RepositoryType": "ECR", "ImageUri": cfg.ImageURI, "ResolvedImageUri": cfg.ImageURI}
 	}
-	out := map[string]any{"Configuration": s.configJSON(f, cfg), "Code": code, "Tags": orMap(f.Tags)}
+	out := map[string]any{"Configuration": s.configJSON(f, cfg), "Code": code}
+	if len(f.Tags) > 0 { // AWS leaves Tags out when there are none
+		out["Tags"] = f.Tags
+	}
 	if f.Reserved != nil {
 		out["Concurrency"] = map[string]int{"ReservedConcurrentExecutions": *f.Reserved}
 	}
@@ -699,6 +772,9 @@ func (s *Service) getConfiguration(w http.ResponseWriter, r *http.Request, c *co
 func (s *Service) listFunctions(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
 	q := r.URL.Query()
 	all := q.Get("FunctionVersion") == "ALL"
+	if m := q.Get("MasterRegion"); m != "" && !all {
+		return invalid("The combination MasterArn=%s and FunctionVersion=NULL is not supported. Please see our documentation for valid combinations of ListFunctions options.", m)
+	}
 	maxItems, _ := strconv.Atoi(q.Get("MaxItems"))
 	if maxItems <= 0 || maxItems > 50 {
 		maxItems = 50
@@ -723,10 +799,10 @@ func (s *Service) listFunctions(w http.ResponseWriter, r *http.Request, c *core.
 			break
 		}
 		f := s.st.Functions[key(c.Account, c.Region, n)]
-		list = append(list, s.configJSON(f, f.Latest))
+		list = append(list, listItem(s.configJSON(f, f.Latest)))
 		if all {
 			for _, v := range sortedVersions(f) {
-				list = append(list, s.configJSON(f, f.Versions[v]))
+				list = append(list, listItem(s.configJSON(f, f.Versions[v])))
 			}
 		}
 	}
@@ -789,7 +865,11 @@ func (s *Service) updateConfiguration(w http.ResponseWriter, r *http.Request, c 
 	}
 	if in.RevisionId != "" && in.RevisionId != f.Latest.RevisionID {
 		s.mu.Unlock()
-		return core.Errorf(412, "PreconditionFailedException", "The Revision Id provided does not match the latest Revision Id.")
+		return core.Errorf(412, "PreconditionFailedException", staleRevision, "GetFunction/GetAlias")
+	}
+	if err := in.check(f.Latest.PackageType); err != nil {
+		s.mu.Unlock()
+		return err
 	}
 	cfg := *f.Latest
 	in.apply(&cfg)
@@ -800,6 +880,7 @@ func (s *Service) updateConfiguration(w http.ResponseWriter, r *http.Request, c 
 	cfg.Modified, cfg.RevisionID = time.Now().UTC(), core.UUID()
 	f.Latest = &cfg
 	out := s.configJSON(f, &cfg)
+	updating(out)
 	k := key(f.Account, f.Region, f.Name)
 	s.mu.Unlock()
 	s.pool.invalidate(k + ":$LATEST@") // published versions keep their (provisioned) environments
@@ -830,7 +911,7 @@ func (s *Service) updateCode(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	}
 	if in.RevisionId != "" && in.RevisionId != f.Latest.RevisionID {
 		s.mu.Unlock()
-		return core.Errorf(412, "PreconditionFailedException", "The Revision Id provided does not match the latest Revision Id.")
+		return core.Errorf(412, "PreconditionFailedException", staleRevision, "GetFunction/GetAlias")
 	}
 	if code.PackageType != f.Latest.PackageType {
 		s.mu.Unlock()
@@ -851,6 +932,8 @@ func (s *Service) updateCode(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	out := s.configJSON(f, &cfg)
 	if in.Publish && !in.DryRun {
 		out = s.configJSON(f, f.publish(""))
+	} else {
+		updating(out)
 	}
 	k := key(f.Account, f.Region, f.Name)
 	s.mu.Unlock()
@@ -872,6 +955,9 @@ func (s *Service) publishVersion(w http.ResponseWriter, r *http.Request, c *core
 	if err != nil {
 		return err
 	}
+	if in.RevisionId != "" && in.RevisionId != f.Latest.RevisionID {
+		return core.Errorf(412, "PreconditionFailedException", staleRevision, "GetFunction/GetAlias")
+	}
 	if in.CodeSha256 != "" && in.CodeSha256 != f.Latest.CodeSha256 {
 		return invalid("CodeSHA256 (%s) is different from current CodeSHA256 in $LATEST (%s). Please try again with the CodeSHA256 in $LATEST.", in.CodeSha256, f.Latest.CodeSha256)
 	}
@@ -886,9 +972,11 @@ func (s *Service) listVersions(w http.ResponseWriter, r *http.Request, c *core.C
 	if err != nil {
 		return err
 	}
-	list := []any{s.configJSON(f, f.Latest)}
+	latest := listItem(s.configJSON(f, f.Latest))
+	latest["FunctionArn"] = f.arn() + ":$LATEST"
+	list := []any{latest}
 	for _, v := range sortedVersions(f) {
-		list = append(list, s.configJSON(f, f.Versions[v]))
+		list = append(list, listItem(s.configJSON(f, f.Versions[v])))
 	}
 	core.RESTJSON(w, c, 200, map[string]any{"Versions": list})
 	return nil
@@ -953,7 +1041,7 @@ func (s *Service) withAlias(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	}
 	a := f.Aliases[r.PathValue("alias")]
 	if a == nil {
-		return core.Errorf(404, "ResourceNotFoundException", "Alias not found: %s:%s", f.arn(), r.PathValue("alias"))
+		return core.Errorf(404, "ResourceNotFoundException", "Cannot find alias arn: %s:%s", f.arn(), r.PathValue("alias"))
 	}
 	out, status, err := fn(f, a)
 	if err != nil {
@@ -977,6 +1065,9 @@ func (s *Service) updateAlias(w http.ResponseWriter, r *http.Request, c *core.Ct
 		return err
 	}
 	return s.withAlias(w, r, c, func(f *Function, a *Alias) (any, int, error) {
+		if in.RevisionId != "" && in.RevisionId != a.RevisionID {
+			return nil, 0, core.Errorf(412, "PreconditionFailedException", staleRevision, "GetFunction/GetAlias")
+		}
 		if in.FunctionVersion != "" {
 			a.Version = in.FunctionVersion
 		}
@@ -1048,9 +1139,23 @@ func scoped(f *Function, resource string) []map[string]any {
 	return out
 }
 
+// tooLarge is the 413 for a request over the size AWS allows an operation (5120 bytes for the policy and mapping calls).
+func tooLarge(r *http.Request, op string) error {
+	if len(core.Body(r)) > 5120 {
+		return core.Errorf(413, "RequestEntityTooLargeException", "Request must be smaller than 5120 bytes for the %s operation", op)
+	}
+	return nil
+}
+
+// maxPolicy is the size AWS allows a function or layer policy.
+const maxPolicy = 20480
+
 func (s *Service) addPermission(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
+	if err := tooLarge(r, "AddPermission"); err != nil {
+		return err
+	}
 	var in struct {
-		StatementId, Action, Principal, SourceArn, SourceAccount, PrincipalOrgID, FunctionUrlAuthType string
+		StatementId, Action, Principal, SourceArn, SourceAccount, PrincipalOrgID, FunctionUrlAuthType, RevisionId string
 	}
 	if err := decode(r, &in); err != nil {
 		return err
@@ -1060,6 +1165,9 @@ func (s *Service) addPermission(w http.ResponseWriter, r *http.Request, c *core.
 	f, resource, err := s.policyScope(r, c)
 	if err != nil {
 		return err
+	}
+	if in.RevisionId != "" && in.RevisionId != f.Latest.RevisionID {
+		return core.Errorf(412, "PreconditionFailedException", staleRevision, "GetPolicy")
 	}
 	for _, st := range scoped(f, resource) {
 		if st["Sid"] == in.StatementId {
@@ -1099,9 +1207,12 @@ func (s *Service) addPermission(w http.ResponseWriter, r *http.Request, c *core.
 	if len(cond) > 0 {
 		st["Condition"] = cond
 	}
+	if n := len(policyJSON(or(f.PolicyID, "default"), append(slices.Clone(scoped(f, resource)), st))); n > maxPolicy {
+		return core.Errorf(400, "PolicyLengthExceededException", "The final policy size (%d) is bigger than the limit (%d).", n, maxPolicy)
+	}
 	f.Policy = append(f.Policy, st)
-	b, _ := json.Marshal(st)
-	core.RESTJSON(w, c, 201, map[string]string{"Statement": string(b)})
+	f.Latest.RevisionID = core.UUID() // a policy change is a new revision
+	core.RESTJSON(w, c, 201, map[string]string{"Statement": statementJSON(st), "RevisionId": f.Latest.RevisionID})
 	return nil
 }
 
@@ -1116,8 +1227,8 @@ func (s *Service) getPolicy(w http.ResponseWriter, r *http.Request, c *core.Ctx)
 	if len(list) == 0 {
 		return core.Errorf(404, "ResourceNotFoundException", "The resource you requested does not exist.")
 	}
-	b, _ := json.Marshal(map[string]any{"Version": "2012-10-17", "Id": "default", "Statement": list})
-	core.RESTJSON(w, c, 200, map[string]string{"Policy": string(b), "RevisionId": f.Latest.RevisionID})
+	public := slices.ContainsFunc(list, func(st map[string]any) bool { _, open := st["Condition"]; return st["Principal"] == "*" && !open })
+	core.RESTJSON(w, c, 200, map[string]any{"Policy": policyJSON(or(f.PolicyID, "default"), list), "RevisionId": f.Latest.RevisionID, "PublicAccessAllowed": public})
 	return nil
 }
 
@@ -1128,9 +1239,13 @@ func (s *Service) removePermission(w http.ResponseWriter, r *http.Request, c *co
 	if err != nil {
 		return err
 	}
+	if rev := r.URL.Query().Get("RevisionId"); rev != "" && rev != f.Latest.RevisionID {
+		return core.Errorf(412, "PreconditionFailedException", staleRevision, "GetPolicy")
+	}
 	for i, st := range f.Policy {
 		if st["Resource"] == resource && st["Sid"] == r.PathValue("sid") {
 			f.Policy = append(f.Policy[:i], f.Policy[i+1:]...)
+			f.Latest.RevisionID = core.UUID()
 			w.WriteHeader(http.StatusNoContent)
 			return nil
 		}
@@ -1157,12 +1272,6 @@ func (s *Service) withFunction(w http.ResponseWriter, r *http.Request, c *core.C
 	}
 	core.RESTJSON(w, c, status, out)
 	return nil
-}
-
-func (s *Service) static(fn func(name string) any) handler {
-	return func(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
-		return s.withFunction(w, r, c, 200, func(f *Function) (any, error) { return fn(f.Name), nil })
-	}
 }
 
 func (s *Service) putConcurrency(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
@@ -1273,46 +1382,180 @@ func (s *Service) listURLs(w http.ResponseWriter, r *http.Request, c *core.Ctx) 
 	})
 }
 
+// eventInvokes returns the function's event invoke configs by qualifier ("$LATEST" for none). A config saved
+// before pogi kept one per qualifier belongs to $LATEST. The lock must be held.
+func (f *Function) eventInvokes() map[string]map[string]any {
+	if f.EventInvokes == nil {
+		f.EventInvokes = map[string]map[string]any{}
+		if f.EventInvoke != nil {
+			f.EventInvokes["$LATEST"], f.EventInvoke = f.EventInvoke, nil
+		}
+	}
+	return f.EventInvokes
+}
+
+// eventInvokeQualifier is the qualifier an event invoke call names (in the function name or Qualifier), "$LATEST" if none.
+func eventInvokeQualifier(r *http.Request, fromName string) (string, error) {
+	q, err := qualify(fromName, r.URL.Query().Get("Qualifier"))
+	return cmp.Or(q, "$LATEST"), err
+}
+
+// destinationAllowed says which services a destination ARN may name: queues, topics, functions and event buses,
+// and for failures also a bucket.
+func destinationAllowed(arn string, failure bool) bool {
+	svc, _, _, res, _ := core.ParseARN(arn)
+	switch svc {
+	case "sqs", "sns", "lambda":
+		return true
+	case "events":
+		return strings.HasPrefix(res, "event-bus/")
+	case "s3":
+		return failure
+	}
+	return false
+}
+
+// eventInvokeJSON is a config as the API answers it: both destinations are always present.
+func eventInvokeJSON(f *Function, q string, ei map[string]any) map[string]any {
+	out := maps.Clone(ei)
+	dc, _ := out["DestinationConfig"].(map[string]any)
+	dc = maps.Clone(dc)
+	if dc == nil {
+		dc = map[string]any{}
+	}
+	for _, k := range []string{"OnSuccess", "OnFailure"} {
+		if _, ok := dc[k]; !ok {
+			dc[k] = map[string]any{}
+		}
+	}
+	out["DestinationConfig"] = dc
+	out["FunctionArn"] = f.arn() + ":" + q
+	return out
+}
+
 func (s *Service) putEventInvoke(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
 	var in map[string]any
 	if err := decode(r, &in); err != nil {
 		return err
 	}
-	return s.withFunction(w, r, c, 200, func(f *Function) (any, error) {
-		if f.EventInvoke == nil || r.Method == http.MethodPut {
-			f.EventInvoke = map[string]any{}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, fromName, err := s.function(c, r.PathValue("name"))
+	if err != nil {
+		return err
+	}
+	q, err := eventInvokeQualifier(r, fromName)
+	if err != nil {
+		return err
+	}
+	if _, _, err := f.resolve(q); err != nil {
+		return err
+	}
+	if dc, ok := in["DestinationConfig"].(map[string]any); ok {
+		var shown [2]string
+		bad := false
+		for i, k := range []string{"OnSuccess", "OnFailure"} {
+			shown[i] = "null"
+			if d := dest(dc, k); d != "" {
+				shown[i] = k + "(destination=" + d + ")"
+				bad = bad || !destinationAllowed(d, k == "OnFailure")
+			}
 		}
-		for k, v := range in {
-			f.EventInvoke[k] = v
+		if bad {
+			return invalid("The provided destination config DestinationConfig(onSuccess=%s, onFailure=%s) is invalid.", shown[0], shown[1])
 		}
-		f.EventInvoke["FunctionArn"] = f.arn()
-		f.EventInvoke["LastModified"] = core.Unix(time.Now())
-		return f.EventInvoke, nil
-	})
+	}
+	all := f.eventInvokes()
+	ei := all[q]
+	if ei == nil || r.Method == http.MethodPut { // Put replaces the config, Update changes the fields it names
+		ei = map[string]any{}
+	}
+	for k, v := range in {
+		ei[k] = v
+	}
+	ei["LastModified"] = core.Unix(time.Now())
+	all[q] = ei
+	core.RESTJSON(w, c, 200, eventInvokeJSON(f, q, ei))
+	return nil
 }
 
 func (s *Service) getEventInvoke(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
-	return s.withFunction(w, r, c, 200, func(f *Function) (any, error) {
-		if f.EventInvoke == nil {
-			return nil, core.Errorf(404, "ResourceNotFoundException", "The function %s doesn't have an EventInvokeConfig", f.arn())
-		}
-		return f.EventInvoke, nil
-	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, fromName, err := s.function(c, r.PathValue("name"))
+	if err != nil {
+		return err
+	}
+	q, err := eventInvokeQualifier(r, fromName)
+	if err != nil {
+		return err
+	}
+	ei := f.eventInvokes()[q]
+	if ei == nil {
+		return core.Errorf(404, "ResourceNotFoundException", "The function %s:%s doesn't have an EventInvokeConfig", f.arn(), q)
+	}
+	core.RESTJSON(w, c, 200, eventInvokeJSON(f, q, ei))
+	return nil
 }
 
-// listEventInvokes lists the function's one config (pogi keeps one per function, not one per version or alias).
+// listEventInvokes lists the function's configs, the newest first, in pages.
 func (s *Service) listEventInvokes(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
-	return s.withFunction(w, r, c, 200, func(f *Function) (any, error) {
-		list := []any{}
-		if f.EventInvoke != nil {
-			list = append(list, f.EventInvoke)
-		}
-		return map[string]any{"FunctionEventInvokeConfigs": list}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, fromName, err := s.function(c, r.PathValue("name"))
+	if err != nil {
+		return core.Errorf(404, "ResourceNotFoundException", "The function doesn't exist.")
+	}
+	if fromName != "" {
+		return invalid("The function name must not include a version number or alias.")
+	}
+	all := f.eventInvokes()
+	qs := core.SortedKeys(all)
+	sort.Slice(qs, func(i, j int) bool { // newest first; a tie in the same millisecond puts $LATEST last
+		a, b := all[qs[i]]["LastModified"].(float64), all[qs[j]]["LastModified"].(float64)
+		return a > b || a == b && qs[i] > qs[j]
 	})
+	if m := r.URL.Query().Get("Marker"); m != "" {
+		i := slices.Index(qs, m)
+		if i < 0 {
+			return invalid("The provided marker is invalid.")
+		}
+		qs = qs[i:]
+	}
+	max, _ := strconv.Atoi(r.URL.Query().Get("MaxItems"))
+	if max <= 0 {
+		max = 50
+	}
+	out := map[string]any{}
+	if len(qs) > max {
+		out["NextMarker"], qs = qs[max], qs[:max]
+	}
+	list := []any{}
+	for _, q := range qs {
+		list = append(list, eventInvokeJSON(f, q, all[q]))
+	}
+	out["FunctionEventInvokeConfigs"] = list
+	core.RESTJSON(w, c, 200, out)
+	return nil
 }
 
 func (s *Service) deleteEventInvoke(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
-	return s.withFunction(w, r, c, http.StatusNoContent, func(f *Function) (any, error) { f.EventInvoke = nil; return nil, nil })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, fromName, err := s.function(c, r.PathValue("name"))
+	if err != nil {
+		return err
+	}
+	q, err := eventInvokeQualifier(r, fromName)
+	if err != nil {
+		return err
+	}
+	if f.eventInvokes()[q] == nil {
+		return core.Errorf(404, "ResourceNotFoundException", "The function %s:%s doesn't have an EventInvokeConfig", f.arn(), q)
+	}
+	delete(f.EventInvokes, q)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 // tagged finds the tags of a function or event source mapping ARN; lock held.
@@ -1377,11 +1620,12 @@ func (s *Service) untagResource(w http.ResponseWriter, r *http.Request, c *core.
 
 func (s *Service) accountSettings(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
 	s.mu.Lock()
-	n, size := 0, 0
+	n, size, old := 0, 0, false
 	for _, f := range s.st.Functions {
 		if f.Account == c.Account && f.Region == c.Region {
 			n++
 			size += int(f.Latest.CodeSize)
+			old = old || slices.Contains(deprecatedRuntimes, f.Latest.Runtime)
 		}
 	}
 	free := s.unreserved(c.Account, c.Region)
@@ -1389,10 +1633,15 @@ func (s *Service) accountSettings(w http.ResponseWriter, r *http.Request, c *cor
 	core.RESTJSON(w, c, 200, map[string]any{
 		"AccountLimit": map[string]any{"TotalCodeSize": 80530636800, "CodeSizeUnzipped": 262144000, "CodeSizeZipped": 52428800,
 			"ConcurrentExecutions": accountLimit, "UnreservedConcurrentExecutions": free},
-		"AccountUsage": map[string]any{"TotalCodeSize": size, "FunctionCount": n},
+		"AccountUsage":                     map[string]any{"TotalCodeSize": size, "FunctionCount": n},
+		"HasFunctionWithDeprecatedRuntime": old,
 	})
 	return nil
 }
+
+// deprecatedRuntimes are runtimes AWS no longer lets you create functions on.
+var deprecatedRuntimes = []string{"python2.7", "python3.6", "python3.7", "python3.8", "nodejs8.10", "nodejs10.x", "nodejs12.x", "nodejs14.x", "nodejs16.x",
+	"dotnetcore2.1", "dotnetcore3.1", "dotnet5.0", "dotnet7", "ruby2.5", "ruby2.7", "java8", "go1.x"}
 
 // serveCode lets GetFunction's Code.Location download the zip.
 func (s *Service) serveCode(w http.ResponseWriter, r *http.Request) {
@@ -1420,12 +1669,24 @@ func (s *Service) serveCode(w http.ResponseWriter, r *http.Request) {
 
 func (l *Layer) arn() string { return core.ARN("lambda", l.Region, l.Account, "layer:"+l.Name) }
 
+// layerItem is a layer version as the List calls answer it: no LayerArn and no Content.
+func layerItem(l *Layer, v *LayerVersion) map[string]any {
+	out := layerJSON(l, v, "")
+	delete(out, "LayerArn")
+	delete(out, "Content")
+	return out
+}
+
 func layerJSON(l *Layer, v *LayerVersion, host string) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"LayerArn": l.arn(), "LayerVersionArn": l.arn() + ":" + strconv.Itoa(v.Version), "Version": v.Version, "Description": v.Description,
 		"CreatedDate": v.Created.Format("2006-01-02T15:04:05.000-0700"), "CompatibleRuntimes": v.Runtimes, "CompatibleArchitectures": v.Archs,
-		"LicenseInfo": v.License, "Content": map[string]any{"Location": "http://" + host + "/_aws/lambda/layers/" + l.Name, "CodeSha256": v.Sha, "CodeSize": len(v.Zip)},
+		"Content": map[string]any{"Location": "http://" + host + "/_aws/lambda/layers/" + l.Name, "CodeSha256": v.Sha, "CodeSize": len(v.Zip), "UncompressedCodeSize": 0},
 	}
+	if v.License != "" {
+		out["LicenseInfo"] = v.License
+	}
+	return out
 }
 
 func (s *Service) publishLayer(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
@@ -1506,14 +1767,27 @@ func (s *Service) listLayerVersions(w http.ResponseWriter, r *http.Request, c *c
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	list := []any{}
+	q := r.URL.Query()
+	runtime, arch := q.Get("CompatibleRuntime"), q.Get("CompatibleArchitecture")
+	maxItems, _ := strconv.Atoi(q.Get("MaxItems"))
+	if maxItems <= 0 {
+		maxItems = 50
+	}
+	marker, _ := strconv.Atoi(q.Get("Marker")) // the version to start from, newest first
+	out := map[string]any{}
 	if l := s.st.Layers[key(c.Account, c.Region, r.PathValue("layer"))]; l != nil {
 		for n := l.Next - 1; n > 0; n-- {
-			if v := l.Versions[n]; v != nil {
-				list = append(list, layerJSON(l, v, c.Host))
+			if v := l.Versions[n]; v != nil && (marker == 0 || n <= marker) && (runtime == "" || contains(v.Runtimes, runtime)) && (arch == "" || contains(v.Archs, arch)) {
+				if len(list) == maxItems {
+					out["NextMarker"] = strconv.Itoa(n)
+					break
+				}
+				list = append(list, layerItem(l, v))
 			}
 		}
 	}
-	core.RESTJSON(w, c, 200, map[string]any{"LayerVersions": list})
+	out["LayerVersions"] = list
+	core.RESTJSON(w, c, 200, out)
 	return nil
 }
 
@@ -1555,7 +1829,7 @@ func (s *Service) listLayers(w http.ResponseWriter, r *http.Request, c *core.Ctx
 					core.RESTJSON(w, c, 200, out)
 					return nil
 				}
-				list = append(list, map[string]any{"LayerName": l.Name, "LayerArn": l.arn(), "LatestMatchingVersion": layerJSON(l, v, c.Host)})
+				list = append(list, map[string]any{"LayerName": l.Name, "LayerArn": l.arn(), "LatestMatchingVersion": layerItem(l, v)})
 				break
 			}
 		}
@@ -1565,18 +1839,112 @@ func (s *Service) listLayers(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	return nil
 }
 
+// layerPolicyVersion finds the layer version a policy call names, or answers as AWS does when there is none.
+func (s *Service) layerPolicyVersion(r *http.Request, c *core.Ctx) (*LayerVersion, error) {
+	name, n := r.PathValue("layer"), r.PathValue("n")
+	if p := strings.Split(name, ":"); len(p) == 8 { // a layer ARN names its own region and account
+		name = p[6]
+	}
+	if _, v, err := s.layerVersion(c, name, n); err == nil {
+		return v, nil
+	}
+	return nil, core.Errorf(404, "ResourceNotFoundException", "Layer version %s does not exist.", core.ARN("lambda", c.Region, c.Account, "layer:"+name+":"+n))
+}
+
+const staleRevision = "The Revision Id provided does not match the latest Revision Id. Call the %s API to retrieve the latest Revision Id"
+
 func (s *Service) layerPermission(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
-	var in struct{ StatementId, Action, Principal string }
+	var in struct{ StatementId, Action, Principal, OrganizationId string }
 	if err := decode(r, &in); err != nil {
 		return err
 	}
-	b, _ := json.Marshal(map[string]any{"Sid": in.StatementId, "Effect": "Allow", "Principal": in.Principal, "Action": in.Action})
-	core.RESTJSON(w, c, 201, map[string]string{"Statement": string(b), "RevisionId": core.UUID()})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, err := s.layerPolicyVersion(r, c)
+	if err != nil {
+		return err
+	}
+	if rev := r.URL.Query().Get("RevisionId"); rev != "" && v.HadPolicy && rev != v.PolicyRev {
+		return core.Errorf(412, "PreconditionFailedException", staleRevision, "GetLayerPolicy")
+	}
+	for _, st := range v.Policy {
+		if st["Sid"] == in.StatementId {
+			return core.Errorf(409, "ResourceConflictException", "The statement id (%s) provided already exists. Please provide a new statement id, or remove the existing statement.", in.StatementId)
+		}
+	}
+	var principal any = "*"
+	if in.Principal != "*" {
+		acct := strings.TrimSuffix(strings.TrimPrefix(in.Principal, "arn:aws:iam::"), ":root")
+		if len(in.Principal) == 12 {
+			acct = in.Principal
+		}
+		principal = map[string]string{"AWS": "arn:aws:iam::" + acct + ":root"}
+		if strings.HasPrefix(in.Principal, "arn:") {
+			principal = map[string]string{"AWS": in.Principal}
+		}
+	}
+	name := r.PathValue("layer")
+	if p := strings.Split(name, ":"); len(p) == 8 {
+		name = p[6]
+	}
+	st := map[string]any{"Sid": in.StatementId, "Effect": "Allow", "Principal": principal, "Action": in.Action,
+		"Resource": core.ARN("lambda", c.Region, c.Account, "layer:"+name+":"+r.PathValue("n"))}
+	if in.OrganizationId != "" {
+		st["Condition"] = map[string]any{"StringEquals": map[string]string{"aws:PrincipalOrgID": in.OrganizationId}}
+	}
+	if n := len(policyJSON("default", append(slices.Clone(v.Policy), st))); n > maxPolicy {
+		return core.Errorf(400, "PolicyLengthExceededException", "The final policy size (%d) is bigger than the limit (%d).", n, maxPolicy)
+	}
+	v.Policy = append(v.Policy, st)
+	v.PolicyRev, v.HadPolicy = core.UUID(), true
+	core.RESTJSON(w, c, 201, map[string]string{"Statement": statementJSON(st), "RevisionId": v.PolicyRev})
 	return nil
 }
 
 func (s *Service) layerPolicy(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, err := s.layerPolicyVersion(r, c)
+	if err != nil {
+		return err
+	}
+	if len(v.Policy) == 0 {
+		return noLayerPolicy(r, c, v)
+	}
+	core.RESTJSON(w, c, 200, map[string]string{"Policy": policyJSON("default", v.Policy), "RevisionId": v.PolicyRev})
+	return nil
+}
+
+// noLayerPolicy is the 404 for a layer version without statements: AWS words it by whether one was ever added.
+func noLayerPolicy(r *http.Request, c *core.Ctx, v *LayerVersion) error {
+	if v.HadPolicy {
+		return core.Errorf(404, "ResourceNotFoundException", "Layer version %s does not have any resource policy.", core.ARN("lambda", c.Region, c.Account, "layer:"+r.PathValue("layer")+":"+r.PathValue("n")))
+	}
 	return core.Errorf(404, "ResourceNotFoundException", "No policy is associated with the given resource.")
+}
+
+func (s *Service) removeLayerPermission(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, err := s.layerPolicyVersion(r, c)
+	if err != nil {
+		return err
+	}
+	if len(v.Policy) == 0 {
+		return core.Errorf(404, "ResourceNotFoundException", "No policy is associated with the given resource.")
+	}
+	if rev := r.URL.Query().Get("RevisionId"); rev != "" && rev != v.PolicyRev {
+		return core.Errorf(412, "PreconditionFailedException", staleRevision, "GetLayerPolicy")
+	}
+	for i, st := range v.Policy {
+		if st["Sid"] == r.PathValue("sid") {
+			v.Policy = append(v.Policy[:i], v.Policy[i+1:]...)
+			v.PolicyRev = core.UUID()
+			w.WriteHeader(http.StatusNoContent)
+			return nil
+		}
+	}
+	return core.Errorf(404, "ResourceNotFoundException", "Statement %s is not found in resource policy.", r.PathValue("sid"))
 }
 
 // layerZip finds a layer version by ARN in any account; the lock must be held.

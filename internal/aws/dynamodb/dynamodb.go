@@ -36,31 +36,41 @@ type state struct {
 	Streams map[string]*Stream `json:"streams"`           // stream ARN
 	Tokens  map[string]token   `json:"tokens,omitempty"`  // account/ClientRequestToken of TransactWriteItems
 	Backups map[string]*Backup `json:"backups,omitempty"` // backup ARN
+	Exports map[string]*Export `json:"exports,omitempty"` // ClientToken
+	Imports map[string]*Import `json:"imports,omitempty"` // import ARN
 }
 
 // Table is one table and its items.
 type Table struct {
-	Name       string            `json:"name"`
-	Account    string            `json:"account"`
-	Region     string            `json:"region"`
-	ID         string            `json:"id"`
-	Created    time.Time         `json:"created"`
-	Attrs      []attrDef         `json:"attrs"`
-	Keys       []keyElem         `json:"keys"`
-	GSIs       []*index          `json:"gsis,omitempty"`
-	LSIs       []*index          `json:"lsis,omitempty"`
-	Billing    string            `json:"billing"`
-	Throughput *throughput       `json:"throughput,omitempty"`
-	StreamArn  string            `json:"streamArn,omitempty"` // latest stream, possibly disabled
-	SSE        *sseSpec          `json:"sse,omitempty"`
-	Class      string            `json:"class"`
-	Protected  bool              `json:"protected,omitempty"`
-	TTL        string            `json:"ttl,omitempty"` // TTL attribute while enabled
-	PITR       bool              `json:"pitr,omitempty"`
-	Replicas   []string          `json:"replicas,omitempty"` // other regions of a global table
-	Restore    *restoreSummary   `json:"restore,omitempty"`
-	Tags       map[string]string `json:"tags,omitempty"`
-	Items      map[string]Item   `json:"items"` // keyOf(primary key) → item
+	Name       string              `json:"name"`
+	Account    string              `json:"account"`
+	Region     string              `json:"region"`
+	ID         string              `json:"id"`
+	Created    time.Time           `json:"created"`
+	Attrs      []attrDef           `json:"attrs"`
+	Keys       []keyElem           `json:"keys"`
+	GSIs       []*index            `json:"gsis,omitempty"`
+	LSIs       []*index            `json:"lsis,omitempty"`
+	Billing    string              `json:"billing"`
+	Throughput *throughput         `json:"throughput,omitempty"`
+	StreamArn  string              `json:"streamArn,omitempty"` // latest stream, possibly disabled
+	SSE        *sseSpec            `json:"sse,omitempty"`
+	Class      string              `json:"class"`
+	Protected  bool                `json:"protected,omitempty"`
+	TTL        string              `json:"ttl,omitempty"` // TTL attribute while enabled
+	PITR       bool                `json:"pitr,omitempty"`
+	Replicas   []string            `json:"replicas,omitempty"` // other regions of a global table
+	Restore    *restoreSummary     `json:"restore,omitempty"`
+	Insights   map[string]*insight `json:"insights,omitempty"` // Contributor Insights, by index ("" is the table)
+	Kinesis    []kinesisDest       `json:"kinesis,omitempty"`
+	Policy     string              `json:"policy,omitempty"` // resource-based policy
+	PolicyRev  string              `json:"policyRev,omitempty"`
+	PPRAt      time.Time           `json:"pprAt,omitzero"`  // when the table last became on-demand; zero if never
+	Raised     time.Time           `json:"raised,omitzero"` // last time the throughput went up
+	Lowered    time.Time           `json:"lowered,omitzero"`
+	Warm       *throughput         `json:"warm,omitempty"` // warm throughput fixed when the table was created
+	Tags       map[string]string   `json:"tags,omitempty"`
+	Items      map[string]Item     `json:"items"` // keyOf(primary key) → item
 }
 
 type attrDef struct {
@@ -137,6 +147,23 @@ func New(hub *core.Hub) *Service {
 		"DescribeEndpoints":                   core.H(s.describeEndpoints),
 		"DescribeLimits":                      core.H(s.describeLimits),
 		"DescribeKinesisStreamingDestination": core.H(s.describeKinesis),
+		"EnableKinesisStreamingDestination":   core.H(s.enableKinesis),
+		"DisableKinesisStreamingDestination":  core.H(s.disableKinesis),
+		"UpdateKinesisStreamingDestination":   core.H(s.updateKinesis),
+		"ExportTableToPointInTime":            core.H(s.exportTable),
+		"DescribeExport":                      core.H(s.describeExport),
+		"ListExports":                         core.H(s.listExports),
+		"ImportTable":                         core.H(s.importTable),
+		"DescribeImport":                      core.H(s.describeImport),
+		"ListImports":                         core.H(s.listImports),
+		"UpdateContributorInsights":           core.H(s.updateInsights),
+		"DescribeContributorInsights":         core.H(s.describeInsights),
+		"ListContributorInsights":             core.H(s.listInsights),
+		"DescribeTableReplicaAutoScaling":     core.H(s.replicaScaling),
+		"UpdateTableReplicaAutoScaling":       core.H(s.replicaScaling),
+		"PutResourcePolicy":                   core.H(s.putResourcePolicy),
+		"GetResourcePolicy":                   core.H(s.getResourcePolicy),
+		"DeleteResourcePolicy":                core.H(s.deleteResourcePolicy),
 		"PutItem":                             core.H(s.putItem),
 		"GetItem":                             core.H(s.getItem),
 		"UpdateItem":                          core.H(s.updateItem),
@@ -187,7 +214,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusOK
 	if err != nil {
 		e := core.AsError(err)
-		body := map[string]any{"__type": e.Code, "message": e.Msg}
+		body := map[string]any{"__type": e.Code, core.JSONMessageKey(c.Service, e.Code): e.Msg}
+		if e.Msg == "" && e.Code == "SerializationException" {
+			delete(body, core.JSONMessageKey(c.Service, e.Code)) // AWS says nothing for some wrong types
+		}
 		var ae *apiError
 		if errors.As(err, &ae) {
 			maps.Copy(body, ae.extra)
@@ -219,17 +249,40 @@ func (s *Service) call(c *core.Ctx, body []byte) (any, error) {
 	if err := c.Intercept(); err != nil {
 		return nil, err
 	}
-	return h(c, func(v any) error {
+	out, err := h(c, func(v any) error {
 		if len(body) == 0 {
 			return nil
 		}
+		if err := checkShape(body, v); err != nil {
+			return err
+		}
 		return json.Unmarshal(body, v)
 	})
+	// The single-item writes word a bad number, expression or legacy parameter as a validation error;
+	// other operations leave it bare.
+	if e := new(core.Error); errors.As(err, &e) && (c.Op == "PutItem" || c.Op == "UpdateItem" || c.Op == "DeleteItem") && (isNumErr(e) || wrapped(e.Msg)) {
+		e.Msg = "1 validation error detected: " + e.Msg
+	}
+	return out, err
+}
+
+// wrappedMsgs are the starts of the request-parameter errors that DynamoDB reports as "1 validation
+// error detected: ..." on PutItem, UpdateItem and DeleteItem.
+var wrappedMsgs = []string{"Invalid ConditionExpression", "Invalid UpdateExpression", "ExpressionAttributeNames", "ExpressionAttributeValues",
+	"Value provided in Expression", "Can not use both expression", "Nesting Levels", "ReturnValues can only", "Attribute name is too large",
+	"One or more parameter values were invalid: ADD action", "One or more parameter values were invalid: An string set  may", "One or more parameter values were invalid: An number set  may", "One or more parameter values were invalid: An binary set  may", "One or more parameter values were invalid: Binary sets should",
+	"One or more parameter values were invalid: AttributeValue", "One or more parameter values were invalid: ComparisonOperator", "One or more parameter values were invalid: DELETE action",
+	"One or more parameter values were invalid: Exists and", "One or more parameter values were invalid: Input collection", "One or more parameter values were invalid: Invalid number of argument",
+	"One or more parameter values were invalid: Only DELETE", "One or more parameter values were invalid: The BETWEEN", "One or more parameter values were invalid: Value"}
+
+func wrapped(m string) bool {
+	return !strings.Contains(m, "contains invalid value") && slices.ContainsFunc(wrappedMsgs, func(p string) bool { return strings.HasPrefix(m, p) })
 }
 
 func (s *Service) Reset() {
 	s.mu.Lock()
-	s.st = state{Tables: map[string]*Table{}, Streams: map[string]*Stream{}, Tokens: map[string]token{}, Backups: map[string]*Backup{}}
+	s.st = state{Tables: map[string]*Table{}, Streams: map[string]*Stream{}, Tokens: map[string]token{}, Backups: map[string]*Backup{},
+		Exports: map[string]*Export{}, Imports: map[string]*Import{}}
 	s.mu.Unlock()
 }
 
@@ -251,6 +304,8 @@ func (s *Service) Load(b []byte) error {
 	maps.Copy(s.st.Streams, st.Streams)
 	maps.Copy(s.st.Tokens, st.Tokens)
 	maps.Copy(s.st.Backups, st.Backups)
+	maps.Copy(s.st.Exports, st.Exports)
+	maps.Copy(s.st.Imports, st.Imports)
 	for _, t := range s.st.Tables {
 		if t.Items == nil {
 			t.Items = map[string]Item{}
@@ -306,6 +361,10 @@ func (s *Service) Apply(key string, v []byte) error {
 		return core.Replay(s.st.Tokens, k, v)
 	case "b":
 		return core.Replay(s.st.Backups, k, v)
+	case "e":
+		return core.Replay(s.st.Exports, k, v)
+	case "m":
+		return core.Replay(s.st.Imports, k, v)
 	}
 	return nil
 }
@@ -324,8 +383,30 @@ func ikey(t *Table, k string) string { return "i/" + tkey(t.Account, t.Region, t
 
 func tkey(account, region, name string) string { return account + "/" + region + "/" + name }
 
-func errNoTable(name string) error {
+// dataOps are the operations whose missing-table error carries no table name.
+var dataOps = map[string]bool{"GetItem": true, "PutItem": true, "UpdateItem": true, "DeleteItem": true, "Query": true, "Scan": true,
+	"BatchGetItem": true, "BatchWriteItem": true, "TransactGetItems": true, "TransactWriteItems": true,
+	"ExecuteStatement": true, "BatchExecuteStatement": true, "ExecuteTransaction": true}
+
+func errNoTable(op, name string) error {
+	if dataOps[op] {
+		return core.Errorf(400, "ResourceNotFoundException", "Requested resource not found")
+	}
 	return core.Errorf(400, "ResourceNotFoundException", "Requested resource not found: Table: %s not found", name)
+}
+
+// checkTableName rejects a table name that cannot exist, before the lookup, the way DynamoDB words it.
+func checkTableName(name string) error {
+	const lead = "1 validation error detected: Value '%s' at 'tableName' failed to satisfy constraint: Member must "
+	switch {
+	case len(name) < 3:
+		return errVal(lead+"have length greater than or equal to 3", name)
+	case len(name) > 255:
+		return errVal(lead+"have length less than or equal to 255", name)
+	case !tableName.MatchString(name):
+		return errVal(lead+"satisfy regular expression pattern: [a-zA-Z0-9_.-]+", name)
+	}
+	return nil
 }
 
 // table finds a table by name or ARN for the caller; lock held.
@@ -333,11 +414,13 @@ func (s *Service) table(c *core.Ctx, name string) (*Table, error) {
 	account, region := c.Account, c.Region
 	if _, r, a, res, ok := core.ParseARN(name); ok {
 		account, region, name = a, r, strings.TrimPrefix(res, "table/")
+	} else if err := checkTableName(name); err != nil {
+		return nil, err
 	}
 	if t := s.st.Tables[tkey(account, region, name)]; t != nil {
 		return t, nil
 	}
-	return nil, errNoTable(name)
+	return nil, errNoTable(c.Op, name)
 }
 
 func (t *Table) arn() string { return core.ARN("dynamodb", t.Region, t.Account, "table/"+t.Name) }
@@ -495,34 +578,61 @@ func (t *Table) validate() error {
 	if !tableName.MatchString(t.Name) {
 		return errVal("1 validation error detected: Value '%s' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+ and have length between 3 and 255", t.Name)
 	}
-	used := map[string]bool{}
+	if len(t.GSIs) > 20 {
+		return bad("GlobalSecondaryIndex count exceeds the per-table limit of 20")
+	}
+	var used []string // key attributes in the order the schemas use them
 	// multi lets a global secondary index have up to four HASH and four RANGE attributes.
-	checkKeys := func(ks []keyElem, what string, multi bool) error {
+	checkKeys := func(ks []keyElem, what string, multi bool, isTable bool) error {
 		most, nh := 1, hashCount(ks)
 		if multi {
 			most = 4
 		}
-		if nh == 0 || nh > most || len(ks)-nh > most || slices.ContainsFunc(ks[:nh], func(k keyElem) bool { return k.KeyType != "HASH" }) ||
-			slices.ContainsFunc(ks[nh:], func(k keyElem) bool { return k.KeyType != "RANGE" }) {
-			return bad("Invalid KeySchema for %s: it needs HASH key attributes, optionally followed by RANGE key attributes (at most %d of each)", what, most)
+		if len(ks) == 0 || ks[0].KeyType != "HASH" {
+			return errVal("Invalid KeySchema: The first KeySchemaElement is not a HASH key type")
 		}
-		if len(uniq(keyNames(ks))) != len(ks) {
-			return bad("Invalid KeySchema for %s: an attribute is listed twice", what)
+		undefined := slices.ContainsFunc(ks, func(k keyElem) bool {
+			typ := t.attrType(k.AttributeName)
+			return typ != "S" && typ != "N" && typ != "B"
+		})
+		if isTable && (undefined || len(t.Attrs) < len(ks)) {
+			return errVal("Invalid KeySchema: Some index key attribute have no definition")
+		}
+		if undefined {
+			var defs []string
+			for _, a := range t.Attrs {
+				defs = append(defs, a.AttributeName)
+			}
+			return bad("Some index key attributes are not defined in AttributeDefinitions. Keys: [%s], AttributeDefinitions: [%s]",
+				strings.Join(keyNames(ks), ", "), strings.Join(defs, ", "))
+		}
+		for i, k := range ks {
+			for _, o := range ks[:i] {
+				if o.AttributeName == k.AttributeName {
+					if o.KeyType != k.KeyType {
+						return errVal("Both the Hash Key and the Range Key element in the KeySchema have the same name")
+					}
+					return errVal("The KeySchema contains multiple key attributes with the same name")
+				}
+			}
+		}
+		if slices.ContainsFunc(ks[nh:], func(k keyElem) bool { return k.KeyType != "RANGE" }) || !multi && len(ks) > 1 && nh != 1 {
+			return errVal("Invalid KeySchema: The second KeySchemaElement is not a RANGE key type")
+		}
+		switch {
+		case nh > most:
+			return bad("The KeySchema exceeds the maximum allowed number of HASH key attributes")
+		case len(ks)-nh > most:
+			return bad("The KeySchema exceeds the maximum allowed number of RANGE key attributes")
 		}
 		for _, k := range ks {
-			if typ := t.attrType(k.AttributeName); typ != "S" && typ != "N" && typ != "B" {
-				var defs []string
-				for _, a := range t.Attrs {
-					defs = append(defs, a.AttributeName)
-				}
-				return bad("Some index key attributes are not defined in AttributeDefinitions. Keys: [%s], AttributeDefinitions: [%s]",
-					strings.Join(keyNames(ks), ", "), strings.Join(defs, ", "))
+			if !slices.Contains(used, k.AttributeName) {
+				used = append(used, k.AttributeName)
 			}
-			used[k.AttributeName] = true
 		}
 		return nil
 	}
-	if err := checkKeys(t.Keys, "table "+t.Name, false); err != nil {
+	if err := checkKeys(t.Keys, "table "+t.Name, false, true); err != nil {
 		return err
 	}
 	names := map[string]bool{}
@@ -531,12 +641,14 @@ func (t *Table) validate() error {
 			return bad("Duplicate index name: %s", ix.IndexName)
 		}
 		names[ix.IndexName] = true
-		if err := checkKeys(ix.KeySchema, "index "+ix.IndexName, slices.Contains(t.GSIs, ix)); err != nil {
+		if err := checkKeys(ix.KeySchema, "index "+ix.IndexName, slices.Contains(t.GSIs, ix), false); err != nil {
 			return err
 		}
 		switch p := ix.Projection; {
 		case p.ProjectionType != "ALL" && p.ProjectionType != "KEYS_ONLY" && p.ProjectionType != "INCLUDE":
-			return bad("Unknown ProjectionType: %s", p.ProjectionType)
+			return bad("Unknown ProjectionType: %s", cmp.Or(p.ProjectionType, "null"))
+		case p.ProjectionType == "INCLUDE" && len(p.NonKeyAttributes) == 0:
+			return bad("ProjectionType is INCLUDE, but NonKeyAttributes is not specified")
 		case p.ProjectionType != "INCLUDE" && len(p.NonKeyAttributes) > 0:
 			return bad("ProjectionType is %s, but NonKeyAttributes is specified", p.ProjectionType)
 		}
@@ -544,6 +656,9 @@ func (t *Table) validate() error {
 	for _, ix := range t.LSIs {
 		if len(t.Keys) < 2 {
 			return bad("Table KeySchema does not have a range key, which is required when specifying a LocalSecondaryIndex")
+		}
+		if len(ix.KeySchema) == 1 {
+			return bad("Index KeySchema does not have a range key for index: %s", ix.IndexName)
 		}
 		if len(ix.KeySchema) != 2 || ix.KeySchema[0].AttributeName != keyNames(t.Keys)[0] {
 			return bad("Index KeySchema of %s must share the table's hash key and have a range key", ix.IndexName)
@@ -563,6 +678,11 @@ func (t *Table) validate() error {
 			}
 		}
 	case "PAY_PER_REQUEST":
+		for _, ix := range t.GSIs {
+			if ix.ProvisionedThroughput != nil {
+				return bad("ProvisionedThroughput should not be specified for index: %s when BillingMode is PAY_PER_REQUEST", ix.IndexName)
+			}
+		}
 		if t.Throughput != nil {
 			return bad("Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST")
 		}
@@ -596,7 +716,26 @@ type createTableInput struct {
 	DeletionProtectionEnabled bool
 }
 
+// checkBounds refuses capacity above DynamoDB's ceiling, read units first.
+func (tp *throughput) checkBounds() error {
+	if tp == nil {
+		return nil
+	}
+	for _, u := range []struct {
+		name string
+		n    int64
+	}{{"ReadCapacityUnits", tp.ReadCapacityUnits}, {"WriteCapacityUnits", tp.WriteCapacityUnits}} {
+		if u.n > 1_000_000_000_000 {
+			return errVal("Given value %d for %s is out of bounds", u.n, u.name)
+		}
+	}
+	return nil
+}
+
 func (s *Service) createTable(c *core.Ctx, in *createTableInput) (any, error) {
+	if err := in.ProvisionedThroughput.checkBounds(); err != nil {
+		return nil, err
+	}
 	t := &Table{Name: in.TableName, Account: c.Account, Region: c.Region, ID: core.UUID(), Created: time.Now().UTC(),
 		Attrs: in.AttributeDefinitions, Keys: in.KeySchema, GSIs: in.GlobalSecondaryIndexes, LSIs: in.LocalSecondaryIndexes,
 		Billing: cmp.Or(in.BillingMode, "PROVISIONED"), Throughput: in.ProvisionedThroughput, SSE: in.SSESpecification,
@@ -606,6 +745,12 @@ func (s *Service) createTable(c *core.Ctx, in *createTableInput) (any, error) {
 		for _, tg := range in.Tags {
 			t.Tags[tg.Key] = tg.Value
 		}
+	}
+	if in.GlobalSecondaryIndexes != nil && len(in.GlobalSecondaryIndexes) == 0 {
+		return nil, errVal("One or more parameter values were invalid: List of GlobalSecondaryIndexes is empty")
+	}
+	if in.LocalSecondaryIndexes != nil && len(in.LocalSecondaryIndexes) == 0 {
+		return nil, errVal("One or more parameter values were invalid: List of LocalSecondaryIndexes is empty")
 	}
 	if err := t.validate(); err != nil {
 		return nil, err
@@ -623,32 +768,81 @@ func (s *Service) createTable(c *core.Ctx, in *createTableInput) (any, error) {
 	if sp.StreamEnabled {
 		s.enableStream(t, sp.StreamViewType)
 	}
+	if t.Billing == "PAY_PER_REQUEST" {
+		t.PPRAt = t.Created
+	}
+	t.Warm = cmp.Or(t.Throughput, &throughput{12000, 4000})
 	s.st.Tables[k] = t
 	s.journalTable(t)
-	return map[string]any{"TableDescription": s.describe(t)}, nil
+	return map[string]any{"TableDescription": s.describeAs(t, "CREATING", true)}, nil
 }
 
-func throughputDesc(tp *throughput) map[string]any {
+func throughputDesc(tp *throughput, raised, lowered time.Time) map[string]any {
 	tp = cmp.Or(tp, &throughput{})
-	return map[string]any{"NumberOfDecreasesToday": 0, "ReadCapacityUnits": tp.ReadCapacityUnits, "WriteCapacityUnits": tp.WriteCapacityUnits}
+	d := map[string]any{"NumberOfDecreasesToday": 0, "ReadCapacityUnits": tp.ReadCapacityUnits, "WriteCapacityUnits": tp.WriteCapacityUnits}
+	if !raised.IsZero() {
+		d["LastIncreaseDateTime"] = core.Unix(raised)
+	}
+	if !lowered.IsZero() {
+		d["LastDecreaseDateTime"] = core.Unix(lowered)
+	}
+	return d
+}
+
+// warmOf is the warm throughput of an on-demand table or index (the default) or of a provisioned one (its
+// capacity).
+func warmOf(tp *throughput) map[string]any {
+	r, w := int64(12000), int64(4000)
+	if tp != nil {
+		r, w = tp.ReadCapacityUnits, tp.WriteCapacityUnits
+	}
+	return map[string]any{"ReadUnitsPerSecond": r, "WriteUnitsPerSecond": w, "Status": "ACTIVE"}
+}
+
+// warmThroughput is what the table was created with. A table saved before pogi kept it uses its capacity now.
+func (t *Table) warmThroughput() map[string]any {
+	if t.Warm != nil {
+		return warmOf(t.Warm)
+	}
+	return warmOf(t.Throughput)
+}
+
+// pprAt is when the table last became on-demand (zero if it never was).
+func (t *Table) pprAt() time.Time {
+	if t.PPRAt.IsZero() && t.Billing == "PAY_PER_REQUEST" {
+		return t.Created
+	}
+	return t.PPRAt
+}
+
+// sortedAttrs lists attribute definitions by name, as AWS does.
+func sortedAttrs(a []attrDef) []attrDef {
+	return slices.SortedFunc(slices.Values(a), func(x, y attrDef) int { return cmp.Compare(x.AttributeName, y.AttributeName) })
 }
 
 // describe renders a TableDescription; lock held. It copies what it shares.
-// warm is the default warm throughput AWS reports for on-demand tables and indexes.
-var warm = map[string]any{"ReadUnitsPerSecond": 12000, "WriteUnitsPerSecond": 4000, "Status": "ACTIVE"}
 
-func (s *Service) describe(t *Table) map[string]any {
+func (s *Service) describe(t *Table) map[string]any { return s.describeAs(t, "ACTIVE", false) }
+
+// describeAs renders the table as AWS does in one answer: status is the TableStatus. fresh is a call that
+// has just created the table or switched it to on-demand: its billing summaries do not carry the switch
+// time yet and a new index has no warm throughput.
+func (s *Service) describeAs(t *Table, status string, fresh bool) map[string]any {
 	size := 0
 	for _, it := range t.Items {
 		size += itemSize(it)
 	}
 	d := map[string]any{
-		"TableName": t.Name, "TableArn": t.arn(), "TableId": t.ID, "TableStatus": "ACTIVE",
-		"AttributeDefinitions": slices.Clone(t.Attrs), "KeySchema": slices.Clone(t.Keys),
+		"TableName": t.Name, "TableArn": t.arn(), "TableId": t.ID, "TableStatus": status,
+		"AttributeDefinitions": sortedAttrs(t.Attrs), "KeySchema": slices.Clone(t.Keys),
 		"CreationDateTime": core.Unix(t.Created), "ItemCount": len(t.Items), "TableSizeBytes": size,
-		"ProvisionedThroughput": throughputDesc(t.Throughput), "DeletionProtectionEnabled": t.Protected,
-		"TableClassSummary": map[string]string{"TableClass": t.Class},
-		"WarmThroughput":    warm, // Terraform's AWS provider waits for its status
+		"ProvisionedThroughput": throughputDesc(t.Throughput, t.Raised, t.Lowered), "DeletionProtectionEnabled": t.Protected,
+	}
+	if t.Class != "STANDARD" {
+		d["TableClassSummary"] = map[string]string{"TableClass": t.Class}
+	}
+	if !fresh { // Terraform's AWS provider waits for the warm throughput status
+		d["WarmThroughput"] = t.warmThroughput()
 	}
 	if t.Restore != nil {
 		rs := map[string]any{"SourceTableArn": t.Restore.SourceArn, "RestoreDateTime": core.Unix(t.Restore.At), "RestoreInProgress": false}
@@ -660,8 +854,12 @@ func (s *Service) describe(t *Table) map[string]any {
 	if len(t.Replicas) > 0 {
 		d["Replicas"], d["GlobalTableVersion"] = replicaDescriptions(t), "2019.11.21"
 	}
-	if t.Billing == "PAY_PER_REQUEST" {
-		d["BillingModeSummary"] = map[string]any{"BillingMode": t.Billing, "LastUpdateToPayPerRequestDateTime": core.Unix(t.Created)}
+	if at := t.pprAt(); !at.IsZero() { // a table that is or was on-demand
+		bm, tm := map[string]any{"BillingMode": t.Billing}, map[string]any{"TableThroughputMode": t.Billing}
+		if !fresh {
+			bm["LastUpdateToPayPerRequestDateTime"], tm["LastUpdateToPayPerRequestDateTime"] = core.Unix(at), core.Unix(at)
+		}
+		d["BillingModeSummary"], d["TableThroughputModeSummary"] = bm, tm
 	}
 	var gsis, lsis []map[string]any
 	for _, ix := range slices.Concat(t.GSIs, t.LSIs) {
@@ -675,8 +873,12 @@ func (s *Service) describe(t *Table) map[string]any {
 			"IndexSizeBytes": sz, "ItemCount": n, "IndexArn": t.arn() + "/index/" + ix.IndexName}
 		if _, global := t.index(ix.IndexName); global {
 			x["IndexStatus"] = "ACTIVE"
-			x["ProvisionedThroughput"] = throughputDesc(ix.ProvisionedThroughput)
-			x["WarmThroughput"] = warm
+			x["ProvisionedThroughput"] = throughputDesc(ix.ProvisionedThroughput, time.Time{}, time.Time{})
+			if fresh {
+				x["IndexStatus"] = "CREATING"
+			} else {
+				x["WarmThroughput"] = warmOf(ix.ProvisionedThroughput)
+			}
 			gsis = append(gsis, x)
 		} else {
 			lsis = append(lsis, x)
@@ -753,6 +955,9 @@ func (s *Service) deleteTable(c *core.Ctx, in *tableInput) (any, error) {
 	}
 	d := s.describe(t)
 	d["TableStatus"] = "DELETING"
+	for _, k := range []string{"AttributeDefinitions", "KeySchema", "CreationDateTime", "WarmThroughput"} {
+		delete(d, k) // AWS leaves these out of the answer
+	}
 	if st := s.st.Streams[t.StreamArn]; st != nil {
 		st.Enabled = false
 		s.j.Put("s/"+st.Arn, st)
@@ -784,6 +989,9 @@ func (s *Service) updateTable(c *core.Ctx, in *struct {
 	DeletionProtectionEnabled *bool
 	ReplicaUpdates            []replicaUpdate
 }) (any, error) {
+	if err := in.ProvisionedThroughput.checkBounds(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, err := s.table(c, in.TableName)
@@ -811,6 +1019,21 @@ func (s *Service) updateTable(c *core.Ctx, in *struct {
 	}
 	n.Billing = cmp.Or(in.BillingMode, n.Billing)
 	n.Throughput = cmp.Or(in.ProvisionedThroughput, n.Throughput)
+	now := time.Now().UTC()
+	toPPR := n.Billing == "PAY_PER_REQUEST" && t.Billing != n.Billing
+	if toPPR {
+		n.PPRAt, n.Lowered = now, now
+	}
+	if in.ProvisionedThroughput != nil && t.Throughput != nil {
+		switch o, w := t.Throughput, in.ProvisionedThroughput; {
+		case w.ReadCapacityUnits > o.ReadCapacityUnits || w.WriteCapacityUnits > o.WriteCapacityUnits:
+			n.Raised = now
+		case w.ReadCapacityUnits < o.ReadCapacityUnits || w.WriteCapacityUnits < o.WriteCapacityUnits:
+			n.Lowered = now
+		}
+	} else if in.ProvisionedThroughput != nil && t.Billing == "PAY_PER_REQUEST" {
+		n.Raised = now
+	}
 	n.GSIs = slices.Clone(t.GSIs)
 	if in.BillingMode == "PAY_PER_REQUEST" && in.ProvisionedThroughput == nil {
 		n.Throughput = nil
@@ -889,7 +1112,11 @@ func (s *Service) updateTable(c *core.Ctx, in *struct {
 	*t = n
 	s.journalTable(t)
 	s.applyReplicas(t, in.ReplicaUpdates)
-	return map[string]any{"TableDescription": s.describe(t)}, nil
+	status := "ACTIVE"
+	if toPPR || in.ProvisionedThroughput != nil || in.BillingMode != "" || len(in.GlobalSecondaryIndexUpdates) > 0 {
+		status = "UPDATING"
+	}
+	return map[string]any{"TableDescription": s.describeAs(t, status, toPPR)}, nil
 }
 
 func (s *Service) updateTTL(c *core.Ctx, in *struct {
@@ -965,7 +1192,7 @@ func (s *Service) ExpireTTL(now time.Time) {
 func backups(t *Table) any {
 	pitr := map[string]any{"PointInTimeRecoveryStatus": "DISABLED"}
 	if t.PITR {
-		pitr = map[string]any{"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35,
+		pitr = map[string]any{"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "PointInTimeRecoveryWindowDays": 35,
 			"EarliestRestorableDateTime": core.Unix(t.Created), "LatestRestorableDateTime": core.Unix(time.Now())}
 	}
 	return map[string]any{"ContinuousBackupsDescription": map[string]any{"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": pitr}}
@@ -996,15 +1223,45 @@ func (s *Service) updateBackups(c *core.Ctx, in *struct {
 	return backups(t), nil
 }
 
+// tagTable finds the table a tagging call names, with the errors DynamoDB gives for a missing,
+// malformed or unknown ResourceArn. The lock is held.
+func (s *Service) tagTable(c *core.Ctx, arn *string) (*Table, error) {
+	switch {
+	case arn == nil:
+		return nil, errVal("Invalid TableArn")
+	case !strings.HasPrefix(*arn, "arn:"):
+		return nil, errVal("One or more parameter values were invalid: ARNs must start with 'arn:': %s", *arn)
+	}
+	_, region, account, res, ok := core.ParseARN(*arn)
+	name := strings.TrimPrefix(res, "table/")
+	if !ok || res == name || region != c.Region || !tableName.MatchString(name) || account != c.Account {
+		return nil, errVal("Invalid TableArn: Invalid ResourceArn provided as input %s", *arn)
+	}
+	if t := s.st.Tables[tkey(account, region, name)]; t != nil {
+		return t, nil
+	}
+	return nil, core.Errorf(400, "ResourceNotFoundException", "Requested resource not found: ResourceArn: %s not found", *arn)
+}
+
 func (s *Service) tagResource(c *core.Ctx, in *struct {
-	ResourceArn string
+	ResourceArn *string
 	Tags        []tag
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t, err := s.table(c, in.ResourceArn)
+	t, err := s.tagTable(c, in.ResourceArn)
 	if err != nil {
 		return nil, err
+	}
+	if len(in.Tags) == 0 {
+		return nil, errVal("Atleast one Tag needs to be provided as Input.")
+	}
+	seen := map[string]bool{}
+	for _, tg := range in.Tags {
+		if seen[tg.Key] {
+			return nil, errVal("Duplicate Tag Keys provided as input: Duplicate Tag Key found %s", tg.Key)
+		}
+		seen[tg.Key] = true
 	}
 	tags := maps.Clone(t.Tags) // ListTagsOfResource output may still be encoding the old map
 	if tags == nil {
@@ -1019,14 +1276,17 @@ func (s *Service) tagResource(c *core.Ctx, in *struct {
 }
 
 func (s *Service) untagResource(c *core.Ctx, in *struct {
-	ResourceArn string
+	ResourceArn *string
 	TagKeys     []string
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t, err := s.table(c, in.ResourceArn)
+	t, err := s.tagTable(c, in.ResourceArn)
 	if err != nil {
 		return nil, err
+	}
+	if len(in.TagKeys) == 0 {
+		return nil, errVal("Atleast one Tag Key needs to be provided as Input.")
 	}
 	tags := maps.Clone(t.Tags)
 	for _, k := range in.TagKeys {
@@ -1037,10 +1297,10 @@ func (s *Service) untagResource(c *core.Ctx, in *struct {
 	return nil, nil
 }
 
-func (s *Service) listTags(c *core.Ctx, in *struct{ ResourceArn string }) (any, error) {
+func (s *Service) listTags(c *core.Ctx, in *struct{ ResourceArn *string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t, err := s.table(c, in.ResourceArn)
+	t, err := s.tagTable(c, in.ResourceArn)
 	if err != nil {
 		return nil, err
 	}
@@ -1058,16 +1318,6 @@ func (s *Service) describeEndpoints(c *core.Ctx, in *struct{}) (any, error) {
 func (s *Service) describeLimits(c *core.Ctx, in *struct{}) (any, error) {
 	return map[string]any{"AccountMaxReadCapacityUnits": 80000, "AccountMaxWriteCapacityUnits": 80000,
 		"TableMaxReadCapacityUnits": 40000, "TableMaxWriteCapacityUnits": 40000}, nil
-}
-
-func (s *Service) describeKinesis(c *core.Ctx, in *tableInput) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	t, err := s.table(c, in.TableName)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"TableName": t.Name, "KinesisDataStreamDestinations": []any{}}, nil
 }
 
 // ---- console ----
@@ -1152,7 +1402,7 @@ func (s *Service) Items(account, region, table string, limit int) ([]map[string]
 	t := s.st.Tables[tkey(account, region, table)]
 	if t == nil {
 		s.mu.Unlock()
-		return nil, errNoTable(table)
+		return nil, errNoTable("", table)
 	}
 	items := t.sorted()
 	s.mu.Unlock()

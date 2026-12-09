@@ -77,14 +77,16 @@ func (s *Service) associateSoftwareToken(c *core.Ctx, in *struct{ AccessToken, S
 func (s *Service) verifySoftwareToken(c *core.Ctx, in *struct{ AccessToken, Session, UserCode, FriendlyDeviceName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	mismatch := core.Errorf(400, "EnableSoftwareTokenMFAException", "Code mismatch and fail enable Software Token MFA")
+	mismatch := core.Errorf(400, "EnableSoftwareTokenMFAException", "Code mismatch")
 	if in.AccessToken != "" {
 		_, u, _, err := s.authed(in.AccessToken, adminScope)
 		switch {
 		case err != nil:
 			return nil, err
+		case in.Session != "":
+			return nil, core.Errorf(400, "CodeMismatchException", "Invalid code/session provided")
 		case u.TOTPNew == "":
-			return nil, core.Errorf(400, "SoftwareTokenMFANotFoundException", "Software token MFA has not been associated with this user.")
+			return nil, core.Errorf(400, "SoftwareTokenMFANotFoundException", "Software Token MFA does not exist for the user.")
 		case !totpOK(u.TOTPNew, in.UserCode, time.Now()):
 			return nil, mismatch
 		}
@@ -96,7 +98,7 @@ func (s *Service) verifySoftwareToken(c *core.Ctx, in *struct{ AccessToken, Sess
 	case err != nil:
 		return nil, err
 	case ch.secret == "":
-		return nil, core.Errorf(400, "SoftwareTokenMFANotFoundException", "Software token MFA has not been associated with this user.")
+		return nil, core.Errorf(400, "SoftwareTokenMFANotFoundException", "Software Token MFA does not exist for the user.")
 	case !totpOK(ch.secret, in.UserCode, time.Now()):
 		return nil, mismatch
 	}
@@ -113,11 +115,22 @@ func (s *Service) finishSetup(c *core.Ctx, ch *challenge) (any, error) {
 	}
 	if err == nil {
 		u.TOTP = ch.secret
-		u.setMFA(&userInput{SoftwareTokenMfaSettings: &mfaSetting{Enabled: true, PreferredMfa: u.Preferred == ""}})
+		err = u.setMFA(&userInput{SoftwareTokenMfaSettings: &mfaSetting{Enabled: true, PreferredMfa: u.Preferred == ""}})
 	}
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
 	return s.finish(c, ch)
+}
+
+// adminDeleteSoftwareToken removes a user's authenticator app.
+func (s *Service) adminDeleteSoftwareToken(c *core.Ctx, in *userInput) (any, error) {
+	return s.withUser(in, func(p *Pool, u *User) (any, error) {
+		if u.TOTP == "" {
+			return nil, core.Errorf(400, "ResourceNotFoundException", "Software token MFA has not been configured for this user.")
+		}
+		u.TOTP, u.TOTPNew = "", ""
+		return map[string]any{}, nil
+	})
 }

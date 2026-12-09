@@ -171,15 +171,22 @@ func TestLinearShift(t *testing.T) {
 	if v, w := alias(e); v != "1" || w != 0 {
 		t.Fatalf("after the stop the alias is on %s with weight %v", v, w)
 	}
-	if d := info(e, id); d.Status != types.DeploymentStatusStopped || d.RollbackInfo == nil || d.ErrorInformation.Code != types.ErrorCodeManualStop {
+	d = info(e, id)
+	if d.Status != types.DeploymentStatusStopped || d.RollbackInfo == nil || d.ErrorInformation.Code != types.ErrorCodeManualStop {
 		t.Fatalf("stopped %+v", d)
 	}
-	_, err := e.cd.StopDeployment(ctx, &codedeploy.StopDeploymentInput{DeploymentId: aws.String(id)})
+	// stopping a stopped deployment changes nothing; stopping a finished one fails
+	must(e.cd.StopDeployment(ctx, &codedeploy.StopDeploymentInput{DeploymentId: aws.String(id)}))
+	rb := d.RollbackInfo.RollbackDeploymentId
+	if r := info(e, aws.ToString(rb)); r.Creator != types.DeploymentCreatorCodeDeployRollback || *r.RollbackInfo.RollbackTriggeringDeploymentId != id {
+		t.Fatalf("rollback deployment %+v", r)
+	}
+	_, err := e.cd.StopDeployment(ctx, &codedeploy.StopDeploymentInput{DeploymentId: rb})
 	if done := (*types.DeploymentAlreadyCompletedException)(nil); !errors.As(err, &done) {
 		t.Fatalf("want DeploymentAlreadyCompletedException, got %v", err)
 	}
-	if ids := must(e.cd.ListDeployments(ctx, &codedeploy.ListDeploymentsInput{ApplicationName: aws.String("app"), DeploymentGroupName: aws.String("group")})).Deployments; len(ids) != 2 || ids[0] != id {
-		t.Fatalf("deployments newest first %v", ids)
+	if ids := must(e.cd.ListDeployments(ctx, &codedeploy.ListDeploymentsInput{ApplicationName: aws.String("app"), DeploymentGroupName: aws.String("group")})).Deployments; len(ids) != 3 {
+		t.Fatalf("deployments %v", ids)
 	}
 }
 
@@ -261,5 +268,38 @@ func TestConfigsAndGroups(t *testing.T) {
 	must(e.cd.DeleteApplication(ctx, &codedeploy.DeleteApplicationInput{ApplicationName: aws.String("app")}))
 	if apps := must(e.cd.ListApplications(ctx, &codedeploy.ListApplicationsInput{})).Applications; len(apps) != 0 {
 		t.Fatalf("applications %v", apps)
+	}
+}
+
+// TestOnPremisesAndRevisions covers the records beside the deployments:
+// on-premises instances and their tags, application revisions and the rules
+// AWS enforces on them.
+func TestOnPremisesAndRevisions(t *testing.T) {
+	e := setup(t, "CodeDeployDefault.LambdaAllAtOnce")
+	user := aws.String("arn:aws:iam::000000000000:user/u")
+	must(e.cd.RegisterOnPremisesInstance(ctx, &codedeploy.RegisterOnPremisesInstanceInput{InstanceName: aws.String("host1"), IamUserArn: user}))
+	_, err := e.cd.RegisterOnPremisesInstance(ctx, &codedeploy.RegisterOnPremisesInstanceInput{InstanceName: aws.String("host2"), IamUserArn: user})
+	if x := (*types.IamUserArnAlreadyRegisteredException)(nil); !errors.As(err, &x) {
+		t.Fatalf("reusing an IAM user ARN: %v", err)
+	}
+	must(e.cd.AddTagsToOnPremisesInstances(ctx, &codedeploy.AddTagsToOnPremisesInstancesInput{InstanceNames: []string{"host1"}, Tags: []types.Tag{{Key: aws.String("env"), Value: aws.String("prod")}}}))
+	list := must(e.cd.ListOnPremisesInstances(ctx, &codedeploy.ListOnPremisesInstancesInput{TagFilters: []types.TagFilter{{Key: aws.String("env"), Value: aws.String("prod"), Type: types.TagFilterTypeKeyAndValue}}}))
+	if len(list.InstanceNames) != 1 || list.InstanceNames[0] != "host1" {
+		t.Fatalf("filtered list %v", list.InstanceNames)
+	}
+	must(e.cd.DeregisterOnPremisesInstance(ctx, &codedeploy.DeregisterOnPremisesInstanceInput{InstanceName: aws.String("host1")}))
+	_, err = e.cd.GetOnPremisesInstance(ctx, &codedeploy.GetOnPremisesInstanceInput{InstanceName: aws.String("host1")})
+	if x := (*types.InstanceNotRegisteredException)(nil); !errors.As(err, &x) {
+		t.Fatalf("a deregistered instance: %v", err)
+	}
+
+	rev := &types.RevisionLocation{RevisionType: types.RevisionLocationTypeS3, S3Location: &types.S3Location{Bucket: aws.String("b"), Key: aws.String("k.zip"), BundleType: types.BundleTypeZip}}
+	_, err = e.cd.GetApplicationRevision(ctx, &codedeploy.GetApplicationRevisionInput{ApplicationName: aws.String("app"), Revision: rev})
+	if x := (*types.RevisionDoesNotExistException)(nil); !errors.As(err, &x) {
+		t.Fatalf("an unregistered revision: %v", err)
+	}
+	must(e.cd.RegisterApplicationRevision(ctx, &codedeploy.RegisterApplicationRevisionInput{ApplicationName: aws.String("app"), Revision: rev, Description: aws.String("d")}))
+	if got := must(e.cd.GetApplicationRevision(ctx, &codedeploy.GetApplicationRevisionInput{ApplicationName: aws.String("app"), Revision: rev})); *got.RevisionInfo.Description != "d" {
+		t.Fatalf("revision %+v", got.RevisionInfo)
 	}
 }

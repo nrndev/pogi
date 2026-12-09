@@ -14,11 +14,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -38,16 +40,18 @@ type Service struct {
 }
 
 type state struct {
-	Apps        map[string]*App           `json:"applications"`      // account/region/name
-	Groups      map[string]map[string]any `json:"deploymentGroups"`  // account/region/app/name, in the API's shape
-	Configs     map[string]*Config        `json:"deploymentConfigs"` // account/region/name; the predefined ones are not stored
-	Deployments map[string]*Deployment    `json:"deployments"`       // account/region/id
-	Tags        map[string][]Tag          `json:"tags,omitempty"`    // ARN → tags
+	Apps        map[string]*App           `json:"applications"`        // account/region/name
+	Groups      map[string]map[string]any `json:"deploymentGroups"`    // account/region/app/name, in the API's shape
+	Configs     map[string]*Config        `json:"deploymentConfigs"`   // account/region/name; the predefined ones are not stored
+	Deployments map[string]*Deployment    `json:"deployments"`         // account/region/id
+	Tags        map[string][]Tag          `json:"tags,omitempty"`      // ARN → tags
+	Instances   map[string]*Instance      `json:"instances,omitempty"` // account/region/name
+	Revisions   map[string][]*Revision    `json:"revisions,omitempty"` // account/region/app
 }
 
 func newState() state {
 	return state{Apps: map[string]*App{}, Groups: map[string]map[string]any{}, Configs: map[string]*Config{},
-		Deployments: map[string]*Deployment{}, Tags: map[string][]Tag{}}
+		Deployments: map[string]*Deployment{}, Tags: map[string][]Tag{}, Instances: map[string]*Instance{}, Revisions: map[string][]*Revision{}}
 }
 
 // App is an application.
@@ -165,6 +169,12 @@ type Deployment struct {
 	DeploymentStyle          any             `json:"deploymentStyle,omitempty"`
 	ComputePlatform          string          `json:"computePlatform"`
 	DeploymentStatusMessages []string        `json:"deploymentStatusMessages"`
+	Doomed                   *ErrorInfo      `json:"doomed,omitempty"` // the failure the deployment ends with
+	FileExistsBehavior       string          `json:"fileExistsBehavior,omitempty"`
+	IgnoreAppStopFailures    bool            `json:"ignoreApplicationStopFailures"`
+	InstanceTerminationWait  bool            `json:"instanceTerminationWaitTimeStarted"`
+	UpdateOutdatedOnly       bool            `json:"updateOutdatedInstancesOnly"`
+	AutoRollbackConfig       any             `json:"autoRollbackConfiguration,omitempty"`
 	Lambda                   *Shift          `json:"lambda,omitempty"` // the progress of a Lambda or ECS deployment
 }
 
@@ -176,7 +186,9 @@ type ErrorInfo struct {
 
 // RollbackInfo says how a deployment was rolled back.
 type RollbackInfo struct {
-	RollbackMessage string `json:"rollbackMessage"`
+	RollbackDeploymentID           string `json:"rollbackDeploymentId,omitempty"`
+	RollbackTriggeringDeploymentID string `json:"rollbackTriggeringDeploymentId,omitempty"`
+	RollbackMessage                string `json:"rollbackMessage,omitempty"`
 }
 
 // Shift is a Lambda or ECS deployment's progress: its AppSpec, lifecycle
@@ -252,6 +264,11 @@ func New(hub *core.Hub) *Service {
 		"ListDeployments":                      core.H(s.listDeployments),
 		"StopDeployment":                       core.H(s.stopDeployment),
 		"ContinueDeployment":                   core.H(s.continueDeployment),
+		"ListDeploymentInstances":              core.H(s.listInstancesOf),
+		"GetDeploymentInstance":                core.H(s.getInstanceOf),
+		"BatchGetDeploymentInstances":          core.H(s.batchInstancesOf),
+		"SkipWaitTimeForInstanceTermination":   core.H(s.skipWait),
+		"DeleteResourcesByExternalId":          core.H(func(*core.Ctx, *struct{ ExternalId string }) (any, error) { return nil, nil }),
 		"ListDeploymentTargets":                core.H(s.listTargets),
 		"BatchGetDeploymentTargets":            core.H(s.batchGetTargets),
 		"GetDeploymentTarget":                  core.H(s.getTarget),
@@ -259,6 +276,19 @@ func New(hub *core.Hub) *Service {
 		"TagResource":                          core.H(s.tagResource),
 		"UntagResource":                        core.H(s.untagResource),
 		"ListTagsForResource":                  core.H(s.listTags),
+		"RegisterOnPremisesInstance":           core.H(s.registerInstance),
+		"DeregisterOnPremisesInstance":         core.H(s.deregisterInstance),
+		"GetOnPremisesInstance":                core.H(s.getInstance),
+		"BatchGetOnPremisesInstances":          core.H(s.batchGetInstances),
+		"ListOnPremisesInstances":              core.H(s.listInstances),
+		"AddTagsToOnPremisesInstances":         core.H(s.addInstanceTags),
+		"RemoveTagsFromOnPremisesInstances":    core.H(s.removeInstanceTags),
+		"ListGitHubAccountTokenNames":          core.H(s.listTokens),
+		"DeleteGitHubAccountToken":             core.H(s.deleteToken),
+		"RegisterApplicationRevision":          core.H(s.registerRevision),
+		"GetApplicationRevision":               core.H(s.getRevision),
+		"BatchGetApplicationRevisions":         core.H(s.batchGetRevisions),
+		"ListApplicationRevisions":             core.H(s.listRevisions),
 	}}
 	s.stop = core.Every(time.Second, s.Tick)
 	return s
@@ -316,7 +346,7 @@ func snap(v any) json.RawMessage {
 
 func (s *Service) app(c *core.Ctx, name string) (*App, error) {
 	if name == "" {
-		return nil, invalid("ApplicationNameRequiredException", "The minimum number of required application names was not specified.")
+		return nil, invalid("ApplicationNameRequiredException", "Application name is missing")
 	}
 	if a := s.st.Apps[key(c, name)]; a != nil {
 		return a, nil
@@ -331,10 +361,10 @@ func (s *Service) createApp(c *core.Ctx, in *struct {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if in.ApplicationName == "" {
-		return nil, invalid("ApplicationNameRequiredException", "The minimum number of required application names was not specified.")
+		return nil, invalid("ApplicationNameRequiredException", "Application name is missing")
 	}
 	if s.st.Apps[key(c, in.ApplicationName)] != nil {
-		return nil, invalid("ApplicationAlreadyExistsException", "Application %s already exists for this account.", in.ApplicationName)
+		return nil, invalid("ApplicationAlreadyExistsException", "%s already exists.", in.ApplicationName)
 	}
 	a := &App{ApplicationID: core.UUID(), ApplicationName: in.ApplicationName, CreateTime: core.Time(time.Now()), ComputePlatform: cmp.Or(in.ComputePlatform, "Server")}
 	s.st.Apps[key(c, a.ApplicationName)] = a
@@ -388,7 +418,7 @@ func (s *Service) updateApp(c *core.Ctx, in *struct{ ApplicationName, NewApplica
 		return nil, err
 	}
 	if s.st.Apps[key(c, in.NewApplicationName)] != nil {
-		return nil, invalid("ApplicationAlreadyExistsException", "Application %s already exists for this account.", in.NewApplicationName)
+		return nil, invalid("ApplicationAlreadyExistsException", "The application name: %s you want to update to already exist", in.NewApplicationName)
 	}
 	delete(s.st.Apps, key(c, a.ApplicationName))
 	for k, g := range s.st.Groups {
@@ -407,9 +437,10 @@ func (s *Service) deleteApp(c *core.Ctx, in *struct{ ApplicationName string }) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if in.ApplicationName == "" {
-		return nil, invalid("ApplicationNameRequiredException", "The minimum number of required application names was not specified.")
+		return nil, invalid("ApplicationNameRequiredException", "Application name is missing")
 	}
 	delete(s.st.Apps, key(c, in.ApplicationName))
+	delete(s.st.Revisions, key(c, in.ApplicationName))
 	delete(s.st.Tags, c.ARN("codedeploy", "application:"+in.ApplicationName))
 	for k := range s.st.Groups {
 		if strings.HasPrefix(k, key(c, in.ApplicationName, "")) {
@@ -428,7 +459,7 @@ func (s *Service) group(c *core.Ctx, app, name string) (map[string]any, *App, er
 		return nil, nil, err
 	}
 	if name == "" {
-		return nil, nil, invalid("DeploymentGroupNameRequiredException", "The deployment group name was not specified.")
+		return nil, nil, invalid("DeploymentGroupNameRequiredException", "Deployment Group name is missing")
 	}
 	if g := s.st.Groups[key(c, app, name)]; g != nil {
 		return g, a, nil
@@ -449,11 +480,18 @@ func defaults(g map[string]any, platform string) {
 	g["computePlatform"] = platform
 	style := map[string]any{"deploymentType": "BLUE_GREEN", "deploymentOption": "WITH_TRAFFIC_CONTROL"}
 	config := "CodeDeployDefault." + platform + "AllAtOnce"
+	if platform == "Lambda" {
+		config = "CodeDeployDefault.LambdaCanary10Percent5Minutes"
+	}
+	more := map[string]any{"terminationHookEnabled": false, "triggerConfigurations": []any{}}
 	if platform == "Server" {
 		style = map[string]any{"deploymentType": "IN_PLACE", "deploymentOption": "WITHOUT_TRAFFIC_CONTROL"}
 		config = "CodeDeployDefault.OneAtATime"
+		more["autoScalingGroups"], more["ec2TagFilters"], more["onPremisesInstanceTagFilters"] = []any{}, []any{}, []any{}
+		more["bakeTime"], more["managedHookConfig"] = float64(0), map[string]any{"executionRoleArn": "NONE"}
 	}
-	for k, v := range map[string]any{"deploymentStyle": style, "deploymentConfigName": config, "outdatedInstancesStrategy": "UPDATE"} {
+	more["deploymentStyle"], more["deploymentConfigName"], more["outdatedInstancesStrategy"] = style, config, "UPDATE"
+	for k, v := range more {
 		if g[k] == nil || g[k] == "" {
 			g[k] = v
 		}
@@ -476,16 +514,19 @@ func (s *Service) createGroup(c *core.Ctx, in *map[string]any) (any, error) {
 	}
 	switch {
 	case name == "":
-		return nil, invalid("DeploymentGroupNameRequiredException", "The deployment group name was not specified.")
+		return nil, invalid("DeploymentGroupNameRequiredException", "Deployment Group name is missing")
 	case str(g, "serviceRoleArn") == "":
 		return nil, invalid("RoleRequiredException", "The service role ARN was not specified.")
 	case s.st.Groups[key(c, app, name)] != nil:
-		return nil, invalid("DeploymentGroupAlreadyExistsException", "A deployment group with the name %s already exists for application %s.", name, app)
+		return nil, invalid("DeploymentGroupAlreadyExistsException", "An Deployment Group with the name %s already exists for this application.", name)
 	}
 	if cfg := str(g, "deploymentConfigName"); cfg != "" {
 		if _, err := s.config(c, cfg); err != nil {
 			return nil, err
 		}
+	}
+	if err := s.checkGroup(a.ComputePlatform, g); err != nil {
+		return nil, err
 	}
 	defaults(g, a.ComputePlatform)
 	if a.ComputePlatform == "ECS" {
@@ -532,7 +573,7 @@ func (s *Service) batchGetGroups(c *core.Ctx, in *struct {
 	}
 	out := map[string]any{"deploymentGroupsInfo": snap(list)}
 	if len(missing) > 0 {
-		out["errorMessage"] = "Deployment groups not found: " + strings.Join(missing, ", ")
+		out["errorMessage"] = "The following deployment groups cannot be retrieved for the application: " + in.ApplicationName + "\n[" + strings.Join(missing, ", ") + "]"
 	}
 	return out, nil
 }
@@ -567,7 +608,7 @@ func (s *Service) updateGroup(c *core.Ctx, in *map[string]any) (any, error) {
 		}
 	}
 	if next != "" && next != current && s.st.Groups[key(c, app, next)] != nil {
-		return nil, invalid("DeploymentGroupAlreadyExistsException", "A deployment group with the name %s already exists for application %s.", next, app)
+		return nil, invalid("DeploymentGroupAlreadyExistsException", "An Deployment Group with the name %s already exists for this application.", next)
 	}
 	merged := maps.Clone(g)
 	for k, v := range u {
@@ -575,11 +616,15 @@ func (s *Service) updateGroup(c *core.Ctx, in *map[string]any) (any, error) {
 			merged[k] = v
 		}
 	}
+	if err := s.checkGroup(a.ComputePlatform, merged); err != nil {
+		return nil, err
+	}
 	if a.ComputePlatform == "ECS" {
 		if err := s.checkECSGroup(c, merged); err != nil {
 			return nil, err
 		}
 	}
+	clear(g) // a field the update normalized away is gone
 	maps.Copy(g, merged)
 	if next != "" && next != current {
 		delete(s.st.Groups, key(c, app, current))
@@ -598,6 +643,9 @@ func (s *Service) deleteGroup(c *core.Ctx, in *struct{ ApplicationName, Deployme
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, _, err := s.group(c, in.ApplicationName, in.DeploymentGroupName); err != nil {
+		if strings.HasPrefix(core.AsError(err).Code, "DeploymentGroupDoesNotExist") {
+			return map[string]any{"hooksNotCleanedUp": []any{}}, nil // deleting a missing group is not an error
+		}
 		return nil, err
 	}
 	delete(s.st.Groups, key(c, in.ApplicationName, in.DeploymentGroupName))
@@ -614,13 +662,22 @@ func (s *Service) createConfig(c *core.Ctx, in *Config) (any, error) {
 	case in.DeploymentConfigName == "":
 		return nil, invalid("DeploymentConfigNameRequiredException", "Deployment config name was not specified.")
 	case strings.HasPrefix(in.DeploymentConfigName, "CodeDeployDefault."):
-		return nil, invalid("InvalidDeploymentConfigNameException", "The prefix CodeDeployDefault. is reserved.")
+		return nil, invalid("InvalidDeploymentConfigNameException", "The prefix CodeDeployDefault. is reserved for predefined configuration names")
 	case s.st.Configs[key(c, in.DeploymentConfigName)] != nil:
-		return nil, invalid("DeploymentConfigAlreadyExistsException", "Deployment config %s already exists.", in.DeploymentConfigName)
+		return nil, invalid("DeploymentConfigAlreadyExistsException", "%s already exists.", in.DeploymentConfigName)
 	}
 	in.ComputePlatform = cmp.Or(in.ComputePlatform, "Server")
 	if in.ComputePlatform == "Server" && in.MinimumHealthyHosts == nil {
 		return nil, invalid("InvalidMinimumHealthyHostValueException", "minimumHealthyHosts is required for the Server compute platform.")
+	}
+	if in.ComputePlatform == "Server" && in.TrafficRoutingConfig != nil {
+		return nil, invalid("InvalidTrafficRoutingConfigurationException", "Traffic routing configuration should be null for Server deployment configuration")
+	}
+	if h := in.MinimumHealthyHosts; h != nil && (h.Value < 0 || h.Type == "FLEET_PERCENT" && h.Value > 100) {
+		if h.Type == "FLEET_PERCENT" {
+			return nil, invalid("InvalidMinimumHealthyHostValueException", "The value for the minimum healthy hosts with type of FLEET_PERCENT should be positive and less than 100")
+		}
+		return nil, invalid("InvalidMinimumHealthyHostValueException", "The value for the minimum healthy hosts with type of %s should be positive", h.Type)
 	}
 	if pct, minutes := in.TrafficRoutingConfig.step(); in.ComputePlatform != "Server" && (pct <= 0 || pct > 100 || minutes < 0) {
 		return nil, invalid("InvalidTrafficRoutingConfigurationException", "The traffic routing configuration is not valid.")
@@ -656,7 +713,7 @@ func (s *Service) deleteConfig(c *core.Ctx, in *struct{ DeploymentConfigName str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if predefined[in.DeploymentConfigName] != nil {
-		return nil, invalid("InvalidOperationException", "The predefined deployment configuration %s cannot be deleted.", in.DeploymentConfigName)
+		return nil, invalid("InvalidOperationException", "Can not delete a predefined deployment configuration")
 	}
 	for k, g := range s.st.Groups {
 		if strings.HasPrefix(k, key(c)) && str(g, "deploymentConfigName") == in.DeploymentConfigName {
@@ -670,9 +727,11 @@ func (s *Service) deleteConfig(c *core.Ctx, in *struct{ DeploymentConfigName str
 // ---- deployments ----
 
 type createDeploymentInput struct {
-	ApplicationName, DeploymentGroupName, DeploymentConfigName, Description string
-	Revision                                                                json.RawMessage
-	OverrideAlarmConfiguration                                              *alarmConfig
+	ApplicationName, DeploymentGroupName, DeploymentConfigName, Description, FileExistsBehavior string
+	IgnoreApplicationStopFailures, UpdateOutdatedInstancesOnly                                  bool
+	Revision                                                                                    json.RawMessage
+	OverrideAlarmConfiguration                                                                  *alarmConfig
+	AutoRollbackConfiguration                                                                   any
 }
 
 type alarmConfig struct {
@@ -682,33 +741,40 @@ type alarmConfig struct {
 
 // appSpec is the part of a Lambda AppSpec file CodeDeploy acts on.
 type appSpec struct {
-	Resources []map[string]struct {
-		Type       string `yaml:"Type"`
-		Properties struct {
-			Name           string `yaml:"Name"`
-			Alias          string `yaml:"Alias"`
-			CurrentVersion string `yaml:"CurrentVersion"`
-			TargetVersion  string `yaml:"TargetVersion"`
-		} `yaml:"Properties"`
-	} `yaml:"Resources"`
-	Hooks []map[string]string `yaml:"Hooks"`
+	Function, Alias, Current, Target string
+	Hooks                            map[string]string
 }
+
+// bad is a failure a deployment is created with: AWS accepts the call and
+// fails the deployment when it reads the revision.
+type bad struct{ ErrorInfo }
+
+func (b *bad) Error() string { return b.Message }
+
+const badSpec = "The deployment failed because the AppSpec file that specifies the AWS Lambda deployment configuration is missing or has an invalid configuration. "
+
+var hookEvents = []string{"BeforeAllowTraffic", "AfterAllowTraffic", "BeforeInstall", "AfterInstall", "AfterAllowTestTraffic"}
 
 // appSpecText reads a revision's AppSpec: inline (AppSpecContent, String) or
 // an S3 object, a zip holding appspec.yaml or the YAML or JSON file itself.
+// A revision that cannot be read is a *bad.
 func (s *Service) appSpecText(c *core.Ctx, raw json.RawMessage) (string, error) {
 	var rev struct {
 		RevisionType   string
-		AppSpecContent struct{ Content string }
-		String         struct{ Content string }
-		S3Location     struct{ Bucket, Key, BundleType string }
+		AppSpecContent struct{ Content, Sha256 string }
+		String         struct{ Content, Sha256 string }
+		S3Location     struct{ Bucket, Key, BundleType, ETag string }
 	}
 	json.Unmarshal(raw, &rev)
+	inline := map[string]struct{ Content, Sha256 string }{"AppSpecContent": rev.AppSpecContent, "String": rev.String}[rev.RevisionType]
+	if _, ok := map[string]bool{"AppSpecContent": true, "String": true}[rev.RevisionType]; ok && inline.Content == "" && inline.Sha256 == "" {
+		return "", invalid("InvalidRevisionException", "Content and Sha256 value of the string can't both be empty")
+	}
 	text := cmp.Or(rev.AppSpecContent.Content, rev.String.Content)
 	if loc := rev.S3Location; rev.RevisionType == "S3" {
-		status, _, body := s.hub.Do(c.Account, c.Region, "s3", http.MethodGet, (&url.URL{Path: "/" + loc.Bucket + "/" + loc.Key}).EscapedPath(), nil, nil)
-		if status != http.StatusOK {
-			return "", invalid("RevisionDoesNotExistException", "No revision found at s3://%s/%s", loc.Bucket, loc.Key)
+		status, h, body := s.hub.Do(c.Account, c.Region, "s3", http.MethodGet, (&url.URL{Path: "/" + loc.Bucket + "/" + loc.Key}).EscapedPath(), nil, nil)
+		if status != http.StatusOK || loc.ETag != "" && strings.Trim(h.Get("ETag"), `"`) != strings.Trim(loc.ETag, `"`) {
+			return "", &bad{ErrorInfo{"INVALID_REVISION", "The AppSpec file cannot be located in the specified S3 bucket. Verify your AppSpec file is present and that the name and key value pair specified for your S3 bucket are correct. The S3 bucket must be in your current region"}}
 		}
 		text = string(body)
 		if z, err := zip.NewReader(bytes.NewReader(body), int64(len(body))); err == nil {
@@ -725,19 +791,66 @@ func (s *Service) appSpecText(c *core.Ctx, raw json.RawMessage) (string, error) 
 	return text, nil
 }
 
+// lower makes every map key lower case: AppSpec keys are not case sensitive.
+func lower(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		m := map[string]any{}
+		for k, x := range t {
+			m[strings.ToLower(k)] = lower(x)
+		}
+		return m
+	case []any:
+		for i := range t {
+			t[i] = lower(t[i])
+		}
+	}
+	return v
+}
+
 func (s *Service) appSpecOf(c *core.Ctx, raw json.RawMessage) (*appSpec, error) {
 	text, err := s.appSpecText(c, raw)
 	if err != nil {
 		return nil, err
 	}
-	var spec appSpec
-	if err := yaml.Unmarshal([]byte(text), &spec); err != nil || len(spec.Resources) != 1 {
-		return nil, invalid("InvalidRevisionException", "The AppSpec must name one AWS::Lambda::Function resource (%v)", err)
+	var doc any
+	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
+		return nil, &bad{ErrorInfo{"INVALID_LAMBDA_CONFIGURATION", badSpec + "The input AppSpec file is a not well-formed yaml. The template cannot be parsed."}}
 	}
-	return &spec, nil
+	top := asMap(lower(doc))
+	res, _ := top["resources"].([]any)
+	if len(res) == 0 {
+		return nil, &bad{ErrorInfo{"INVALID_LAMBDA_CONFIGURATION", badSpec + "A Resources section must be specified in the Lambda AppSpec file."}}
+	}
+	spec := &appSpec{Hooks: map[string]string{}}
+	for _, r := range res {
+		for _, v := range asMap(r) {
+			p := asMap(asMap(v)["properties"])
+			spec.Function, spec.Alias = fmt.Sprint(p["name"]), fmt.Sprint(p["alias"])
+			spec.Current, spec.Target = fmt.Sprint(p["currentversion"]), fmt.Sprint(p["targetversion"])
+		}
+	}
+	if len(res) != 1 || spec.Function == "<nil>" || spec.Alias == "<nil>" || spec.Current == "<nil>" || spec.Target == "<nil>" {
+		return nil, &bad{ErrorInfo{"INVALID_LAMBDA_CONFIGURATION", badSpec + "The Lambda AppSpec file must name one AWS::Lambda::Function resource with Name, Alias, CurrentVersion and TargetVersion."}}
+	}
+	hooks, _ := top["hooks"].([]any)
+	for _, h := range hooks {
+		for event, fn := range asMap(h) {
+			for _, name := range hookEvents {
+				if strings.EqualFold(name, event) {
+					event = name
+				}
+			}
+			spec.Hooks[event] = fmt.Sprint(fn)
+		}
+	}
+	return spec, nil
 }
 
 func (s *Service) createDeployment(c *core.Ctx, in *createDeploymentInput) (any, error) {
+	if in.OverrideAlarmConfiguration != nil && len(in.OverrideAlarmConfiguration.Alarms) > 50 {
+		return nil, invalid("AlarmsLimitExceededException", "Deployments cannot contain more than 50 alarms.")
+	}
 	s.mu.Lock()
 	g, a, err := s.group(c, in.ApplicationName, in.DeploymentGroupName)
 	var cfg *Config
@@ -755,30 +868,29 @@ func (s *Service) createDeployment(c *core.Ctx, in *createDeploymentInput) (any,
 	d := &Deployment{ApplicationName: a.ApplicationName, DeploymentGroupName: in.DeploymentGroupName, DeploymentConfigName: cfg.DeploymentConfigName,
 		DeploymentID: "d-" + core.RandString(9, core.UpperNum), Revision: in.Revision, Status: "Created", CreateTime: core.Time(time.Now()),
 		Description: in.Description, Creator: "user", DeploymentStyle: g["deploymentStyle"], ComputePlatform: a.ComputePlatform,
-		DeploymentStatusMessages: []string{}}
+		DeploymentStatusMessages: []string{}, FileExistsBehavior: cmp.Or(in.FileExistsBehavior, "DISALLOW"),
+		IgnoreAppStopFailures: in.IgnoreApplicationStopFailures, UpdateOutdatedOnly: in.UpdateOutdatedInstancesOnly, AutoRollbackConfig: cmp.Or(in.AutoRollbackConfiguration, g["autoRollbackConfiguration"])}
 	switch a.ComputePlatform {
 	case "Lambda":
 		spec, err := s.appSpecOf(c, in.Revision)
-		if err != nil {
+		var b *bad
+		switch {
+		case errors.As(err, &b):
+			d.Doomed = &b.ErrorInfo
+		case err != nil:
 			return nil, err
-		}
-		for _, r := range spec.Resources {
-			for _, res := range r {
-				p := res.Properties
-				d.Lambda = &Shift{Function: p.Name, Alias: p.Alias, Current: p.CurrentVersion, Target: p.TargetVersion, Routing: cfg.TrafficRoutingConfig,
-					Hooks: map[string]string{}}
+		default:
+			d.Lambda = &Shift{Function: spec.Function, Alias: spec.Alias, Current: spec.Current, Target: spec.Target, Routing: cfg.TrafficRoutingConfig, Hooks: spec.Hooks}
+			for _, name := range []string{"BeforeAllowTraffic", "AllowTraffic", "AfterAllowTraffic"} {
+				d.Lambda.Events = append(d.Lambda.Events, &Event{LifecycleEventName: name, Status: "Pending"})
 			}
-		}
-		for _, h := range spec.Hooks {
-			for event, fn := range h {
-				d.Lambda.Hooks[event] = fn
-			}
-		}
-		for _, name := range []string{"BeforeAllowTraffic", "AllowTraffic", "AfterAllowTraffic"} {
-			d.Lambda.Events = append(d.Lambda.Events, &Event{LifecycleEventName: name, Status: "Pending"})
 		}
 	case "ECS":
-		if d.Lambda, err = s.ecsShift(c, g, in.Revision, cfg.TrafficRoutingConfig); err != nil {
+		var b *bad
+		switch d.Lambda, err = s.ecsShift(c, g, in.Revision, cfg.TrafficRoutingConfig); {
+		case errors.As(err, &b):
+			d.Doomed = &b.ErrorInfo
+		case err != nil:
 			return nil, err
 		}
 	}
@@ -797,31 +909,38 @@ func (s *Service) createDeployment(c *core.Ctx, in *createDeploymentInput) (any,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if a.ComputePlatform == "ECS" { // two replacement task sets at once would fight over the listener
-		for k, o := range s.st.Deployments {
-			if strings.HasPrefix(k, key(c)) && !o.done() && o.ApplicationName == d.ApplicationName && o.DeploymentGroupName == d.DeploymentGroupName {
-				return nil, invalid("DeploymentLimitExceededException", "The deployment group already has a deployment in progress (%s).", o.DeploymentID)
-			}
+	for k, o := range s.st.Deployments { // one deployment at a time per group
+		if strings.HasPrefix(k, key(c)) && !o.done() && o.ApplicationName == d.ApplicationName && o.DeploymentGroupName == d.DeploymentGroupName {
+			return nil, invalid("DeploymentLimitExceededException", "The Deployment Group '%s (id=%s)' already has an active Deployment '%s'", d.DeploymentGroupName, str(g, "deploymentGroupId"), o.DeploymentID)
 		}
 	}
 	s.st.Deployments[key(c, d.DeploymentID)] = d
+	if _, err := revisionID(in.Revision); err == nil {
+		s.useRevision(c, d.ApplicationName, in.Revision, "", true)
+	}
 	return map[string]string{"deploymentId": d.DeploymentID}, nil
 }
+
+var deploymentIDRE = regexp.MustCompile(`^d-[A-Z0-9]{9}$`)
 
 // deployment finds a deployment; lock held.
 func (s *Service) deployment(c *core.Ctx, id string) (*Deployment, error) {
 	if id == "" {
 		return nil, invalid("DeploymentIdRequiredException", "At least one deployment ID must be specified.")
 	}
+	if !deploymentIDRE.MatchString(id) {
+		return nil, invalid("InvalidDeploymentIdException", "Specified DeploymentId is not in the valid format: %s", id)
+	}
 	if d := s.st.Deployments[key(c, id)]; d != nil {
 		return d, nil
 	}
-	return nil, invalid("DeploymentDoesNotExistException", "The deployment %s could not be found.", id)
+	return nil, invalid("DeploymentDoesNotExistException", "The deployment %s could not be found", id)
 }
 
 // view is a deployment as the API shows it, with its overview.
 func (d *Deployment) view() *Deployment {
 	v := *d
+	v.Revision = shown(d.Revision)
 	v.DeploymentOverview = map[string]int{"Pending": 0, "InProgress": 0, "Succeeded": 0, "Failed": 0, "Skipped": 0, "Ready": 0}
 	if d.Lambda != nil {
 		v.DeploymentOverview[d.targetStatus()]++
@@ -842,6 +961,9 @@ func (s *Service) getDeployment(c *core.Ctx, in *struct{ DeploymentId string }) 
 func (s *Service) batchGetDeployments(c *core.Ctx, in *struct{ DeploymentIds []string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(in.DeploymentIds) > 100 {
+		return nil, invalid("BatchLimitExceededException", "BatchGet size limit is 100")
+	}
 	list := []*Deployment{}
 	for _, id := range in.DeploymentIds {
 		if d, err := s.deployment(c, id); err == nil {
@@ -857,6 +979,16 @@ func (s *Service) listDeployments(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	switch {
+	case in.DeploymentGroupName != "" && in.ApplicationName == "":
+		return nil, invalid("ApplicationNameRequiredException", "Application name is missing")
+	case in.ApplicationName != "" && in.DeploymentGroupName == "":
+		return nil, invalid("DeploymentGroupNameRequiredException", "Deployment Group name is missing")
+	case in.ApplicationName != "":
+		if _, _, err := s.group(c, in.ApplicationName, in.DeploymentGroupName); err != nil {
+			return nil, err
+		}
+	}
 	var list []*Deployment
 	for k, d := range s.st.Deployments {
 		if strings.HasPrefix(k, key(c)) && (in.ApplicationName == "" || d.ApplicationName == in.ApplicationName) &&
@@ -883,12 +1015,23 @@ func (s *Service) stopDeployment(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
-	if d.done() {
-		return nil, invalid("DeploymentAlreadyCompletedException", "The deployment %s is already completed.", d.DeploymentID)
+	switch {
+	case d.Status == "Stopped": // stopping again changes nothing
+	case d.done():
+		return nil, invalid("DeploymentAlreadyCompletedException", "The deployment %s is already in state %s", d.DeploymentID, strings.ToUpper(d.Status))
+	default:
+		rollback := in.AutoRollbackEnabled != nil && *in.AutoRollbackEnabled
+		s.fail(c.Account, c.Region, d, time.Now(), "Stopped", "MANUAL_STOP", "the deployment is cancelled due to an abort request", rollback)
 	}
-	rollback := in.AutoRollbackEnabled != nil && *in.AutoRollbackEnabled
-	s.fail(c.Account, c.Region, d, time.Now(), "Stopped", "MANUAL_STOP", "The deployment was stopped by the user.", rollback)
-	return map[string]string{"status": "Succeeded", "statusMessage": "The deployment was stopped."}, nil
+	return map[string]string{"status": "Succeeded", "statusMessage": "No more commands will be scheduled for execution in the deployment instances"}, nil
+}
+
+// inPlace refuses the calls only a blue/green deployment has.
+func (d *Deployment) inPlace() error {
+	if str(asMap(d.DeploymentStyle), "deploymentType") != "BLUE_GREEN" {
+		return invalid("UnsupportedActionForDeploymentTypeException", "Operation is not supported for the deployment %s of type IN_PLACE.", d.DeploymentID)
+	}
+	return nil
 }
 
 // continueDeployment has nothing to wait for: pogi does not hold
@@ -896,8 +1039,32 @@ func (s *Service) stopDeployment(c *core.Ctx, in *struct {
 func (s *Service) continueDeployment(c *core.Ctx, in *struct{ DeploymentId string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.deployment(c, in.DeploymentId)
-	return nil, err
+	d, err := s.deployment(c, in.DeploymentId)
+	if err != nil {
+		return nil, err
+	}
+	return nil, d.inPlace()
+}
+
+// skipWait has no termination wait to skip, as pogi ends no blue instances.
+func (s *Service) skipWait(c *core.Ctx, in *struct{ DeploymentId string }) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, err := s.deployment(c, in.DeploymentId)
+	if err != nil {
+		return nil, err
+	}
+	if d.done() {
+		state := strings.ToUpper(d.Status)
+		if d.Status == "Stopped" {
+			state = "ABORTED"
+		}
+		return nil, invalid("DeploymentAlreadyCompletedException", "The deployment %s has already completed, current state %s.", d.DeploymentID, state)
+	}
+	if d.ComputePlatform != "Server" {
+		return nil, invalid("UnsupportedActionForDeploymentTypeException", "Operation is not supported for the deployment %s of type BLUE_GREEN.", d.DeploymentID)
+	}
+	return nil, d.inPlace()
 }
 
 // ---- deployment targets ----
@@ -959,7 +1126,14 @@ func (s *Service) targets(c *core.Ctx, id string, ids []string) ([]map[string]an
 	list := []map[string]any{}
 	for _, t := range ids {
 		if d.Lambda == nil || t != d.targetID() {
-			return nil, invalid("DeploymentTargetDoesNotExistException", "The target %s does not exist in deployment %s.", t, d.DeploymentID)
+			arn := t
+			switch i := s.st.Instances[key(c, t)]; {
+			case i != nil:
+				arn = i.InstanceArn
+			case strings.HasPrefix(t, "i-"):
+				arn = c.ARN("ec2", "instance/"+t)
+			}
+			return nil, invalid("DeploymentTargetDoesNotExistException", "The target %s is not part of deployment %s", arn, d.DeploymentID)
 		}
 		if d.Lambda.ECS != nil {
 			list = append(list, map[string]any{"deploymentTargetType": "ECSTarget", "ecsTarget": snap(s.ecsTarget(c, d))})
@@ -1004,7 +1178,7 @@ func (s *Service) putHookStatus(c *core.Ctx, in *struct{ DeploymentId, Lifecycle
 		h = d.Lambda.Hook
 	}
 	if h == nil || h.ID != in.LifecycleEventHookExecutionId {
-		return nil, invalid("InvalidLifecycleEventHookExecutionIdException", "The lifecycle event hook execution %s is not in progress.", in.LifecycleEventHookExecutionId)
+		return nil, invalid("InvalidLifecycleEventHookExecutionIdException", "The lifecycleEventHookExecutionId is invalid")
 	}
 	if h.Status != "Pending" {
 		return nil, invalid("LifecycleEventAlreadyCompletedException", "The lifecycle event hook execution %s already completed.", h.ID)
@@ -1016,15 +1190,41 @@ func (s *Service) putHookStatus(c *core.Ctx, in *struct{ DeploymentId, Lifecycle
 // ---- tags ----
 
 // tagged checks that an application or deployment group has this ARN and
-// returns it whole: Terraform leaves the account out. Lock held.
-func (s *Service) tagged(c *core.Ctx, arn string) (string, error) {
+// returns it whole: Terraform leaves the account out. A missing resource is
+// an error, except for ListTagsForResource (read), which answers no tags
+// (ok is false). Lock held.
+func (s *Service) tagged(c *core.Ctx, arn string, read bool) (string, bool, error) {
 	_, region, account, res, ok := core.ParseARN(arn)
-	c = &core.Ctx{Account: cmp.Or(account, c.Account), Region: cmp.Or(region, c.Region)}
-	if kind, name, _ := strings.Cut(res, ":"); ok && kind == "application" && s.st.Apps[key(c, name)] != nil ||
-		ok && kind == "deploymentgroup" && s.st.Groups[key(c, name)] != nil {
-		return c.ARN("codedeploy", res), nil
+	if !ok {
+		return "", false, invalid("InvalidArnException", "Invalid ARN: %s", arn)
 	}
-	return "", invalid("InvalidArnException", "The ARN %s does not name an application or deployment group.", arn)
+	c = &core.Ctx{Account: cmp.Or(account, c.Account), Region: cmp.Or(region, c.Region)}
+	kind, name, _ := strings.Cut(res, ":")
+	switch kind {
+	case "application":
+		if s.st.Apps[key(c, name)] == nil {
+			return "", false, cmpErr(read, invalid("ApplicationDoesNotExistException", "No application found for name: %s", name))
+		}
+	case "deploymentgroup":
+		app, dg, _ := strings.Cut(name, "/")
+		if s.st.Groups[key(c, app, dg)] == nil {
+			return "", false, cmpErr(read, invalid("DeploymentGroupDoesNotExistException", "No Deployment Group found for name: %s", dg))
+		}
+	default:
+		if read {
+			return "", false, invalid("ArnNotSupportedException", "Not a CodeDeploy ARN: %s", arn)
+		}
+		return "", false, invalid("ArnNotSupportedException", "The ARN: %s is not supported by CodeDeploy", arn)
+	}
+	return c.ARN("codedeploy", res), true, nil
+}
+
+// cmpErr drops the error of a read: a missing resource has no tags.
+func cmpErr(read bool, err error) error {
+	if read {
+		return nil
+	}
+	return err
 }
 
 func (s *Service) tagResource(c *core.Ctx, in *struct {
@@ -1033,9 +1233,16 @@ func (s *Service) tagResource(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	arn, err := s.tagged(c, in.ResourceArn)
+	arn, _, err := s.tagged(c, in.ResourceArn, false)
 	if err != nil {
 		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, t := range in.Tags {
+		if seen[t.Key] {
+			return nil, invalid("InvalidTagsToAddException", "Duplicate Tag key: %s", t.Key)
+		}
+		seen[t.Key] = true
 	}
 	tags := s.st.Tags[arn]
 	for _, t := range in.Tags {
@@ -1051,7 +1258,7 @@ func (s *Service) untagResource(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	arn, err := s.tagged(c, in.ResourceArn)
+	arn, _, err := s.tagged(c, in.ResourceArn, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1062,9 +1269,12 @@ func (s *Service) untagResource(c *core.Ctx, in *struct {
 func (s *Service) listTags(c *core.Ctx, in *struct{ ResourceArn string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	arn, err := s.tagged(c, in.ResourceArn)
+	arn, found, err := s.tagged(c, in.ResourceArn, true)
 	if err != nil {
 		return nil, err
+	}
+	if !found {
+		return map[string]any{"Tags": []Tag{}}, nil
 	}
 	return map[string]any{"Tags": append([]Tag{}, s.st.Tags[arn]...)}, nil
 }
@@ -1089,6 +1299,14 @@ func (s *Service) Tick(now time.Time) {
 		region, _, _ := strings.Cut(rest, "/")
 		if d.Status == "Created" {
 			d.Status, d.StartTime = "InProgress", ptr(core.Time(now))
+		}
+		if d.Doomed != nil {
+			s.fail(account, region, d, now, "Failed", d.Doomed.Code, d.Doomed.Message, false)
+			continue
+		}
+		if d.Lambda == nil && s.selected(account, region, s.st.Groups[key(&core.Ctx{Account: account, Region: region}, d.ApplicationName, d.DeploymentGroupName)]) == 0 {
+			s.fail(account, region, d, now, "Failed", "NO_INSTANCES", "The deployment failed because no instances were found for your deployment group. Check your deployment group settings to make sure the tags for your Amazon EC2 instances or Auto Scaling groups correctly identify the instances you want to deploy to, and then try again.", false)
+			continue
 		}
 		if d.Lambda == nil { // ponytail: Server deployments deploy nothing
 			d.Status, d.CompleteTime = "Succeeded", ptr(core.Time(now))
@@ -1123,7 +1341,13 @@ func (s *Service) step(account, region string, d *Deployment, now time.Time) {
 				return
 			}
 			if err := s.route(account, region, l, w); err != nil {
-				s.fail(account, region, d, now, "Failed", cmp.Or(map[bool]string{true: "ECS_UPDATE_ERROR"}[l.ECS != nil], "INVALID_LAMBDA_CONFIGURATION"), err.Error(), true)
+				code := cmp.Or(map[bool]string{true: "ECS_UPDATE_ERROR"}[l.ECS != nil], "INVALID_LAMBDA_CONFIGURATION")
+				b := new(bad)
+				isBad := errors.As(err, &b)
+				if isBad {
+					code = b.Code
+				}
+				s.fail(account, region, d, now, "Failed", code, err.Error(), !isBad) // nothing moved when the alias is missing
 				return
 			}
 			if l.Weight, l.Shifted, l.Updated = w, now, now; w < 100 {
@@ -1207,6 +1431,14 @@ func (s *Service) fail(account, region string, d *Deployment, now time.Time, sta
 		if err := s.route(account, region, l, 0); err != nil {
 			info.RollbackMessage = "The rollback failed: " + err.Error()
 		}
+		rb := &Deployment{ApplicationName: d.ApplicationName, DeploymentGroupName: d.DeploymentGroupName, DeploymentConfigName: d.DeploymentConfigName,
+			DeploymentID: "d-" + core.RandString(9, core.UpperNum), Status: "Succeeded", CreateTime: core.Time(now), StartTime: ptr(core.Time(now)),
+			CompleteTime: ptr(core.Time(now)), Creator: "codeDeployRollback", DeploymentStyle: d.DeploymentStyle, ComputePlatform: d.ComputePlatform,
+			DeploymentStatusMessages: []string{}, FileExistsBehavior: d.FileExistsBehavior,
+			RollbackInfo: &RollbackInfo{RollbackTriggeringDeploymentID: d.DeploymentID}}
+		s.st.Deployments[account+"/"+region+"/"+rb.DeploymentID] = rb
+		info.RollbackDeploymentID = rb.DeploymentID
+		info.RollbackMessage = "Deployment " + d.DeploymentID + " was rolled back by " + rb.DeploymentID + ". " + info.RollbackMessage
 		d.RollbackInfo = info
 	}
 }
@@ -1227,6 +1459,9 @@ func (s *Service) route(account, region string, l *Shift, weight int) error {
 	b, _ := json.Marshal(body)
 	p := "/2015-03-31/functions/" + url.PathEscape(l.Function) + "/aliases/" + url.PathEscape(l.Alias)
 	status, _, out := s.hub.Do(account, region, "lambda", http.MethodPut, p, http.Header{"Content-Type": {"application/json"}}, b)
+	if status == http.StatusNotFound {
+		return &bad{ErrorInfo{"INVALID_LAMBDA_FUNCTION", "The deployment failed because either the target Lambda function " + l.Function + " does not exist or the specified function version or alias cannot be found"}}
+	}
 	if status != http.StatusOK {
 		return fmt.Errorf("updating alias %s of %s: %s", l.Alias, l.Function, out)
 	}
@@ -1309,4 +1544,61 @@ func (s *Service) Inspect(table, id string) any {
 		}
 	}
 	return nil
+}
+
+// shown is a revision as GetDeployment shows it: an inline AppSpec comes back
+// as its digest alone.
+func shown(raw json.RawMessage) json.RawMessage {
+	var r map[string]json.RawMessage
+	if json.Unmarshal(raw, &r) != nil {
+		return raw
+	}
+	for _, k := range []string{"appSpecContent", "string"} {
+		var c struct{ Content, Sha256 string }
+		if json.Unmarshal(r[k], &c) != nil || r[k] == nil {
+			continue
+		}
+		if c.Sha256 == "" {
+			sum := sha256.Sum256([]byte(c.Content))
+			c.Sha256 = hex.EncodeToString(sum[:])
+		}
+		r[k], _ = json.Marshal(map[string]string{"sha256": c.Sha256})
+		out, _ := json.Marshal(r)
+		return out
+	}
+	return raw
+}
+
+// ---- deployment instances ----
+
+// pogi runs no CodeDeploy agent, so a deployment has no instance targets.
+
+func (s *Service) listInstancesOf(c *core.Ctx, in *struct{ DeploymentId string }) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.deployment(c, in.DeploymentId); err != nil {
+		return nil, err
+	}
+	return map[string]any{"instancesList": []string{}}, nil
+}
+
+func (s *Service) getInstanceOf(c *core.Ctx, in *struct{ DeploymentId, InstanceId string }) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.deployment(c, in.DeploymentId); err != nil {
+		return nil, err
+	}
+	return nil, invalid("InstanceDoesNotExistException", "The instance %s does not exist in the deployment %s.", in.InstanceId, in.DeploymentId)
+}
+
+func (s *Service) batchInstancesOf(c *core.Ctx, in *struct {
+	DeploymentId string
+	InstanceIds  []string
+}) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.deployment(c, in.DeploymentId); err != nil {
+		return nil, err
+	}
+	return map[string]any{"instancesSummary": []any{}, "errorMessage": ""}, nil
 }

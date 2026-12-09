@@ -782,3 +782,27 @@ func (s *Service) listByVPC(c *core.Ctx, w http.ResponseWriter, r *http.Request)
 	}
 	return out, nil
 }
+
+// HasRecord reports whether one of the account's public hosted zones holds a record of this type and name whose
+// value is value (quotes, case and a trailing dot are ignored). SES uses it to verify a domain from its DNS.
+func (s *Service) HasRecord(account, name, typ, value string) bool {
+	norm := func(v string) string { return strings.ToLower(strings.TrimSuffix(strings.Trim(v, `"`), ".")) }
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, z := range s.st.Zones {
+		if z.Account != account || len(z.VPCs) > 0 {
+			continue
+		}
+		for _, r := range z.Records {
+			if r.Type != typ || norm(r.Name) != norm(name) {
+				continue
+			}
+			for _, v := range r.ResourceRecords {
+				if norm(v.Value) == norm(value) || (typ == "MX" && strings.Contains(norm(v.Value), norm(value))) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}

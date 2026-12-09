@@ -25,6 +25,9 @@ type Stream struct {
 	Shard   string    `json:"shard"`
 	Seq     int64     `json:"seq"` // last sequence number handed out
 	Records []*Record `json:"records"`
+
+	Policy    string `json:"policy,omitempty"` // resource-based policy
+	PolicyRev string `json:"policyRev,omitempty"`
 }
 
 // Record is a stream record in the DynamoDB Streams (and Lambda event) shape.
@@ -92,8 +95,14 @@ func (s *Service) enableStream(t *Table, view string) {
 // record appends the stream record of one item change; lock held. Writes
 // that change nothing leave no record, as in DynamoDB.
 func (s *Service) record(t *Table, old, new Item, who *identity) {
+	if equalItems(old, new) {
+		return
+	}
+	if len(t.Kinesis) > 0 {
+		s.toKinesis(t, old, new)
+	}
 	st := s.st.Streams[t.StreamArn]
-	if st == nil || !st.Enabled || equalItems(old, new) {
+	if st == nil || !st.Enabled {
 		return
 	}
 	r := &Record{EventID: core.NewID(), EventName: "MODIFY", EventVersion: "1.1", EventSource: "aws:dynamodb", AwsRegion: t.Region, UserIdentity: who}

@@ -292,6 +292,14 @@ func TestMessageStructure(t *testing.T) {
 	arn := e.topic("multi", nil)
 	q := e.queue(arn, "multi", map[string]string{"RawMessageDelivery": "true"})
 	must(e.sns.Subscribe(ctx, &sns.SubscribeInput{TopicArn: aws.String(arn), Protocol: aws.String("email"), Endpoint: aws.String("dev@example.com")}))
+	// an email subscription waits for its confirmation, which lands in the outbox with the token
+	if ob := e.svc().Outbox(); len(ob) != 1 || !strings.Contains(ob[0].Message, "SubscriptionConfirmation") {
+		t.Fatalf("confirmation not in the outbox: %+v", ob)
+	}
+	var conf struct{ Token string }
+	json.Unmarshal([]byte(e.svc().Outbox()[0].Message), &conf)
+	must(e.sns.ConfirmSubscription(ctx, &sns.ConfirmSubscriptionInput{TopicArn: aws.String(arn), Token: &conf.Token}))
+	e.svc().ClearOutbox()
 	must(e.sns.Publish(ctx, &sns.PublishInput{TopicArn: aws.String(arn), MessageStructure: aws.String("json"), Subject: aws.String("hi"),
 		Message: aws.String(`{"default":"fallback","sqs":"for queues"}`)}))
 	if got := bodies(e.receive(q)); len(got) != 1 || got[0] != "for queues" {
@@ -504,7 +512,7 @@ func TestLambdaFirehoseEmail(t *testing.T) {
 	must(e.sns.Subscribe(ctx, &sns.SubscribeInput{TopicArn: aws.String(arn), Protocol: aws.String("lambda"), Endpoint: aws.String(fn)}))
 	must(e.sns.Subscribe(ctx, &sns.SubscribeInput{TopicArn: aws.String(arn), Protocol: aws.String("firehose"), Endpoint: aws.String(stream),
 		Attributes: map[string]string{"SubscriptionRoleArn": "arn:aws:iam::000000000000:role/sns", "RawMessageDelivery": "true"}}))
-	must(e.sns.Subscribe(ctx, &sns.SubscribeInput{TopicArn: aws.String(arn), Protocol: aws.String("email-json"), Endpoint: aws.String("ops@example.com")}))
+	must(e.sns.Subscribe(ctx, &sns.SubscribeInput{TopicArn: aws.String(arn), Protocol: aws.String("sms"), Endpoint: aws.String("+15555550100")}))
 	var inv *types.InvalidParameterException
 	if _, err := e.sns.Subscribe(ctx, &sns.SubscribeInput{TopicArn: aws.String(arn), Protocol: aws.String("lambda"), Endpoint: aws.String(fn),
 		Attributes: map[string]string{"RawMessageDelivery": "true"}}); !errors.As(err, &inv) {
@@ -539,7 +547,7 @@ func TestLambdaFirehoseEmail(t *testing.T) {
 	if got[stream] != "ping" {
 		t.Fatalf("firehose got %q", got[stream])
 	}
-	if ob := e.svc().Outbox(); len(ob) != 1 || ob[0].Protocol != "email-json" || !strings.Contains(ob[0].Message, `"Message":"ping"`) {
+	if ob := e.svc().Outbox(); len(ob) != 1 || ob[0].Protocol != "sms" || ob[0].Message != "ping" {
 		t.Fatalf("outbox = %+v", ob)
 	}
 }
@@ -555,7 +563,7 @@ func TestFirehoseRoleSubjectAndBatchSize(t *testing.T) {
 	if _, err := e.sns.Subscribe(ctx, &sns.SubscribeInput{TopicArn: &arn, Protocol: aws.String("firehose"), Endpoint: stream}); !errors.As(err, &inv) {
 		t.Fatalf("firehose without role: %v", err)
 	}
-	for _, subject := range []string{" lead", "héllo", "a\tb", "a\nb", strings.Repeat("a", 100)} {
+	for _, subject := range []string{" lead", "héllo", "a\tb", "a\nb", strings.Repeat("a", 101)} {
 		if _, err := e.sns.Publish(ctx, &sns.PublishInput{TopicArn: &arn, Message: aws.String("m"), Subject: aws.String(subject)}); !errors.As(err, &inv) {
 			t.Errorf("subject %q: %v", subject, err)
 		}

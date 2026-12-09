@@ -17,8 +17,8 @@ resource "aws_msk_cluster" "kafka" {
 
   broker_node_group_info {
     instance_type   = "kafka.t3.small"
-    client_subnets  = ["subnet-0a", "subnet-0b"]
-    security_groups = ["sg-0a"]
+    client_subnets  = aws_subnet.longtail[*].id # two subnets in two zones, one broker in each
+    security_groups = [aws_vpc.longtail.default_security_group_id]
 
     storage_info {
       ebs_storage_info {

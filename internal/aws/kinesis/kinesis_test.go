@@ -29,7 +29,8 @@ func must[T any](v T, err error) T {
 
 func setup(t *testing.T) (*kinesis.Client, *core.Hub) {
 	h, url := core.ServeTest(t, func(h *core.Hub) core.Service { return kinesissvc.New(h) })
-	return kinesis.NewFromConfig(awstest.Config(t, url)), h
+	// 5 attempts: a shard allows 5 reads a second, as in AWS, and the SDK retries the throttle error.
+	return kinesis.NewFromConfig(awstest.Config(t, url), func(o *kinesis.Options) { o.RetryMaxAttempts = 5 }), h
 }
 
 func data(recs []types.Record) string {
@@ -43,9 +44,52 @@ func data(recs []types.Record) string {
 // read returns everything in a shard from the trim horizon.
 func read(t *testing.T, c *kinesis.Client, stream, shard string) []types.Record {
 	t.Helper()
-	it := must(c.GetShardIterator(ctx, &kinesis.GetShardIteratorInput{StreamName: aws.String(stream), ShardId: aws.String(shard),
-		ShardIteratorType: types.ShardIteratorTypeTrimHorizon}))
-	return must(c.GetRecords(ctx, &kinesis.GetRecordsInput{ShardIterator: it.ShardIterator})).Records
+	// A shard allows 5 reads a second, as in AWS: wait out the limit like a real consumer.
+	for {
+		it, err := c.GetShardIterator(ctx, &kinesis.GetShardIteratorInput{StreamName: aws.String(stream), ShardId: aws.String(shard),
+			ShardIteratorType: types.ShardIteratorTypeTrimHorizon})
+		if err == nil {
+			var out *kinesis.GetRecordsOutput
+			if out, err = c.GetRecords(ctx, &kinesis.GetRecordsInput{ShardIterator: it.ShardIterator}); err == nil {
+				return out.Records
+			}
+		}
+		var slow *types.ProvisionedThroughputExceededException
+		if !errors.As(err, &slow) {
+			t.Fatal(err)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// A provisioned shard takes 1 MiB a second: a third big record right behind two others is refused, and the
+// refused record is not stored.
+func TestWriteThroughputQuota(t *testing.T) {
+	once := func(o *kinesis.Options) { o.RetryMaxAttempts = 1 } // see the throttle error, not a retry
+	c, _ := setup(t)
+	must(c.CreateStream(ctx, &kinesis.CreateStreamInput{StreamName: aws.String("hot"), ShardCount: aws.Int32(1)}))
+	big := make([]byte, 1<<20-64)
+	must(c.PutRecord(ctx, &kinesis.PutRecordInput{StreamName: aws.String("hot"), PartitionKey: aws.String("k"), Data: big}))
+	must(c.PutRecord(ctx, &kinesis.PutRecordInput{StreamName: aws.String("hot"), PartitionKey: aws.String("k"), Data: big}))
+	_, err := c.PutRecord(ctx, &kinesis.PutRecordInput{StreamName: aws.String("hot"), PartitionKey: aws.String("k"), Data: big}, once)
+	var slow *types.ProvisionedThroughputExceededException
+	if !errors.As(err, &slow) || !strings.Contains(err.Error(), "Rate exceeded for shard shardId-000000000000 in stream hot") {
+		t.Fatalf("third 1 MiB write: want a throughput error, got %v", err)
+	}
+	if n := len(read(t, c, "hot", "shardId-000000000000")); n != 2 {
+		t.Fatalf("shard holds %d records, want 2", n)
+	}
+	// PutRecords on a fresh stream, all three in one call: the quota refills at 1 MiB a second, so separate
+	// calls on a slow machine could see it refilled in between
+	must(c.CreateStream(ctx, &kinesis.CreateStreamInput{StreamName: aws.String("hot2"), ShardCount: aws.Int32(1)}))
+	entry := types.PutRecordsRequestEntry{PartitionKey: aws.String("k"), Data: big}
+	out := must(c.PutRecords(ctx, &kinesis.PutRecordsInput{StreamName: aws.String("hot2"), Records: []types.PutRecordsRequestEntry{entry, entry, entry}}, once))
+	if *out.FailedRecordCount != 1 || out.Records[0].ErrorCode != nil || out.Records[2].ErrorCode == nil || *out.Records[2].ErrorCode != "ProvisionedThroughputExceededException" {
+		t.Fatalf("PutRecords entries = %+v", out.Records)
+	}
+	if n := len(read(t, c, "hot2", "shardId-000000000000")); n != 2 {
+		t.Fatalf("shard of hot2 holds %d records, want 2", n)
+	}
 }
 
 func TestStreamLifecycle(t *testing.T) {

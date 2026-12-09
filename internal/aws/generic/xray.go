@@ -2,10 +2,8 @@ package generic
 
 import (
 	"encoding/json"
-	"math"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,8 +21,8 @@ const (
 	xrayMaxTraces    = 1000                // ponytail: fixed cap, oldest traces go first; make it a flag if tests need more
 	xrayMaxSegments  = 500                 // per trace, so one trace cannot grow without bound
 	xrayPageSize     = 100
-	xrayTargetTTL    = time.Hour // how long a reservoir quota in a sampling target is good for
-	xrayTargetPeriod = 10        // seconds between a client's target requests
+	xrayTargetTTL    = time.Minute // how long a reservoir quota in a sampling target is good for
+	xrayTargetPeriod = 10          // seconds between a client's target requests
 )
 
 var (
@@ -46,37 +44,59 @@ func init() {
 	Override("xray", "GetEncryptionConfig", xrayGetEncryption)
 }
 
-func xrayBad(id, msg string) map[string]any {
-	return map[string]any{"Id": id, "ErrorCode": "ParseError", "Message": msg}
+// xrayBad is the entry of UnprocessedTraceSegments for a document that was refused: AWS names the code
+// in the message, and leaves the Id out when the document has none to give.
+func xrayBad(id, code, what string) map[string]any {
+	m := map[string]any{"ErrorCode": code, "Message": "Invalid " + what + ". ErrorCode: " + code}
+	if id != "" {
+		m["Id"] = id
+	}
+	return m
 }
 
-// xrayCheck returns the parsed segment, or what is wrong with it.
-func xrayCheck(doc string) (seg map[string]any, id, problem string) {
+// xrayCheck returns the parsed segment, or the entry that says what is wrong with it.
+func xrayCheck(doc string) (seg map[string]any, id string, bad map[string]any) {
 	if len(doc) > xrayMaxDoc {
-		return nil, "", "segment document is larger than 64 KB"
+		return nil, "", xrayBad("", "ParseError", "segment")
 	}
-	if err := json.Unmarshal([]byte(doc), &seg); err != nil || seg == nil {
-		return nil, "", "segment document is not a JSON object"
+	var v any
+	if err := json.Unmarshal([]byte(doc), &v); err != nil {
+		return nil, "", xrayBad("", "ParseError", "segment")
+	}
+	seg, ok := v.(map[string]any)
+	if !ok {
+		return nil, "", xrayBad("", "ParseError", "entity")
 	}
 	id = str(seg["id"])
 	_, hasEnd := seg["end_time"].(float64)
 	_, hasStart := seg["start_time"].(float64)
+	code := ""
 	switch {
-	case !xrayHexID.MatchString(id):
-		return nil, id, "id must be 16 hexadecimal digits"
-	case !xrayTraceID.MatchString(str(seg["trace_id"])):
-		return nil, id, "trace_id must look like 1-<8 hex digits>-<24 hex digits>"
+	case seg["id"] == nil:
+		code = "MissingId"
+	case seg["trace_id"] == nil:
+		code = "MissingTraceId"
 	case str(seg["name"]) == "":
-		return nil, id, "name is required"
+		code = "MissingName"
 	case !hasStart:
-		return nil, id, "start_time must be a number"
+		code = "MissingStartTime"
 	case !hasEnd && seg["in_progress"] != true:
-		return nil, id, "end_time must be a number, or in_progress must be true"
+		code = "MissingEndTime"
+	case !xrayHexID.MatchString(id):
+		code = "InvalidId"
+	case !xrayTraceID.MatchString(str(seg["trace_id"])):
+		code = "InvalidTraceId"
 	}
-	return seg, id, ""
+	if code != "" {
+		return nil, id, xrayBad(id, code, "segment")
+	}
+	return seg, id, nil
 }
 
 func xrayPut(c *Call) (map[string]any, error) {
+	if len(asList(c.In["TraceSegmentDocuments"])) == 0 {
+		return nil, c.Err("InvalidRequestException", "Segments can not be empty")
+	}
 	xrayMu.Lock()
 	defer xrayMu.Unlock()
 	now := c.now()
@@ -85,8 +105,8 @@ func xrayPut(c *Call) (map[string]any, error) {
 	for _, d := range asList(c.In["TraceSegmentDocuments"]) {
 		doc := str(d)
 		seg, id, problem := xrayCheck(doc)
-		if problem != "" {
-			bad = append(bad, xrayBad(id, problem))
+		if problem != nil {
+			bad = append(bad, problem)
 			continue
 		}
 		tid := str(seg["trace_id"])
@@ -137,145 +157,14 @@ func xrayPrune(c *Call, now time.Time) {
 type xrayTrace struct {
 	id                   string
 	start, end, response float64
-	err, fault, throttle bool
 	partial              bool
 	http                 map[string]any
 	segments             []any
+	docs                 []map[string]any // the parsed segment documents
+	svcs                 []*xsvc          // worked out on first use (see nodes)
+	calls                []*xcall
 	idTime               time.Time
 	updated              time.Time
-}
-
-func xrayLoad(r *Resource) *xrayTrace {
-	t := &xrayTrace{id: r.Key, start: math.Inf(1), end: math.Inf(-1), segments: asList(r.Data["Segments"]), updated: r.Updated}
-	if len(r.Key) >= 10 {
-		if n, err := strconv.ParseInt(r.Key[2:10], 16, 64); err == nil {
-			t.idTime = time.Unix(n, 0).UTC()
-		}
-	}
-	var root map[string]any
-	var flags func(m map[string]any)
-	flags = func(m map[string]any) {
-		t.err = t.err || m["error"] == true
-		t.fault = t.fault || m["fault"] == true
-		t.throttle = t.throttle || m["throttle"] == true
-		for _, s := range asList(m["subsegments"]) {
-			flags(asMap(s))
-		}
-	}
-	for _, s := range t.segments {
-		var m map[string]any
-		if json.Unmarshal([]byte(str(asMap(s)["Document"])), &m) != nil {
-			continue
-		}
-		st, _ := m["start_time"].(float64)
-		en, ok := m["end_time"].(float64)
-		if !ok {
-			en = st
-			t.partial = true
-		}
-		t.start, t.end = math.Min(t.start, st), math.Max(t.end, en)
-		flags(m)
-		if m["parent_id"] == nil && m["type"] != "subsegment" {
-			if rs, _ := root["start_time"].(float64); root == nil || st < rs {
-				root = m
-				t.response = en - st
-			}
-		}
-	}
-	if root == nil || math.IsInf(t.start, 1) {
-		t.response = t.end - t.start
-	}
-	if h := asMap(root["http"]); h != nil {
-		req, resp := asMap(h["request"]), asMap(h["response"])
-		t.http = map[string]any{}
-		for k, v := range map[string]any{"HttpURL": req["url"], "HttpMethod": req["method"], "UserAgent": req["user_agent"], "ClientIp": req["client_ip"], "HttpStatus": resp["status"]} {
-			if v != nil {
-				t.http[k] = v
-			}
-		}
-	}
-	return t
-}
-
-func xraySummaries(c *Call) (map[string]any, error) {
-	start, e1 := time.Parse(time.RFC3339Nano, str(c.In["StartTime"]))
-	end, e2 := time.Parse(time.RFC3339Nano, str(c.In["EndTime"]))
-	if e1 != nil || e2 != nil {
-		return nil, c.Invalid("StartTime and EndTime are required timestamps")
-	}
-	if start.After(end) {
-		return nil, c.Invalid("StartTime must not be after EndTime")
-	}
-	if str(c.In["FilterExpression"]) != "" {
-		return nil, c.Err("InvalidRequestException", "pogi does not evaluate filter expressions yet; remove FilterExpression to list every trace in the time range")
-	}
-	var found []*xrayTrace
-	for _, r := range c.List("Trace") {
-		t := xrayLoad(r)
-		var at time.Time // TraceId (the default): when the trace began; Event: when it last changed; Service: when it ended
-		switch str(c.In["TimeRangeType"]) {
-		case "Event":
-			at = t.updated
-		case "Service":
-			at = time.Unix(0, int64(t.end*1e9))
-		default:
-			at = t.idTime
-		}
-		if !at.Before(start) && !at.After(end) {
-			found = append(found, t)
-		}
-	}
-	slices.SortFunc(found, func(a, b *xrayTrace) int {
-		if x := a.idTime.Compare(b.idTime); x != 0 {
-			return x
-		}
-		return strings.Compare(a.id, b.id)
-	})
-	off := 0
-	if tok := str(c.In["NextToken"]); tok != "" {
-		var err error
-		if off, err = strconv.Atoi(tok); err != nil || off < 0 {
-			return nil, c.Invalid("Invalid NextToken: %s", tok)
-		}
-	}
-	off = min(off, len(found))
-	next := ""
-	if off+xrayPageSize < len(found) {
-		next = strconv.Itoa(off + xrayPageSize)
-		found = found[:off+xrayPageSize]
-	}
-	sums := []any{}
-	for _, t := range found[off:] {
-		s := map[string]any{"Id": t.id, "Duration": t.end - t.start, "ResponseTime": t.response, "HasError": t.err, "HasFault": t.fault,
-			"HasThrottle": t.throttle, "IsPartial": t.partial}
-		if t.http != nil {
-			s["Http"] = t.http
-		}
-		sums = append(sums, s)
-	}
-	out := map[string]any{"TraceSummaries": sums, "TracesProcessedCount": float64(len(sums)), "ApproximateTime": c.now().Format(time.RFC3339Nano)}
-	if next != "" {
-		out["NextToken"] = next
-	}
-	return out, nil
-}
-
-func xrayBatchGet(c *Call) (map[string]any, error) {
-	ids := asList(c.In["TraceIds"])
-	if len(ids) == 0 || len(ids) > 5 {
-		return nil, c.Invalid("TraceIds must have between 1 and 5 trace IDs")
-	}
-	traces, missing := []any{}, []any{}
-	for _, id := range ids {
-		r := c.Get("Trace", str(id))
-		if r == nil {
-			missing = append(missing, str(id))
-			continue
-		}
-		t := xrayLoad(r)
-		traces = append(traces, map[string]any{"Id": t.id, "Duration": t.end - t.start, "Segments": t.segments})
-	}
-	return map[string]any{"Traces": traces, "UnprocessedTraceIds": missing}, nil
 }
 
 // ---- sampling
@@ -288,7 +177,7 @@ func xrayDefault(c *Call) *Resource {
 	now := time.Unix(0, 0).UTC() // ponytail: the built-in rule has no real creation time
 	return &Resource{Type: "SamplingRule", Key: "Default", Name: "Default", ARN: c.arnOf("sampling-rule/Default", nil), Account: c.Account, Region: c.key(), Created: now, Updated: now,
 		Data: map[string]any{"RuleName": "Default", "Priority": 10000.0, "FixedRate": 0.05, "ReservoirSize": 1.0, "ServiceName": "*", "ServiceType": "*",
-			"Host": "*", "HTTPMethod": "*", "URLPath": "*", "ResourceARN": "*", "Version": 1.0}}
+			"Host": "*", "HTTPMethod": "*", "URLPath": "*", "ResourceARN": "*", "Version": 1.0, "Attributes": map[string]any{}}}
 }
 
 func xrayRecord(r *Resource) map[string]any {
@@ -316,15 +205,14 @@ func xrayRule(c *Call, name, arn string) *Resource {
 	return c.Get("SamplingRule", name)
 }
 
-func xrayCheckRule(c *Call, m map[string]any) error {
-	if f, ok := number(m["FixedRate"]); ok && (f < 0 || f > 1) {
-		return c.Invalid("FixedRate must be between 0 and 1")
-	}
-	if p, ok := number(m["Priority"]); ok && (p < 1 || p > 9999) {
-		return c.Invalid("Priority must be between 1 and 9999")
-	}
-	if n, ok := number(m["ReservoirSize"]); ok && n < 0 {
-		return c.Invalid("ReservoirSize must not be negative")
+// xrayCheckUpdate refuses an update whose numbers are out of range. (CreateSamplingRule's are checked
+// against the model before the call gets here; AWS words the update's own failure plainly.)
+func xrayCheckUpdate(c *Call, m map[string]any) error {
+	f, hasF := number(m["FixedRate"])
+	p, hasP := number(m["Priority"])
+	n, hasN := number(m["ReservoirSize"])
+	if hasF && (f < 0 || f > 1) || hasP && (p < 1 || p > 9999) || hasN && n < 0 {
+		return xrayInvalid(c, "Invalid update request for sampling rule")
 	}
 	return nil
 }
@@ -335,11 +223,16 @@ func xrayCreateRule(c *Call) (map[string]any, error) {
 	if name == "" {
 		return nil, c.Invalid("SamplingRule.RuleName is required")
 	}
-	if err := xrayCheckRule(c, m); err != nil {
-		return nil, err
+	if arn := str(m["ResourceARN"]); arn != "*" && !strings.HasPrefix(arn, "arn:") {
+		return nil, xrayInvalid(c, "Invalid resource ARN: %s. Malformed ARN - doesn't start with 'arn:'", arn)
 	}
+	xrayMu.Lock()
+	defer xrayMu.Unlock()
 	if xrayRule(c, name, "") != nil {
-		return nil, c.Err("InvalidRequestException", "Sampling rule %s already exists", name)
+		return nil, xrayInvalid(c, "Sampling rule already exists")
+	}
+	if _, ok := m["Attributes"]; !ok {
+		m["Attributes"] = map[string]any{}
 	}
 	now := c.now()
 	r := &Resource{Type: "SamplingRule", Key: name, Name: name, Account: c.Account, Region: c.key(), Data: m, Created: now, Updated: now}
@@ -352,11 +245,13 @@ func xrayCreateRule(c *Call) (map[string]any, error) {
 
 func xrayUpdateRule(c *Call) (map[string]any, error) {
 	u := asMap(c.In["SamplingRuleUpdate"])
+	xrayMu.Lock()
+	defer xrayMu.Unlock()
 	r := xrayRule(c, str(u["RuleName"]), str(u["RuleARN"]))
 	if r == nil {
-		return nil, c.Err("InvalidRequestException", "Sampling rule %s not found", str(u["RuleName"])+str(u["RuleARN"]))
+		return nil, xrayInvalid(c, "Sampling rule does not exist")
 	}
-	if err := xrayCheckRule(c, u); err != nil {
+	if err := xrayCheckUpdate(c, u); err != nil {
 		return nil, err
 	}
 	for k, v := range u {
@@ -370,14 +265,17 @@ func xrayUpdateRule(c *Call) (map[string]any, error) {
 }
 
 func xrayDeleteRule(c *Call) (map[string]any, error) {
+	xrayMu.Lock()
+	defer xrayMu.Unlock()
 	r := xrayRule(c, str(c.In["RuleName"]), str(c.In["RuleARN"]))
 	if r == nil {
-		return nil, c.Err("InvalidRequestException", "Sampling rule %s not found", str(c.In["RuleName"])+str(c.In["RuleARN"]))
+		return nil, xrayInvalid(c, "Sampling rule does not exist")
 	}
 	if r.Name == "Default" {
-		return nil, c.Err("InvalidRequestException", "Cannot delete the Default sampling rule")
+		return nil, xrayInvalid(c, "Cannot delete default sampling rule")
 	}
 	c.Svc.Delete(c.Account, c.Region, "SamplingRule", r.Key)
+	c.Svc.Delete(c.Account, c.Region, "SamplingState", r.Key)
 	return map[string]any{"SamplingRuleRecord": xrayRecord(r)}, nil
 }
 
@@ -388,6 +286,14 @@ func xrayRules(c *Call) (map[string]any, error) {
 			rules = append(rules, r)
 		}
 	}
+	slices.SortStableFunc(rules, func(a, b *Resource) int {
+		pa, _ := number(a.Data["Priority"])
+		pb, _ := number(b.Data["Priority"])
+		if pa != pb {
+			return int(pa - pb)
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
 	recs := make([]any, len(rules))
 	for i, r := range rules {
 		recs[i] = xrayRecord(r)
@@ -403,20 +309,52 @@ func xrayRules(c *Call) (map[string]any, error) {
 	return out, nil
 }
 
+// xrayTargets answers a client's statistics report. The first report for a rule starts the rule's allocation
+// cycle and gets only the fixed rate. After that, one client at a time holds the rule's reservoir (for the
+// target period, which the quota's TTL says); the others are told they hold none.
 func xrayTargets(c *Call) (map[string]any, error) {
+	xrayMu.Lock()
+	defer xrayMu.Unlock()
 	docs, unproc := []any{}, []any{}
 	var last time.Time
+	now := c.now()
 	for _, d := range asList(c.In["SamplingStatisticsDocuments"]) {
-		name := str(asMap(d)["RuleName"])
+		dm := asMap(d)
+		name := str(dm["RuleName"])
 		r := xrayRule(c, name, "")
 		if r == nil {
-			unproc = append(unproc, map[string]any{"RuleName": name, "ErrorCode": "400", "Message": "Sampling rule not found"})
+			unproc = append(unproc, map[string]any{"RuleName": name, "ErrorCode": "400", "Message": "Unknown rule"})
 			continue
 		}
 		rate, _ := number(r.Data["FixedRate"])
 		size, _ := number(r.Data["ReservoirSize"])
-		docs = append(docs, map[string]any{"RuleName": name, "FixedRate": rate, "ReservoirQuota": size,
-			"ReservoirQuotaTTL": c.now().Add(xrayTargetTTL).Format(time.RFC3339Nano), "Interval": float64(xrayTargetPeriod)})
+		doc := map[string]any{"RuleName": name, "FixedRate": rate}
+		st := c.Get("SamplingState", name)
+		first := st == nil
+		if first {
+			st = &Resource{Type: "SamplingState", Key: name, Name: name, Account: c.Account, Region: c.key(), Created: now, Data: map[string]any{}}
+		}
+		clients := xrayStatDocs(st)
+		client := str(dm["ClientID"])
+		clients[client] = map[string]any{"RequestCount": dm["RequestCount"], "SampledCount": dm["SampledCount"], "BorrowCount": dm["BorrowCount"], "Timestamp": str(dm["Timestamp"])}
+		st.Data["Clients"] = clients
+		if !first {
+			holder, expiry := str(st.Data["Holder"]), time.Time{}
+			if e, ok := number(st.Data["Expiry"]); ok {
+				expiry = time.Unix(0, int64(e*1e9))
+			}
+			quota := 0.0
+			if holder == "" || holder == client || !expiry.After(now) {
+				st.Data["Holder"], expiry, quota = client, now.Add(xrayTargetTTL), size
+				st.Data["Expiry"] = float64(expiry.UnixNano()) / 1e9
+			}
+			doc["ReservoirQuota"] = quota
+			doc["ReservoirQuotaTTL"] = xrayTS(expiry)
+			doc["Interval"] = float64(xrayTargetPeriod)
+		}
+		st.Updated = now
+		c.Put(st)
+		docs = append(docs, doc)
 		if r.Updated.After(last) {
 			last = r.Updated
 		}
@@ -426,7 +364,7 @@ func xrayTargets(c *Call) (map[string]any, error) {
 			last = r.Updated
 		}
 	}
-	return map[string]any{"SamplingTargetDocuments": docs, "UnprocessedStatistics": unproc, "LastRuleModification": last.Format(time.RFC3339Nano)}, nil
+	return map[string]any{"SamplingTargetDocuments": docs, "UnprocessedStatistics": unproc, "LastRuleModification": xrayTS(last)}, nil
 }
 
 // ---- encryption: one setting per account and region; real X-Ray starts with NONE (its own keys).
@@ -442,7 +380,7 @@ func xrayGetEncryption(c *Call) (map[string]any, error) {
 func xrayPutEncryption(c *Call) (map[string]any, error) {
 	typ := str(c.In["Type"])
 	if typ == "KMS" && str(c.In["KeyId"]) == "" {
-		return nil, c.Invalid("KeyId is required when Type is KMS")
+		return nil, xrayInvalid(c, "Key ID is required for type KMS")
 	}
 	cfg := map[string]any{"Type": typ, "Status": "ACTIVE"}
 	if typ == "KMS" {

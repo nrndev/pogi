@@ -1,6 +1,7 @@
 package sns
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -33,6 +35,8 @@ type publishIn struct {
 	MessageAttributes      map[string]core.MessageAttribute
 	MessageGroupId         string
 	MessageDeduplicationId string
+	req                    int64  // the request this message came in (0: none); a FIFO topic numbers its messages per request
+	entry                  int    // the message's place in a PublishBatch
 	auto                   bool   // sent by pogi itself (other services, the console): FIFO ids get defaults
 	trace                  string // the publisher's flow
 }
@@ -44,7 +48,7 @@ type published struct {
 }
 
 func (s *Service) publish(c *core.Ctx, in *publishIn) (any, error) {
-	in.trace = c.Trace
+	in.trace, in.req = c.Trace, s.nextReq()
 	return s.publishTo(c.Account, c.Region, c.Host, in)
 }
 
@@ -54,6 +58,12 @@ type batchError struct {
 }
 
 var batchID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
+
+// nextReq numbers a publish request.
+func (s *Service) nextReq() int64 { return s.reqs.Add(1) }
+
+// groupID is a valid MessageGroupId: alphanumerics and punctuation, 1 to 128 characters.
+var groupID = regexp.MustCompile("^[A-Za-z0-9!\"#$%&'()*+,./:;<=>?@\\[\\]^_`{|}~-]{1,128}$")
 
 func (s *Service) publishBatch(c *core.Ctx, in *struct {
 	TopicArn                   string
@@ -68,8 +78,13 @@ func (s *Service) publishBatch(c *core.Ctx, in *struct {
 	}
 	ids, total := map[string]bool{}, 0
 	for _, e := range entries {
-		if !batchID.MatchString(e.Id) {
+		switch {
+		case len(e.Id) > 80:
+			return nil, core.Errorf(400, "InvalidBatchEntryId", "The Id of a batch entry in the batch request is too long: %s", e.Id)
+		case len(e.Id) < 1:
 			return nil, core.Errorf(400, "InvalidBatchEntryId", "The Id of a batch entry in a batch request doesn't abide by the specification.")
+		case !batchID.MatchString(e.Id):
+			return nil, core.Errorf(400, "InvalidBatchEntryId", "The Id of a batch entry in the batch request contains an impermissible character: %s", e.Id)
 		}
 		if ids[e.Id] {
 			return nil, core.Errorf(400, "BatchEntryIdsNotDistinct", "Two or more batch entries in the request have the same Id.")
@@ -81,17 +96,25 @@ func (s *Service) publishBatch(c *core.Ctx, in *struct {
 		return nil, core.Errorf(400, "BatchRequestTooLong", "The length of all the messages put together is more than the limit.")
 	}
 	s.mu.Lock()
-	_, err := s.topicByARN(in.TopicArn)
+	t, err := s.topicByARN(in.TopicArn)
+	if err == nil && t.fifo() { // a FIFO rule broken by any entry refuses the whole request
+		for _, e := range entries {
+			if err = t.checkFifo(&e); err != nil {
+				break
+			}
+		}
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
 	out := struct {
-		Successful []*published
-		Failed     []batchError
+		Successful []*published `query:",empty"`
+		Failed     []batchError `query:",empty"`
 	}{}
-	for _, e := range entries {
-		e.TopicArn, e.TargetArn, e.PhoneNumber, e.trace = in.TopicArn, "", "", c.Trace
+	req := s.nextReq()
+	for i, e := range entries {
+		e.TopicArn, e.TargetArn, e.PhoneNumber, e.trace, e.req, e.entry = in.TopicArn, "", "", c.Trace, req, i
 		res, err := s.publishTo(c.Account, c.Region, c.Host, &e)
 		if err != nil {
 			ae := core.AsError(err)
@@ -123,6 +146,8 @@ func (s *Service) publishTo(account, region, host string, in *publishIn) (*publi
 	n := note{id: core.UUID(), account: account, region: region, host: s.host(host), subject: in.Subject, attrs: in.MessageAttributes, trace: in.trace, at: time.Now().UTC()}
 	arn := cmp.Or(in.TopicArn, in.TargetArn)
 	switch {
+	case in.TopicArn != "" && in.TargetArn != "":
+		return nil, invalid("TopicArn Reason: Both TopicArn and TargetArn specified. Use only one or the other.")
 	case in.PhoneNumber != "":
 		if !phone.MatchString(in.PhoneNumber) {
 			return nil, invalid("PhoneNumber Reason: %s is not valid to publish to", in.PhoneNumber)
@@ -173,17 +198,16 @@ func (s *Service) fanout(arn string, in *publishIn, structured map[string]string
 		if in.auto && in.MessageGroupId == "" {
 			in.MessageGroupId = "default"
 		}
+		if err := t.checkFifo(in); err != nil {
+			return nil, nil, err
+		}
 		dedup := in.MessageDeduplicationId
 		switch {
-		case in.MessageGroupId == "":
-			return nil, nil, invalid("The MessageGroupId parameter is required for FIFO topics")
 		case dedup != "":
 		case t.Attrs["ContentBasedDeduplication"] == "true":
 			dedup = sha256Hex(in.Message)
-		case in.auto:
-			dedup = core.NewID()
 		default:
-			return nil, nil, invalid("The topic should either have ContentBasedDeduplication enabled or MessageDeduplicationId provided explicitly")
+			dedup = core.NewID() // an automatic publish
 		}
 		for k, d := range t.Dedup {
 			if n.at.Sub(d.At) >= 5*time.Minute {
@@ -193,8 +217,11 @@ func (s *Service) fanout(arn string, in *publishIn, structured map[string]string
 		if d, ok := t.Dedup[dedup]; ok { // accepted, not delivered again
 			return nil, &published{MessageId: d.ID, SequenceNumber: d.Seq}, nil
 		}
-		t.Seq++
-		out.SequenceNumber = fmt.Sprintf("%020d", t.Seq)
+		if in.req == 0 || in.req != t.LastReq { // AWS numbers a FIFO topic's messages by the request: 1000 apart
+			t.Seq++
+			t.LastReq = in.req
+		}
+		out.SequenceNumber = fmt.Sprintf("%020d", uint64(10_000_000_000_000_000_000)+uint64(2000+1000*t.Seq+int64(in.entry)))
 		if t.Dedup == nil {
 			t.Dedup = map[string]seen{}
 		}
@@ -224,9 +251,24 @@ func (s *Service) fanout(arn string, in *publishIn, structured map[string]string
 	return notes, out, nil
 }
 
+// checkFifo refuses a message a FIFO topic cannot take; lock held.
+func (t *topic) checkFifo(in *publishIn) error {
+	switch {
+	case in.MessageGroupId == "":
+		return invalid("The MessageGroupId parameter is required for FIFO topics")
+	case !groupID.MatchString(in.MessageGroupId):
+		return invalid("The MessageGroupId parameter can only include alphanumeric and punctuation characters. 1 to 128 in length")
+	case in.MessageDeduplicationId != "" && !groupID.MatchString(in.MessageDeduplicationId):
+		return invalid("The MessageDeduplicationId parameter can only include alphanumeric and punctuation characters. 1 to 128 in length")
+	case in.MessageDeduplicationId == "" && t.Attrs["ContentBasedDeduplication"] != "true" && !in.auto:
+		return invalid("The topic should either have ContentBasedDeduplication enabled or MessageDeduplicationId provided explicitly")
+	}
+	return nil
+}
+
 // subjectRe is a valid Subject: printable ASCII that starts with a letter, number or punctuation
-// mark (not a space), under 100 characters. Messages other services send skip it.
-var subjectRe = regexp.MustCompile(`^[!-~][ -~]{0,98}$`)
+// mark (not a space), up to 100 characters. Messages other services send skip it.
+var subjectRe = regexp.MustCompile(`^[!-~][ -~]{0,99}$`)
 
 // checkMessage validates a message and decodes MessageStructure=json into
 // its per-protocol messages.
@@ -340,6 +382,20 @@ type note struct {
 	at                                     time.Time
 }
 
+// pretty writes an envelope as SNS does: one member a line, two spaces in, a space each side of the colon,
+// and the message attributes on one line. A member left empty is left out.
+func pretty(e envelope) string {
+	v := reflect.ValueOf(e)
+	var lines []string
+	for i := range v.NumField() {
+		if v.Field(i).IsZero() || v.Field(i).Kind() == reflect.Map && v.Field(i).Len() == 0 {
+			continue
+		}
+		lines = append(lines, "  "+jsonString(v.Type().Field(i).Name)+" : "+jsonString(v.Field(i).Interface()))
+	}
+	return "{\n" + strings.Join(lines, ",\n") + "\n}"
+}
+
 // envelope is the JSON document SNS wraps notifications in.
 type envelope struct {
 	Type              string
@@ -379,7 +435,7 @@ func (n note) signature() string {
 }
 
 func (n note) certURL() string {
-	return "https://sns." + n.region + ".amazonaws.com/SimpleNotificationService-pogi.pem"
+	return "https://sns." + n.region + ".amazonaws.com/SimpleNotificationService-0000000000000000000000706f6769.pem"
 }
 
 func (n note) unsubscribeURL() string {
@@ -387,13 +443,13 @@ func (n note) unsubscribeURL() string {
 }
 
 func (n note) envelope() string {
-	return jsonString(envelope{Type: "Notification", MessageId: n.id, SequenceNumber: n.seq, TopicArn: n.topic, Subject: n.subject,
+	return pretty(envelope{Type: "Notification", MessageId: n.id, SequenceNumber: n.seq, TopicArn: n.topic, Subject: n.subject,
 		Message: n.msg, Timestamp: n.at.Format(core.ISO), SignatureVersion: "1", Signature: n.signature(),
 		SigningCertURL: n.certURL(), UnsubscribeURL: n.unsubscribeURL(), MessageAttributes: n.attributes()})
 }
 
 func (n note) confirmation(token string) string {
-	return jsonString(envelope{Type: "SubscriptionConfirmation", MessageId: n.id, Token: token, TopicArn: n.topic,
+	return pretty(envelope{Type: "SubscriptionConfirmation", MessageId: n.id, Token: token, TopicArn: n.topic,
 		Message:      "You have chosen to subscribe to the topic " + n.topic + ".\nTo confirm the subscription, visit the SubscribeURL included in this message.",
 		SubscribeURL: "http://" + n.host + "/?Action=ConfirmSubscription&TopicArn=" + n.topic + "&Token=" + token,
 		Timestamp:    n.at.Format(core.ISO), SignatureVersion: "1", Signature: n.signature(), SigningCertURL: n.certURL()})
@@ -425,7 +481,14 @@ func (n note) lambdaEvent() string {
 func (s *Service) send(n note) {
 	switch n.protocol {
 	case "sqs", "firehose":
-		m := &core.Message{Body: n.body(), GroupID: n.group, DedupID: n.dedup, Trace: n.trace, From: n.topic}
+		body := n.body()
+		if n.protocol == "firehose" && !n.raw { // a stream object holds one compact envelope a line
+			var b bytes.Buffer
+			if json.Compact(&b, []byte(body)) == nil {
+				body = b.String() + "\n"
+			}
+		}
+		m := &core.Message{Body: body, GroupID: n.group, DedupID: n.dedup, Trace: n.trace, From: n.topic}
 		if n.raw {
 			m.Attributes = n.attrs
 		}

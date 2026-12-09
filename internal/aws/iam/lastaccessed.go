@@ -16,6 +16,7 @@ import (
 // services without access times; Deny statements and boundaries are not applied.
 
 type lastJob struct {
+	Arn      string
 	Created  time.Time
 	Services []serviceAccess
 }
@@ -143,7 +144,7 @@ func (s *Service) generateServiceLastAccessedDetails(c *core.Ctx, in *struct{ Ar
 	if s.jobs == nil {
 		s.jobs = map[string]lastJob{}
 	}
-	s.jobs[id] = lastJob{Created: time.Now(), Services: list}
+	s.jobs[id] = lastJob{Arn: in.Arn, Created: time.Now(), Services: list}
 	return map[string]any{"JobId": id}, nil
 }
 
@@ -165,7 +166,7 @@ func (s *Service) lastCalls(arn string) map[string]time.Time {
 
 func (s *Service) getServiceLastAccessedDetails(c *core.Ctx, in *struct {
 	JobId, Marker string
-	MaxItems      int
+	MaxItems      *int
 }) (any, error) {
 	s.mu.Lock()
 	j, ok := s.jobs[in.JobId]
@@ -173,7 +174,11 @@ func (s *Service) getServiceLastAccessedDetails(c *core.Ctx, in *struct {
 	if !ok {
 		return nil, core.Errorf(404, "NoSuchEntity", "The job %s cannot be found.", in.JobId)
 	}
-	out := page("ServicesLastAccessed", j.Services, in.Marker, in.MaxItems)
+	res, err := page("ServicesLastAccessed", j.Services, in.Marker, in.MaxItems)
+	if err != nil {
+		return nil, err
+	}
+	out := res.(map[string]any)
 	created := core.Time(j.Created.UTC().Truncate(time.Second))
 	out["JobStatus"], out["JobType"], out["JobCreationDate"], out["JobCompletionDate"] = "COMPLETED", "SERVICE_LEVEL", created, created
 	return out, nil

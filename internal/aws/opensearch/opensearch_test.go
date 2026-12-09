@@ -273,7 +273,7 @@ func TestVersionsAndErrors(t *testing.T) {
 	if !slices.Contains(vs, "OpenSearch_2.19") || !slices.Contains(vs, "OpenSearch_1.3") || !slices.Contains(vs, "Elasticsearch_7.10") {
 		t.Fatalf("versions %v", vs)
 	}
-	if all := must(client.GetCompatibleVersions(ctx, &aos.GetCompatibleVersionsInput{}))(t).CompatibleVersions; len(all) != len(vs)-1 {
+	if all := must(client.GetCompatibleVersions(ctx, &aos.GetCompatibleVersionsInput{}))(t).CompatibleVersions; len(all) < 20 || len(all) >= len(vs) { // every version but the newest and the ones that end a line
 		t.Fatalf("compatible versions %+v", all)
 	}
 	st := must(client.CreateDomain(ctx, &aos.CreateDomainInput{DomainName: aws.String("plain")}))(t).DomainStatus
@@ -296,14 +296,16 @@ func TestVersionsAndErrors(t *testing.T) {
 	isErr[*types.ResourceNotFoundException](t, err)
 	_, err = client.GetCompatibleVersions(ctx, &aos.GetCompatibleVersionsInput{DomainName: aws.String("missing")})
 	isErr[*types.ResourceNotFoundException](t, err)
-	_, err = client.CreateDomain(ctx, &aos.CreateDomainInput{DomainName: aws.String("plain")})
-	isErr[*types.ResourceAlreadyExistsException](t, err)
+	again := must(client.CreateDomain(ctx, &aos.CreateDomainInput{DomainName: aws.String("plain"), ClusterConfig: &types.ClusterConfig{InstanceCount: aws.Int32(3)}}))(t)
+	if *again.DomainStatus.DomainName != "plain" || *again.DomainStatus.ClusterConfig.InstanceCount == 3 {
+		t.Fatalf("a second create answers with the existing domain: %+v", again.DomainStatus)
+	}
 	_, err = client.CreateDomain(ctx, &aos.CreateDomainInput{DomainName: aws.String("Bad_Name")})
 	isErr[*types.ValidationException](t, err)
 	_, err = client.CreateDomain(ctx, &aos.CreateDomainInput{DomainName: aws.String("future"), EngineVersion: aws.String("OpenSearch_9.9")})
 	isErr[*types.ValidationException](t, err)
 	_, err = client.ListTags(ctx, &aos.ListTagsInput{ARN: aws.String(core.ARN("es", "us-east-1", core.DefaultAccount, "domain/missing"))})
-	isErr[*types.ResourceNotFoundException](t, err)
+	isErr[*types.ValidationException](t, err)
 	_, err = client.AddTags(ctx, &aos.AddTagsInput{ARN: aws.String("not-an-arn"), TagList: []types.Tag{{Key: aws.String("k"), Value: aws.String("v")}}})
 	isErr[*types.ValidationException](t, err)
 }

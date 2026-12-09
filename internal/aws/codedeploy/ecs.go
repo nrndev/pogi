@@ -130,6 +130,9 @@ func (s *Service) groupArns(account, region string, names []string) ([2]string, 
 // blue/green settings with allowed values. Lock held.
 func (s *Service) checkECSGroup(c *core.Ctx, g map[string]any) error {
 	in := readGroup(g)
+	if len(in.LoadBalancerInfo.TargetGroupPairInfoList) == 0 {
+		return invalid("InvalidLoadBalancerInfoException", "For ECS deployment group, loadBalancerInfo must be specified")
+	}
 	switch n := len(in.ECSServices); {
 	case n == 0:
 		return invalid("InvalidECSServiceException", "An ECS service (ecsServices) is required for an ECS deployment group.")
@@ -146,9 +149,13 @@ func (s *Service) checkECSGroup(c *core.Ctx, g map[string]any) error {
 	err := s.hub.Call(c.Account, c.Region, ecsService, "DescribeServices", map[string]any{"cluster": svc.ClusterName, "services": []string{svc.ServiceName}}, &out)
 	switch {
 	case err != nil || len(out.Services) == 0 || out.Services[0].Status != "ACTIVE":
-		return invalid("InvalidECSServiceException", "The ECS service %s was not found in cluster %s.", svc.ServiceName, svc.ClusterName)
+		cause, code := "Service not found.", "ServiceNotFoundException"
+		if err != nil && core.AsError(err).Code == "ClusterNotFoundException" {
+			cause, code = "Cluster not found.", "ClusterNotFoundException"
+		}
+		return invalid("InvalidECSServiceException", "Could not load ECS service information for cluster: %s, service: %s. Cause: %s (Service: AmazonECS; Status Code: 400; Error Code: %s; Request ID: %s; Proxy: null)", svc.ClusterName, svc.ServiceName, cause, code, core.UUID())
 	case out.Services[0].DeploymentController.Type != "CODE_DEPLOY":
-		return invalid("InvalidECSServiceException", "The ECS service %s does not use the CODE_DEPLOY deployment controller.", svc.ServiceName)
+		return invalid("InvalidECSServiceException", "Deployment group's ECS service must be configured for a CODE_DEPLOY deployment controller.")
 	}
 	pairs := in.LoadBalancerInfo.TargetGroupPairInfoList
 	if len(pairs) != 1 {
@@ -166,7 +173,7 @@ func (s *Service) checkECSGroup(c *core.Ctx, g map[string]any) error {
 		return invalid("InvalidTargetGroupPairException", "%v", err)
 	}
 	if in.DeploymentStyle.DeploymentType != "BLUE_GREEN" || in.DeploymentStyle.DeploymentOption != "WITH_TRAFFIC_CONTROL" {
-		return invalid("InvalidDeploymentStyleException", "An ECS deployment group must use the BLUE_GREEN deployment type with WITH_TRAFFIC_CONTROL.")
+		return invalid("InvalidDeploymentStyleException", "For ECS deployment, the deployment type must be BLUE_GREEN, and deployment option must be WITH_TRAFFIC_CONTROL.")
 	}
 	bg := in.BlueGreenDeploymentConfiguration
 	ready, stop := bg.DeploymentReadyOption, bg.TerminateBlueInstancesOnDeploymentSuccess

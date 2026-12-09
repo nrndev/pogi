@@ -3,7 +3,10 @@ package core
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/url"
@@ -18,6 +21,9 @@ func H[In any](fn func(*Ctx, *In) (any, error)) Handler {
 	return func(c *Ctx, decode func(any) error) (any, error) {
 		in := new(In)
 		if err := decode(in); err != nil {
+			if strings.Contains(err.Error(), "bad boolean") { // a Query service words a bad boolean this way (Neptune, ElastiCache)
+				return nil, Errorf(400, "MalformedInput", "boolean must follow xsd1.1 definition")
+			}
 			return nil, Errorf(400, "SerializationException", "%s", PlainJSON(err))
 		}
 		return fn(c, in)
@@ -59,7 +65,8 @@ func (p *RPC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(r.Header.Get("Smithy-Protocol"), "rpc-v2-cbor"): // POST /service/{Service}/operation/{Op}
 		wire, op = wireCBOR, r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		decode = func(v any) error { return DecodeCBOR(body, v) }
-	case r.Header.Get("X-Amz-Target") != "":
+	case r.Header.Get("X-Amz-Target") != "" && !strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded"):
+		// A form body is a Query request, even if an SDK left an X-Amz-Target header on it.
 		op = TargetOp(r.Header.Get("X-Amz-Target"))
 		if strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-amz-cbor") {
 			wire = wireXCBOR
@@ -153,7 +160,7 @@ func (p *RPC) writeErr(w http.ResponseWriter, c *Ctx, wire int, err error) {
 		WriteQueryError(w, c, p.XMLNS, e.Status, code, e.Msg)
 	case wireCBOR, wireXCBOR:
 		cborHeaders(w, wire)
-		if qc, ok := p.QueryCodes[e.Code]; ok {
+		if qc := p.queryError(e); qc != "" {
 			w.Header().Set("x-amzn-query-error", qc)
 		}
 		w.Header().Set("x-amzn-RequestId", c.RequestID)
@@ -161,11 +168,32 @@ func (p *RPC) writeErr(w http.ResponseWriter, c *Ctx, wire int, err error) {
 		w.WriteHeader(e.Status)
 		w.Write(EncodeCBOR(map[string]string{"__type": e.Code, "message": e.Msg}))
 	default:
-		if qc, ok := p.QueryCodes[e.Code]; ok {
+		if qc := p.queryError(e); qc != "" {
 			w.Header().Set("x-amzn-query-error", qc)
+		}
+		var x *ErrorWith
+		if errors.As(err, &x) {
+			writeJSONError(w, c, p.JSONVersion, e, JSONMessageKey(c.Service, e.Code), x.Extra)
+			return
 		}
 		WriteJSONError(w, c, p.JSONVersion, e)
 	}
+}
+
+// queryError is the x-amzn-query-error header of a JSON error: "<Query code>;<Sender or Receiver>". Only
+// services that are awsQueryCompatible (QueryCodes is set) send it. A code with no entry in QueryCodes is
+// its own Query code.
+func (p *RPC) queryError(e *Error) string {
+	if p.QueryCodes == nil {
+		return ""
+	}
+	if qc, ok := p.QueryCodes[e.Code]; ok {
+		return qc
+	}
+	if e.Status >= 500 {
+		return e.Code + ";Receiver"
+	}
+	return e.Code + ";Sender"
 }
 
 // WriteJSON writes an AWS JSON protocol response.
@@ -185,9 +213,30 @@ func WriteJSON(w http.ResponseWriter, c *Ctx, version string, status int, out an
 
 // WriteJSONError writes an AWS JSON protocol error.
 func WriteJSONError(w http.ResponseWriter, c *Ctx, version string, e *Error) {
+	WriteJSONErrorKey(w, c, version, e, JSONMessageKey(c.Service, e.Code))
+}
+
+// WriteJSONErrorKey is WriteJSONError with the message under the member msgKey ("message" or "Message").
+func WriteJSONErrorKey(w http.ResponseWriter, c *Ctx, version string, e *Error, msgKey string) {
+	writeJSONError(w, c, version, e, msgKey, nil)
+}
+
+// WriteJSONErrorExtra is WriteJSONErrorKey with more members in the body.
+func WriteJSONErrorExtra(w http.ResponseWriter, c *Ctx, version string, e *Error, msgKey string, extra map[string]any) {
+	writeJSONError(w, c, version, e, msgKey, extra)
+}
+
+func writeJSONError(w http.ResponseWriter, c *Ctx, version string, e *Error, msgKey string, extra map[string]any) {
 	c.ErrCode = e.Code
 	w.Header().Set("X-Amzn-ErrorType", e.Code)
-	WriteJSON(w, c, version, e.Status, map[string]string{"__type": e.Code, "message": e.Msg})
+	body := map[string]any{"__type": e.Code, msgKey: e.Msg}
+	if e.Msg == "" { // an error with no text has no message member at all
+		delete(body, msgKey)
+	}
+	for k, v := range extra {
+		body[k] = v
+	}
+	WriteJSON(w, c, version, e.Status, body)
 }
 
 // WriteQueryError writes an AWS Query protocol error.
@@ -204,7 +253,9 @@ func WriteQueryError(w http.ResponseWriter, c *Ctx, xmlns string, status int, co
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
 	b.WriteString(`<ErrorResponse xmlns="` + xmlns + `"><Error><Type>` + kind + `</Type>`)
 	elem(&b, "Code", code)
-	elem(&b, "Message", msg)
+	if msg != "" {
+		elem(&b, "Message", msg)
+	}
 	b.WriteString(`</Error>`)
 	elem(&b, "RequestId", c.RequestID)
 	b.WriteString(`</ErrorResponse>`)
@@ -213,9 +264,14 @@ func WriteQueryError(w http.ResponseWriter, c *Ctx, xmlns string, status int, co
 
 // RESTJSONError writes the error format of REST-JSON services (Lambda, API Gateway…).
 func RESTJSONError(w http.ResponseWriter, c *Ctx, err error) {
+	RESTJSONErrorAs(w, c, err, "application/json")
+}
+
+// RESTJSONErrorAs is RESTJSONError with another content-type (a few services answer x-amz-json-1.1).
+func RESTJSONErrorAs(w http.ResponseWriter, c *Ctx, err error, contentType string) {
 	e := AsError(err)
 	c.ErrCode = e.Code
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Amzn-ErrorType", e.Code)
 	w.Header().Set("x-amzn-RequestId", c.RequestID)
 	w.WriteHeader(e.Status)
@@ -226,6 +282,29 @@ func RESTJSONError(w http.ResponseWriter, c *Ctx, err error) {
 	json.NewEncoder(w).Encode(map[string]string{"Type": kind, "message": e.Msg, "Message": e.Msg, "__type": e.Code})
 }
 
+// RESTJSONErrorExtra is RESTJSONErrorAs for an *ErrorWith: the error carries more members (X-Ray's
+// ResourceNotFoundException names the resource), and an error with no text has no message member at all.
+func RESTJSONErrorExtra(w http.ResponseWriter, c *Ctx, x *ErrorWith, contentType string) {
+	e := x.E
+	c.ErrCode = e.Code
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Amzn-ErrorType", e.Code)
+	w.Header().Set("x-amzn-RequestId", c.RequestID)
+	w.WriteHeader(e.Status)
+	kind := "User"
+	if e.Status >= 500 {
+		kind = "Service"
+	}
+	body := map[string]any{"Type": kind, "__type": e.Code}
+	if e.Msg != "" {
+		body["message"], body["Message"] = e.Msg, e.Msg
+	}
+	for k, v := range x.Extra {
+		body[k] = v
+	}
+	json.NewEncoder(w).Encode(body)
+}
+
 // RESTJSON writes a REST-JSON success response.
 func RESTJSON(w http.ResponseWriter, c *Ctx, status int, out any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -234,4 +313,33 @@ func RESTJSON(w http.ResponseWriter, c *Ctx, status int, out any) {
 	if out != nil {
 		json.NewEncoder(w).Encode(out)
 	}
+}
+
+// EventFrame is one message of the AWS event-stream encoding (Lambda response streams and others): prelude,
+// headers, payload and the two CRCs.
+func EventFrame(kind, contentType string, payload []byte) []byte {
+	return eventFrame(":event-type", "event", kind, contentType, payload)
+}
+
+// ExceptionFrame is an event-stream message that carries an error of the stream (kind is the error's name,
+// such as "resourceNotFoundException").
+func ExceptionFrame(kind string, payload []byte) []byte {
+	return eventFrame(":exception-type", "exception", kind, "application/json", payload)
+}
+
+func eventFrame(kindHeader, msgType, kind, contentType string, payload []byte) []byte {
+	var hdr []byte
+	for _, h := range [][2]string{{kindHeader, kind}, {":content-type", contentType}, {":message-type", msgType}} {
+		hdr = append(hdr, byte(len(h[0])))
+		hdr = append(hdr, h[0]...)
+		hdr = append(hdr, 7) // string
+		hdr = binary.BigEndian.AppendUint16(hdr, uint16(len(h[1])))
+		hdr = append(hdr, h[1]...)
+	}
+	b := binary.BigEndian.AppendUint32(nil, uint32(12+len(hdr)+len(payload)+4))
+	b = binary.BigEndian.AppendUint32(b, uint32(len(hdr)))
+	b = binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
+	b = append(b, hdr...)
+	b = append(b, payload...)
+	return binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
 }

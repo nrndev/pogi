@@ -342,12 +342,12 @@ func TestServiceQuotaIncreaseRequest(t *testing.T) {
 	_, url := start(t, "service-quotas")
 	ctx := context.Background()
 	c := servicequotas.NewFromConfig(awstest.Config(t, url))
-	r, err := c.RequestServiceQuotaIncrease(ctx, &servicequotas.RequestServiceQuotaIncreaseInput{ServiceCode: aws.String("lambda"), QuotaCode: aws.String("L-B99A9384"), DesiredValue: aws.Float64(5000)})
+	r, err := c.RequestServiceQuotaIncrease(ctx, &servicequotas.RequestServiceQuotaIncreaseInput{ServiceCode: aws.String("lambda"), QuotaCode: aws.String("L-72E0D058"), DesiredValue: aws.Float64(5000)})
 	if err != nil || aws.ToString(r.RequestedQuota.Id) == "" {
 		t.Fatalf("%v %+v", err, r)
 	}
 	g, err := c.GetRequestedServiceQuotaChange(ctx, &servicequotas.GetRequestedServiceQuotaChangeInput{RequestId: r.RequestedQuota.Id})
-	if err != nil || aws.ToFloat64(g.RequestedQuota.DesiredValue) != 5000 || aws.ToString(g.RequestedQuota.QuotaCode) != "L-B99A9384" {
+	if err != nil || aws.ToFloat64(g.RequestedQuota.DesiredValue) != 5000 || aws.ToString(g.RequestedQuota.QuotaCode) != "L-72E0D058" {
 		t.Fatalf("%v %+v", err, g)
 	}
 	_, err = c.GetRequestedServiceQuotaChange(ctx, &servicequotas.GetRequestedServiceQuotaChangeInput{RequestId: aws.String("0123456789abcdef0123456789abcdef")})
@@ -369,12 +369,12 @@ func TestServiceQuotaDefaults(t *testing.T) {
 		}
 		return ""
 	}
-	d, err := c.GetAWSDefaultServiceQuota(ctx, &servicequotas.GetAWSDefaultServiceQuotaInput{ServiceCode: aws.String("lambda"), QuotaCode: aws.String("L-B99A9384")})
-	if err != nil || aws.ToFloat64(d.Quota.Value) != 1000 || strings.Contains(aws.ToString(d.Quota.QuotaArn), "000000000000") {
+	d, err := c.GetAWSDefaultServiceQuota(ctx, &servicequotas.GetAWSDefaultServiceQuotaInput{ServiceCode: aws.String("lambda"), QuotaCode: aws.String("L-B2AA0F47")})
+	if err != nil || aws.ToFloat64(d.Quota.Value) != 15 || strings.Contains(aws.ToString(d.Quota.QuotaArn), "000000000000") {
 		t.Fatalf("%v %+v", err, d)
 	}
-	g, err := c.GetServiceQuota(ctx, &servicequotas.GetServiceQuotaInput{ServiceCode: aws.String("lambda"), QuotaCode: aws.String("L-B99A9384")})
-	if err != nil || aws.ToFloat64(g.Quota.Value) != 1000 || !strings.Contains(aws.ToString(g.Quota.QuotaArn), ":lambda/L-B99A9384") || strings.Contains(aws.ToString(g.Quota.QuotaArn), "::") {
+	g, err := c.GetServiceQuota(ctx, &servicequotas.GetServiceQuotaInput{ServiceCode: aws.String("lambda"), QuotaCode: aws.String("L-B2AA0F47")})
+	if err != nil || aws.ToFloat64(g.Quota.Value) != 15 || !strings.Contains(aws.ToString(g.Quota.QuotaArn), ":lambda/L-B2AA0F47") || strings.Contains(aws.ToString(g.Quota.QuotaArn), "::") {
 		t.Fatalf("%v %+v", err, g)
 	}
 	_, err = c.GetAWSDefaultServiceQuota(ctx, &servicequotas.GetAWSDefaultServiceQuotaInput{ServiceCode: aws.String("lambda"), QuotaCode: aws.String("L-NOPE0000")})
@@ -390,8 +390,8 @@ func TestServiceQuotaDefaults(t *testing.T) {
 		}
 		n += len(pg.Quotas)
 	}
-	if n != 6 {
-		t.Fatalf("paged %d quotas, want 6", n)
+	if n != 13 {
+		t.Fatalf("paged %d quotas, want 13", n)
 	}
 	for _, m := range []int32{0, 101} {
 		_, err = c.ListAWSDefaultServiceQuotas(ctx, &servicequotas.ListAWSDefaultServiceQuotasInput{ServiceCode: aws.String("s3"), MaxResults: aws.Int32(m)})
@@ -403,12 +403,15 @@ func TestServiceQuotaDefaults(t *testing.T) {
 	if code(err) != "NoSuchResourceException" {
 		t.Fatalf("%v", err)
 	}
-	_, err = c.ListServiceQuotas(ctx, &servicequotas.ListServiceQuotasInput{ServiceCode: aws.String("s3"), NextToken: aws.String("!!")})
-	if code(err) != "InvalidPaginationTokenException" {
-		t.Fatalf("%v", err)
+	// Made-up tokens fail: not base64, no prefix, a prefix with no number, a negative offset.
+	for _, tok := range []string{"!!", "MTA=", "cG9naS1wYWdlOmFiYw==", "cG9naS1wYWdlOi0x"} {
+		_, err = c.ListServiceQuotas(ctx, &servicequotas.ListServiceQuotasInput{ServiceCode: aws.String("s3"), NextToken: aws.String(tok)})
+		if code(err) != "InvalidPaginationTokenException" {
+			t.Fatalf("token %q: %v", tok, err)
+		}
 	}
 	sv, err := c.ListServices(ctx, &servicequotas.ListServicesInput{})
-	if err != nil || len(sv.Services) != 13 {
+	if err != nil || len(sv.Services) != 100 || sv.NextToken == nil {
 		t.Fatalf("%v %+v", err, sv)
 	}
 }

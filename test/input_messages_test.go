@@ -194,7 +194,7 @@ func TestOddNamesAreChecked(t *testing.T) {
 			return msgCall(t, "PUT", u+"/"+url.PathEscape(n.name), "", "s3", "", nil)
 		})
 		add("Secrets Manager CreateSecret "+n.label, ok(`[A-Za-z0-9/_+=.@-]+`, 1, 512, n.name), func() (int, string) {
-			b, _ := json.Marshal(map[string]string{"Name": n.name, "SecretString": "x"})
+			b, _ := json.Marshal(map[string]string{"Name": n.name, "SecretString": "x", "ClientRequestToken": "11111111-2222-3333-4444-555555555555"})
 			return msgCall(t, "POST", u+"/", aj11, "secretsmanager", "secretsmanager.CreateSecret", b)
 		})
 		add("Pub/Sub create topic "+n.label, ok(`[A-Za-z][A-Za-z0-9._~+%-]*`, 3, 255, n.name), func() (int, string) {

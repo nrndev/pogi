@@ -193,7 +193,8 @@ func TestMSKMappingDelivers(t *testing.T) {
 	c, m := lambda.NewFromConfig(cfg), mskapi.NewFromConfig(cfg)
 	name := "esm-" + core.RandHex(3)
 	arn := must(m.CreateCluster(ctx, &mskapi.CreateClusterInput{ClusterName: aws.String(name), KafkaVersion: aws.String("3.8.x"), NumberOfBrokerNodes: aws.Int32(2),
-		BrokerNodeGroupInfo: &msktypes.BrokerNodeGroupInfo{InstanceType: aws.String("kafka.t3.small"), ClientSubnets: []string{"subnet-1", "subnet-2"}}})).ClusterArn
+		BrokerNodeGroupInfo: &msktypes.BrokerNodeGroupInfo{InstanceType: aws.String("kafka.t3.small"), ClientSubnets: []string{"subnet-1", "subnet-2"}},
+		EncryptionInfo:      &msktypes.EncryptionInfo{EncryptionInTransit: &msktypes.EncryptionInTransit{ClientBroker: msktypes.ClientBrokerPlaintext}}})).ClusterArn // plain text gives bootstrapBrokerString
 	t.Cleanup(func() {
 		m.DeleteCluster(ctx, &mskapi.DeleteClusterInput{ClusterArn: arn})
 		for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(250 * time.Millisecond) {

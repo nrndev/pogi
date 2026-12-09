@@ -283,6 +283,9 @@ func (h *Hub) Handler(svc Service) http.Handler {
 func (h *Hub) serve(svc Service, c *Ctx, w http.ResponseWriter, r *http.Request) {
 	info := svc.Info()
 	c.Cloud, c.Service = info.Cloud, info.Name
+	if info.Cloud == AWS {
+		c.RequestID = AWSRequestID(info.Name)
+	}
 	c.Method = r.Method
 	c.Bearer, _ = strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	c.RawQuery, c.Header = r.URL.RawQuery, r.Header
@@ -306,7 +309,7 @@ func (h *Hub) serve(svc Service, c *Ctx, w http.ResponseWriter, r *http.Request)
 			http.NewResponseController(w).SetReadDeadline(time.Time{})
 		}
 	}()
-	rec := &recorder{ResponseWriter: w}
+	rec := &recorder{ResponseWriter: w, method: r.Method, svc: info, hold: info.Cloud == AWS}
 	// persistent mode: a change is on disk before the client hears of it, so
 	// the response waits in a buffer (a stream arrives at the end).
 	st := h.stores[info.Name]
@@ -316,6 +319,7 @@ func (h *Hub) serve(svc Service, c *Ctx, w http.ResponseWriter, r *http.Request)
 	}
 	start := time.Now()
 	h.guard(svc, rec, r, c)
+	rec.finish()
 	if rec.status == 0 {
 		rec.status = http.StatusOK
 	}
@@ -333,7 +337,7 @@ func (h *Hub) serve(svc Service, c *Ctx, w http.ResponseWriter, r *http.Request)
 		Path: redactPath(r.URL.RequestURI()), Status: rec.status, Ms: float64(time.Since(start).Microseconds()) / 1000,
 		Account: c.Account, Region: region, RequestID: c.RequestID, AccessKey: c.AccessKey, Principal: c.Principal,
 		Error: c.ErrCode, Chaos: c.Chaos, IAM: c.IAM, IAMAccount: c.iamAccount(), Trace: c.Trace,
-		ReqHeaders: flatHeaders(r.Header), ReqBody: preview(c.body, r.Header.Get("Content-Type"), r.URL.Path),
+		ReqHeaders: withHost(flatHeaders(r.Header), r.Host), ReqBody: preview(c.body, r.Header.Get("Content-Type"), r.URL.Path),
 		RespBody: preview(rec.body.Bytes(), rec.Header().Get("Content-Type"), r.URL.Path),
 	})
 }
@@ -470,6 +474,12 @@ type Identity struct {
 	// its role or user allows and these policies allow too. Parent is the IAM user a federated user acts for.
 	Session []string `json:"-"`
 	Parent  string   `json:"-"`
+	// Session tags, the keys of them that role chaining passes on, and the SourceIdentity of an AssumeRole session.
+	Tags           map[string]string `json:"-"`
+	TransitiveKeys []string          `json:"-"`
+	SourceIdentity string            `json:"-"`
+	MFA            bool              `json:"-"` // the session was made with an MFA code (aws:MultiFactorAuthPresent)
+	Role           string            `json:"-"` // the role ARN of an AssumeRole session: deleting the role ends the session
 }
 
 // AddIdentity maps an access key (e.g. from STS AssumeRole) to an identity.
@@ -658,17 +668,96 @@ func (h *Hub) InvokeFrom(trace, from, arn string, payload []byte) ([]byte, error
 }
 
 // recorder captures the status and the start of the body for the request log.
+//
+// For AWS services it also holds the answer until the handler ends, so it can send a content-length
+// (AWS does; Go falls back to chunked encoding for a body over 2 KB). A stream (a flush, an event
+// stream, a body over holdMax) is sent as it comes.
 type recorder struct {
 	http.ResponseWriter
-	status int
-	body   bytes.Buffer
+	status  int
+	body    bytes.Buffer
+	method  string
+	svc     Info         // the service answering, for the default content-type of an empty answer
+	hold    bool         // the answer is still held back
+	started bool         // the header has gone to the client
+	code    int          // the status the handler asked for, until started
+	held    bytes.Buffer // the body, until started
 }
 
-const previewMax = 32 << 10
+const (
+	previewMax = 32 << 10
+	holdMax    = 4 << 20
+)
+
+// begin stops holding for an answer that must stream or that already knows its length.
+func (r *recorder) begin() {
+	h := r.Header()
+	ct := h.Get("Content-Type")
+	if h.Get("Content-Length") != "" || h.Get("Transfer-Encoding") != "" || strings.Contains(ct, "event-stream") || strings.Contains(ct, "eventstream") {
+		r.commit()
+	}
+}
+
+// commit sends the held header and body, and from then on passes everything through.
+func (r *recorder) commit() {
+	if r.started {
+		return
+	}
+	r.started, r.hold = true, false
+	if r.code != 0 {
+		r.ResponseWriter.WriteHeader(r.code)
+	}
+	if r.held.Len() > 0 {
+		r.ResponseWriter.Write(r.held.Bytes())
+		r.held.Reset()
+	}
+}
+
+// finish ends a held answer: it adds the content-length (not on HEAD, 1xx, 204 or 304) and sends it.
+func (r *recorder) finish() {
+	if !r.hold || r.started || (r.code == 0 && r.held.Len() == 0) {
+		return
+	}
+	if r.code == 0 {
+		r.code = http.StatusOK
+	}
+	if r.held.Len() == 0 && r.Header().Get("Content-Type") == "" && r.code != http.StatusNotModified {
+		if ct := emptyType(r.svc); ct != "" {
+			r.Header().Set("Content-Type", ct)
+		}
+	}
+	if r.method != http.MethodHead && r.code >= 200 && r.code != http.StatusNoContent && r.code != http.StatusNotModified {
+		r.Header().Set("Content-Length", strconv.Itoa(r.held.Len()))
+	}
+	r.commit()
+}
+
+// emptyType is the content-type AWS sends with an answer that has no body (a 204 included): the
+// protocol's own. S3 keeps its own rules.
+func emptyType(i Info) string {
+	switch {
+	case i.Name == "s3":
+		return ""
+	case i.Protocol == "rest-json":
+		return "application/json"
+	case i.Name == "route53" || i.Name == "cloudfront" || i.Protocol == "query":
+		return "text/xml"
+	case i.Protocol == "rest-xml":
+		return "application/xml"
+	}
+	return ""
+}
 
 func (r *recorder) WriteHeader(s int) {
 	if r.status == 0 {
 		r.status = s
+	}
+	if r.hold && !r.started && s >= 200 {
+		if r.code == 0 {
+			r.code = s
+			r.begin()
+		}
+		return
 	}
 	r.ResponseWriter.WriteHeader(s)
 }
@@ -680,10 +769,24 @@ func (r *recorder) Write(b []byte) (int, error) {
 	if room := previewMax - r.body.Len(); room > 0 {
 		r.body.Write(b[:min(room, len(b))])
 	}
+	if r.hold && !r.started {
+		if r.code == 0 {
+			r.code = http.StatusOK
+			r.begin()
+		}
+		if r.hold {
+			r.held.Write(b)
+			if r.held.Len() > holdMax {
+				r.commit()
+			}
+			return len(b), nil
+		}
+	}
 	return r.ResponseWriter.Write(b)
 }
 
 func (r *recorder) Flush() {
+	r.commit()
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -783,3 +886,12 @@ func (h *Hub) IAMMode() string {
 
 // SetIAMMode switches IAM enforcement for the requests that follow.
 func (h *Hub) SetIAMMode(mode string) { h.iamMode.Store(&mode) }
+
+// withHost adds the Host header, which net/http keeps out of the header map (CloudTrail records it).
+func withHost(h map[string]string, host string) map[string]string {
+	if h == nil {
+		h = map[string]string{}
+	}
+	h["Host"] = host
+	return h
+}

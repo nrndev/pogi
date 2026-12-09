@@ -144,8 +144,7 @@ func TestBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = c.DescribeBackupVault(ctx, &backup.DescribeBackupVaultInput{BackupVaultName: aws.String("v1")})
-	var nf *backuptypes.ResourceNotFoundException
-	if !errors.As(err, &nf) {
+	if err == nil || !strings.Contains(err.Error(), "AccessDenied") { // AWS answers AccessDenied for a vault that is gone
 		t.Fatalf("%T %v", err, err)
 	}
 }
@@ -307,8 +306,8 @@ func TestBackupJobs(t *testing.T) {
 	cfg := awstest.ConfigAs(t, url, "210987654321", "test", "")
 	c := backup.NewFromConfig(cfg)
 	ctx := context.Background()
-	if _, err := c.StartBackupJob(ctx, &backup.StartBackupJobInput{BackupVaultName: aws.String("nope"), ResourceArn: aws.String("arn:aws:dynamodb:us-east-1:210987654321:table/t"), IamRoleArn: aws.String("arn:aws:iam::210987654321:role/r")}); !errors.As(err, new(*backuptypes.ResourceNotFoundException)) {
-		t.Fatalf("job for a missing vault: %v", err)
+	if _, err := c.StartBackupJob(ctx, &backup.StartBackupJobInput{BackupVaultName: aws.String("nope"), ResourceArn: aws.String("arn:aws:dynamodb:us-east-1:210987654321:table/t"), IamRoleArn: aws.String("arn:aws:iam::210987654321:role/r")}); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Fatalf("job for a missing vault (AWS answers AccessDenied): %v", err)
 	}
 	if _, err := c.CreateBackupVault(ctx, &backup.CreateBackupVaultInput{BackupVaultName: aws.String("v1")}); err != nil {
 		t.Fatal(err)

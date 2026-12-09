@@ -7,6 +7,120 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+Most of this release is AWS depth. Many AWS services now check input and answer as AWS does: the same error codes, messages, defaults and states. That is good for tests, and it also means code that only worked because pogi was loose can now fail. Read **Changed** first.
+
+### Added
+
+**Compute and containers**
+
+- **ECS, task sets and more.** Task sets for services on the CodeDeploy controller, task protection, container instance attributes, managed daemons, service revisions and the deployment stop and continue calls. Errors carry ECS's codes and words. Express Gateway services are refused with `UnsupportedFeatureException`.
+- **EKS.** Certificate authority rotation, registered (connected) clusters, capabilities, insights, EKS Anywhere subscriptions, add-on lifecycle and configuration checks from AWS's add-on catalog, and update history. Clusters are still k3s containers, so `kubectl` works.
+- **Kubernetes clusters can call pogi on native Linux.** EKS, GKE and AKS clusters now reach pogi's token check through a relay on the pogi network's gateway address. The relay refuses connections from outside that network.
+- **Batch.** Service environments, quota shares, service jobs, consumable resources, bulk cancel, job queue snapshots and fair-share and quota-share scheduling policies.
+- **Auto Scaling.** Instance refresh, traffic sources, `LaunchInstances`, standby, predictive scaling with a flat forecast, batch scheduled actions and AWS's validation and paging.
+- **Application Auto Scaling.** Scalable targets for every namespace with AWS's resource id and capacity rules, step, target-tracking and predictive policies (target tracking on DynamoDB makes its four alarms), scheduled actions with time zones, and scaling activities that stay after a target is deregistered.
+- **EC2.** Network interfaces, EBS snapshots and volumes made from them, snapshot locks, `RegisterImage` and AMI settings (launch permission, deprecation, deregistration protection), security group rule ids, VPC peering inside one account, and `DescribeVpcEndpointServices` from a fixed catalog.
+- **Lambda.** Response streaming with `InvokeWithResponseStream`, resource policies, code signing configs, capacity providers, per-qualifier event invoke configs and layer policies.
+- **ECR.** The registry-level API (signing, pull-through cache rules, replication, scanning, registry policy and repository templates), image referrers, lifecycle previews and layer-upload errors worded as ECR words them.
+- **Elastic Beanstalk.** Applications, versions processed from an S3 bundle, configuration templates checked against an option catalog, the platform catalog, environments that go from Launching to Ready, managed actions and CNAME swaps. Nothing runs behind an environment.
+- **Elastic Load Balancing v2.** Trust stores with CA bundles and revocation lists, `GetResourcePolicy`, and many more checks on attributes, listeners, rules and target groups.
+
+**Storage and data**
+
+- **S3.** Directory buckets with `CreateSession`, bucket metadata configuration, object annotations, ABAC, bucket policy status, and configurations kept by id (analytics, inventory, metrics, intelligent-tiering). S3 now checks lifecycle, notification, website, replication, policy, CORS and tag documents the way S3 does.
+- **S3 Tables.** The Iceberg REST catalog, maintenance configurations, replication (a table is copied to the destination bucket), policies, tags and CloudFormation and Cloud Control types.
+- **DynamoDB.** Resource policies, Kinesis streaming destinations, export to S3 and import from S3, and Contributor Insights settings.
+- **RDS.** Option groups, DB security groups, event subscriptions, IAM roles on instances and clusters, custom cluster endpoints, global clusters, failover, start, stop, read replicas, the RDS Proxy control plane, snapshot exports to S3 and snapshot copies. A read replica is a separate empty server, not a follower.
+- **ElastiCache.** Replication groups with replica counts and shards, serverless caches, snapshots, parameter groups with engine defaults, reserved nodes, service updates, global datastores (primary only) and AWS's checks.
+- **Redshift.** The cluster view with AWS's fields, the catalogs, usage limits, scheduled actions, event subscriptions, endpoint access, partners, resource policies and snapshot copy and access settings. Settings are stored; nothing is copied or run on a schedule.
+- **Athena and Glue.** Athena gets capacity reservations, batch prepared statements, engine versions and typed DDL failures. Glue gets data quality rulesets, job updates and batch gets, and answers the rest of its API from its model.
+- **OpenSearch.** Applications, capabilities, VPC endpoints, reserved instance offerings and migrations, and create checks for volumes, IOPS and zones. Every other operation in the model answers with stored state.
+- **AWS Backup.** Vaults (including air-gapped ones), vault locks, plans, backup, copy and restore jobs that finish as records, legal holds, audit frameworks, report plans, restore testing and tiering. No data is copied.
+- **Transfer Family.** Servers that pass through STARTING, connectors, AS2 agreements and profiles, workflows, host keys and web apps. A real SFTP server on S3 still runs.
+- **Service Quotas.** AWS's recorded default quotas for many services come with pogi, with increase requests and history, tags, Automatic Management and utilization reports.
+
+**Messaging and streaming**
+
+- **SQS.** Receipt handles that name their queue and message, message move tasks that run in the background and can be cancelled, FIFO retry and retention rules, encryption modes, `RedriveAllowPolicy`, queue policy limits and batch rules, all worded as SQS words them.
+- **SNS.** The SMS sandbox with opt-in numbers and origination lists, AWS's checks for topic attributes, permissions, redrive and tags, archive and replay policy checks, and FIFO sequence numbers.
+- **Kinesis and Firehose.** `SplitShard`, `MergeShards`, `UpdateShardCount`, record size and distribution settings, channels (configuration only) and AWS's validation. Firehose checks create, update and put calls and fills in AWS's defaults.
+- **MSK.** Clusters on Redpanda go CREATING, then ACTIVE. Replicators, cluster policies, SCRAM secret association, client VPC connections, cluster operations and AWS's Kafka version tables.
+- **EventBridge.** Partner event sources, global endpoints, replay states, `UpdateEventBus` and `PutEvents` refusals as AWS words them.
+- **Step Functions.** Distributed Map as a Map Run (`DescribeMapRun`, `ListMapRuns`, `UpdateMapRun`), `RedriveExecution`, and `TestState` with mocks.
+- **SES.** Receipt rule sets, rules and IP filters, custom verification templates, `TestRenderTemplate`, tracking options, `SendBounce` and the v1 and v2 identity calls.
+
+**Security and identity**
+
+- **IAM.** Virtual MFA devices, service-specific credentials, signing certificates, account properties, policy simulation that names the matching statements, and AWS's error words and ordering.
+- **STS.** AWS's input checks, SAML assertion checks, MFA codes, token size fields and `GetWebIdentityToken`.
+- **KMS.** Multi-Region keys (`ReplicateKey` and `UpdatePrimaryRegion`), grants (stored and listed, not enforced), imported key material, ECDH key agreement, ML-KEM, `DryRun`, key last usage and a key policy lockout check.
+- **Secrets Manager.** Replication to other Regions as real replica secrets, a Lambda-run rotation with schedules, and AWS's checks and wording.
+- **Cognito.** User pool settings, terms, branding and UI customization, risk configuration, import jobs, passkey registration, and identity pool developer identities and `UnlinkIdentity`.
+- **WAFv2.** Rule and capacity checks (with the 5000 WCU limit), API keys, logging, associations and the managed rule group catalog. WAF does not filter requests.
+- **CloudTrail.** Event and advanced selectors, Insights selectors, resource policies, channels and `PutAuditEvents`.
+- **AWS Config.** Conformance packs, stored queries, remediation, proactive resource evaluations and aggregator checks. No resource is discovered.
+
+**Developer tools**
+
+- **CodeDeploy.** ECS blue/green deployments with traffic shifting and rollback, application revisions, on-premises instances and AWS's checks on deployment groups.
+- **CodePipeline.** Rollback, action revisions, webhooks, the job worker API for custom actions, held stage transitions and AWS's catalogs.
+- **CodeBuild.** Build batches, sandboxes, fleets, resource policies, source credentials and webhooks.
+- **AppConfig.** Experiments, account settings, extension versions and parameters, rollout steps with bake time, and reusable poll tokens.
+- **CloudFormation and Cloud Control.** Cloud Control now has request ClientToken retries, `CancelResourceRequest`, schema checks for common types, and reads resources made outside it for queues, parameters and log groups.
+- **X-Ray.** Filter expressions, service and trace graphs, groups, sampling targets, resource policies and trace retrieval. There is no UDP daemon: send segments through the API or an OpenTelemetry collector.
+- **CloudWatch RUM.** App monitors, metrics destinations, resource policies and `PutRumEvents`.
+
+**AI**
+
+- **Bedrock.** Guardrails that check words, denied topics and sensitive information, system inference profiles, async invokes as real jobs, agent flows and prompts, an agent runtime that keeps sessions and steps, and Automated Reasoning policies.
+- **AgentCore.** Runtimes, gateways, memories, browsers, code interpreters, policies, evaluators, credential providers and configuration bundles. Nothing is executed: gateways, tool calls and `InvokeAgentRuntime` run no code.
+- **SageMaker.** Model package groups with policies, lineage, `Search`, image lifecycle, apps, and pipelines whose Condition and Fail steps run.
+
+**Management and the rest**
+
+- **CloudFront.** Multi-tenant distributions, connection groups, key value stores, VPC origins, real-time log configs, trust stores and `CopyDistribution`. Distribution domain names carry pogi's port.
+- **API Gateway.** `GetExport`, `GetSdk`, `TestInvokeMethod`, documentation parts, client certificates and import warnings.
+- **AppSync.** Event APIs with channel namespaces, merged APIs with source API associations, an API cache setting and introspection.
+- **CloudWatch and CloudWatch Logs.** Alarm mute rules, metric streams, composite alarms that follow their children, and a fuller Logs Insights engine (`stats`, `bin`, `lookup`, `unnest`, `parse`). Logs also gets delivery sources and destinations, transformers, scheduled queries, anomaly detectors and lookup tables.
+- **SSM.** Maintenance windows, OpsItems, Automation runs, inventory, compliance items, association versions and executions.
+- **IoT Core.** Certificate transfer, CA certificates, logging, packages, billing groups, role aliases, streams and audit and mitigation records.
+- **`pogi pull --all`** now downloads the image of every service that uses a container.
+
+### Changed
+
+These can break code that worked on v0.3.0.
+
+- **SES checks senders and recipients on API sends.** A new identity is Pending, and an account is in the sandbox until `PutAccountDetails` turns on production access. While in the sandbox, `SendEmail`, `SendRawEmail`, `SendTemplatedEmail`, `SendBulkTemplatedEmail` and v2 `SendEmail` need a verified sender and verified recipients (the mailbox simulator addresses are exempt), or they fail with `MessageRejected`. SMTP is not checked. Verify an email address by opening the link in its verification message in the outbox (`GET` or `POST /_aws/ses/verify?identity=`). A domain is verified when pogi's Route 53 holds the `_amazonses` TXT record or the three DKIM CNAME records; DKIM and MAIL FROM follow their own records the same way.
+- **SQS refuses a second `PurgeQueue` on a queue within 60 seconds** with `PurgeQueueInProgress`, as AWS does.
+- **A new Firehose stream is CREATING for 5 seconds and a deleted one DELETING for 3.** Putting a record while the stream is CREATING fails with "not active". CloudFormation waits for both, so a stack that makes a stream finishes when it is ACTIVE.
+- **CodeDeploy allows one active deployment per deployment group,** on every platform. A second `CreateDeployment` gets `DeploymentLimitExceededException`. A Server deployment to a group that selects no instance fails with `NO_INSTANCES`.
+- **Cloud Control holds a resource for 1.5 seconds while its request is IN_PROGRESS.** A second call about the same resource gets `ConcurrentOperationException`. CloudFormation's own calls do not wait. A `ClientToken` reused with a different request gets `ClientTokenConflictException`.
+- **Service roles must exist, and most must trust the service.** Firehose, CodeDeploy (deployment groups), CodeBuild and SageMaker now refuse a role that is missing from pogi's IAM or whose trust policy does not name the service (`firehose.amazonaws.com`, `codedeploy.amazonaws.com`, `codebuild.amazonaws.com`, `sagemaker.amazonaws.com`). RDS does the same for `AddRoleToDBInstance` and `AddRoleToDBCluster` (`rds.amazonaws.com`) and for export tasks (`export.rds.amazonaws.com`), API Gateway for the account's CloudWatch Logs role (`apigateway.amazonaws.com`), and Redshift for scheduled actions (`scheduler.redshift.amazonaws.com`). CodePipeline refuses a role that does not exist, and an MSK replicator whose role is missing fails. KMS key policies and ECR repository and registry policies refuse a principal that names a missing role. Make the role first.
+- **MSK gives only the bootstrap broker strings the cluster's settings allow,** as AWS does. A cluster made with the default settings (TLS between clients and brokers) has only `BootstrapBrokerStringTls`, and `BootstrapBrokerString` is empty. pogi's broker speaks plain text, so set `EncryptionInfo.EncryptionInTransit.ClientBroker` to `PLAINTEXT` or `TLS_PLAINTEXT` and connect with `BootstrapBrokerString`. While a cluster is CREATING, `GetBootstrapBrokers` is refused.
+- **SNS email and email-JSON subscriptions start as PendingConfirmation,** like HTTP and HTTPS ones. Nothing is delivered until the subscription is confirmed.
+- **S3 objects are encrypted by default.** New objects carry SSE-S3, or the bucket's default encryption, on put, get, head, copy and multipart, as on AWS. `GetBucketEncryption` always shows `BucketKeyEnabled`.
+- **Bedrock refuses model ids it does not know,** and retired models answer 404. `Converse` needs a first user message. A model released after your pogi needs a pogi update.
+- **STS refuses more, in every IAM mode.** `DurationSeconds` over one hour when a role is assumed with a role session (role chaining), an expired web identity token, and a role assumed by a federated user. `GetSessionToken` and `GetFederationToken` refuse calls made with session credentials. `AssumeRole` still reads the trust policy only in soft and strict IAM mode.
+- **More input is checked in one shared place.** For many services, a string that does not match AWS's pattern, and a required member that is missing, are refused with AWS's wording, where AWS was seen to refuse them. A value pogi once accepted can now fail with `ValidationException` or the service's own code.
+- **API Gateway enforces the usage plan's throttle and quota at the stage** (`429 Too Many Requests` or `Limit Exceeded`).
+- **Kinesis provisioned streams enforce per-shard write and read limits** and answer `ProvisionedThroughputExceededException` over them. On-demand streams are not limited.
+- **Lambda refuses settings AWS refuses:** ephemeral storage size, package-type parameters, policy size, payload and request size and batch window.
+- **AWS Config delivery channels need an existing S3 bucket,** and CloudTrail trails now also check their bucket policy, SNS topic, KMS key and CloudWatch Logs group.
+- **Elastic Beanstalk checks solution stack and platform names** against AWS's current catalog. A retired name, such as an older platform version, fails with `InvalidParameterValue`. Use a name from `ListAvailableSolutionStacks`.
+- **Backup legal holds block deletion** of what they cover.
+- **AWS answers carry UUID request ids** (S3: 16 hex digits), a `Content-Length` on every answer that is not a stream, and JSON errors with the message under the member AWS uses.
+- **API Gateway regional domain names** are `d-<id>.execute-api.localhost`, not a name made from the Region.
+
+### Fixed
+
+- **CodeBuild no longer panics** when a build has no artifacts and reaches POST_BUILD.
+- **A KMS key looked up by ARN from another service now uses the Region in the ARN.** The IAM key policy check was skipped for these calls.
+- **A DuckDB image used by Athena and BigQuery is no longer deleted** by the start-up cleanup of the next pogi.
+- **Docker images no longer pile up.** Images pulled from pogi's registry are removed when pogi stops (unless state is saved), and AMI images left by a pogi that was killed are removed at the next start.
+- **A Lambda function built for another CPU says so.** The error names both architectures and how to fix it (see "A Lambda function fails with exec format error" in the troubleshooting page).
+
 ## [0.3.0] - 2026-12-07
 
 ### Added
@@ -352,7 +466,8 @@ at idle ([how we measured](docs/reference/benchmarks.md)).
   for Linux, macOS and Windows on amd64 and arm64. The checksums and the image are signed with
   cosign, and the archives and packages carry GitHub build attestations ([how to check a download](docs/how-to/install.md)).
 
-[Unreleased]: https://github.com/nrndev/pogi/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/nrndev/pogi/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/nrndev/pogi/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/nrndev/pogi/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/nrndev/pogi/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/nrndev/pogi/releases/tag/v0.1.0

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/aws/smithy-go"
 	"io"
 	"regexp"
 	"slices"
@@ -166,11 +167,15 @@ func TestLookupEvents(t *testing.T) {
 func TestTrails(t *testing.T) {
 	c := setup(t)
 	must(c.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("trail-logs")}))
+	// CloudTrail refuses a bucket whose policy does not let it write
+	must(c.s3.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String("trail-logs"), Policy: aws.String(
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"cloudtrail.amazonaws.com"},"Action":["s3:GetBucketAcl","s3:PutObject"],"Resource":"*"}]}`)}))
 	_, err := c.ct.CreateTrail(ctx, &cloudtrail.CreateTrailInput{Name: aws.String("main"), S3BucketName: aws.String("missing")})
 	if e := (*types.S3BucketDoesNotExistException)(nil); !errors.As(err, &e) {
 		t.Fatalf("want S3BucketDoesNotExistException, got %v", err)
 	}
 	group := "arn:aws:logs:us-east-1:000000000000:log-group:audit:*"
+	must(c.logs.CreateLogGroup(ctx, &cloudwatchlogs.CreateLogGroupInput{LogGroupName: aws.String("audit")}))
 	tr := must(c.ct.CreateTrail(ctx, &cloudtrail.CreateTrailInput{Name: aws.String("main"), S3BucketName: aws.String("trail-logs"),
 		S3KeyPrefix: aws.String("audit"), IsMultiRegionTrail: aws.Bool(true), EnableLogFileValidation: aws.Bool(true),
 		CloudWatchLogsLogGroupArn: aws.String(group), CloudWatchLogsRoleArn: aws.String("arn:aws:iam::000000000000:role/trail"),
@@ -281,4 +286,26 @@ func delivered(t *testing.T, c clients, n int) []string {
 		out = append(out, r.EventName)
 	}
 	return out
+}
+
+func TestRefsAndErrors(t *testing.T) {
+	c := setup(t)
+	for name, want := range map[string]string{"ab": "InvalidTrailNameException", "bad-": "InvalidTrailNameException", "my--ns": "InvalidTrailNameException",
+		"arn:aws:cloudtrail:us-east-1:000000000000:badtrail": "CloudTrailARNInvalidException", "missing-trail": "TrailNotFoundException"} {
+		_, err := c.ct.GetTrail(ctx, &cloudtrail.GetTrailInput{Name: aws.String(name)})
+		var api smithy.APIError
+		if !errors.As(err, &api) || api.ErrorCode() != want {
+			t.Errorf("GetTrail(%q): want %s, got %v", name, want, err)
+		}
+	}
+	// a missing trail is named by its ARN in DeleteTrail, as given in GetTrail
+	_, err := c.ct.DeleteTrail(ctx, &cloudtrail.DeleteTrailInput{Name: aws.String("missing-trail")})
+	if err == nil || !strings.Contains(err.Error(), "Unknown trail: arn:aws:cloudtrail:us-east-1:000000000000:trail/missing-trail for the user: 000000000000") {
+		t.Errorf("DeleteTrail: %v", err)
+	}
+	// LookupEvents: a token from one lookup is refused with another
+	_, err = c.ct.LookupEvents(ctx, &cloudtrail.LookupEventsInput{NextToken: aws.String("junk")})
+	if err == nil || !strings.Contains(err.Error(), "Can't decrypt marker") {
+		t.Errorf("LookupEvents junk token: %v", err)
+	}
 }

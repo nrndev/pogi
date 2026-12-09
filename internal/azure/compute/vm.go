@@ -43,6 +43,11 @@ func (s *Service) vmProvider() arm.Provider {
 
 // imageInfo says what a VM's image reference is: the OS and the container image its VM runs. Windows
 // and images that are not Ubuntu or Debian have no container image.
+var (
+	_ = docker.RegisterImage("azcompute", "ubuntu:22.04")
+	_ = docker.RegisterImage("azcompute", "debian:12")
+)
+
 func imageInfo(props map[string]any) (osType, img string) {
 	ir := obj(obj(props, "storageProfile"), "imageReference")
 	pub, offer, sku := strings.ToLower(str(ir["publisher"])), strings.ToLower(str(ir["offer"])), strings.ToLower(str(ir["sku"]))

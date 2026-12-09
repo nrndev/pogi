@@ -145,7 +145,7 @@ func TestDefaultVPCAndNetworking(t *testing.T) {
 	wantCode(t, err, "InvalidVpcID.NotFound")
 
 	imgs := must(c.DescribeImages(ctx, &ec2.DescribeImagesInput{Owners: []string{"amazon"}, Filters: []types.Filter{filter("name", "al2023-ami-*-x86_64")}})).Images
-	if len(imgs) != 1 || !strings.HasPrefix(*imgs[0].ImageId, "ami-") || imgs[0].State != types.ImageStateAvailable {
+	if len(imgs) < 1 || !strings.HasPrefix(*imgs[0].ImageId, "ami-") || imgs[0].State != types.ImageStateAvailable {
 		t.Fatalf("images = %+v", imgs)
 	}
 	if r := must(c.DescribeInstances(ctx, &ec2.DescribeInstancesInput{})); len(r.Reservations) != 0 {

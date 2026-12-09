@@ -1,6 +1,7 @@
 package compute
 
 import (
+	"github.com/nrndev/pogi/internal/docker"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,6 +44,12 @@ var images = []image{
 	{"ubuntu-os-cloud", "ubuntu-2404-lts-amd64", "ubuntu-2404-noble-amd64-v20260112", "ubuntu-2404", "ubuntu:24.04"},
 	{"cos-cloud", "cos-stable", "cos-stable-121-18867-90-4", "cos-", "debian:12"},
 	{"rocky-linux-cloud", "rocky-linux-9", "rocky-linux-9-v20260112", "rocky-linux-9", "rockylinux:9"},
+}
+
+func init() {
+	for _, im := range images {
+		docker.RegisterImage("compute", im.docker)
+	}
 }
 
 // findImage resolves a source image reference: a URL, projects/p/global/images/[family/]x, p/x or a bare

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -162,6 +163,7 @@ func TestListSecretsFilters(t *testing.T) {
 		{[]types.Filter{{Key: types.FilterNameStringTypeName, Values: []string{"prod"}}}, "prod/api,prod/db"},
 		{[]types.Filter{{Key: types.FilterNameStringTypeName, Values: []string{"!prod"}}}, "dev/db"},
 		{[]types.Filter{{Key: types.FilterNameStringTypeDescription, Values: []string{"database"}}}, "dev/db,prod/db"},
+		{[]types.Filter{{Key: types.FilterNameStringTypeDescription, Values: []string{"DEV"}}}, "dev/db"}, // a later word, any case
 		{[]types.Filter{{Key: types.FilterNameStringTypeTagValue, Values: []string{"team-b"}}, {Key: types.FilterNameStringTypeName, Values: []string{"prod"}}}, "prod/db"},
 		{[]types.Filter{{Key: types.FilterNameStringTypeTagKey, Values: []string{"owner"}}}, "dev/db,prod/api,prod/db"},
 		{[]types.Filter{{Key: types.FilterNameStringTypeAll, Values: []string{"API"}}}, "prod/api"},
@@ -257,7 +259,7 @@ func TestRandomPassword(t *testing.T) {
 	}
 	for range 20 {
 		pw = aws.ToString(must(c.GetRandomPassword(ctx, &sm.GetRandomPasswordInput{PasswordLength: aws.Int64(4), ExcludePunctuation: aws.Bool(true),
-			ExcludeCharacters: aws.String("abcdefghijklmnopqrstuvwxyz"), IncludeSpace: aws.Bool(true)})).RandomPassword)
+			ExcludeLowercase: aws.Bool(true), IncludeSpace: aws.Bool(true)})).RandomPassword)
 		if len(pw) != 4 || strings.ContainsAny(pw, "abcdefghijklmnopqrstuvwxyz!#$%") || !strings.ContainsAny(pw, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") || !strings.ContainsAny(pw, "0123456789") {
 			t.Fatalf("constrained password %q", pw)
 		}
@@ -315,11 +317,23 @@ func TestRotation(t *testing.T) {
 	fn := must(l.CreateFunction(ctx, &lambda.CreateFunctionInput{FunctionName: aws.String("rotate"), Runtime: lambdatypes.RuntimePython312,
 		Handler: aws.String("rotate.handler"), Role: aws.String("arn:aws:iam::000000000000:role/r"), Code: &lambdatypes.FunctionCode{ZipFile: zipped.Bytes()}}))
 
+	must(l.AddPermission(ctx, &lambda.AddPermissionInput{FunctionName: fn.FunctionArn, StatementId: aws.String("sm"),
+		Action: aws.String("lambda:InvokeFunction"), Principal: aws.String("secretsmanager.amazonaws.com")}))
 	must(c.CreateSecret(ctx, &sm.CreateSecretInput{Name: aws.String("rotated"), SecretString: aws.String("pw")}))
 	r := must(c.RotateSecret(ctx, &sm.RotateSecretInput{SecretId: aws.String("rotated"), RotationLambdaARN: fn.FunctionArn,
 		RotationRules: &types.RotationRulesType{AutomaticallyAfterDays: aws.Int64(30)}}))
+	// RotateSecret answers at once; the function runs after it.
+	for i := 0; i < 600 && value(t, c, &sm.GetSecretValueInput{SecretId: aws.String("rotated")}) != "pw-rotated"; i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
 	if v := value(t, c, &sm.GetSecretValueInput{SecretId: aws.String("rotated")}); v != "pw-rotated" {
 		t.Fatalf("after rotation = %q", v)
+	}
+	for i := 0; i < 50; i++ { // the rotation records its end just after the value moves
+		if d := must(c.DescribeSecret(ctx, &sm.DescribeSecretInput{SecretId: aws.String("rotated")})); d.LastRotatedDate != nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	if v := value(t, c, &sm.GetSecretValueInput{SecretId: aws.String("rotated"), VersionStage: aws.String("AWSPREVIOUS")}); v != "pw" {
 		t.Fatalf("previous after rotation = %q", v)
@@ -334,11 +348,11 @@ func TestRotation(t *testing.T) {
 		t.Fatal("rotation should be off after CancelRotateSecret")
 	}
 
-	// Without a function, rotation copies the current value into a new version.
+	// Without a function, AWS refuses to rotate.
 	must(c.CreateSecret(ctx, &sm.CreateSecretInput{Name: aws.String("plain"), SecretString: aws.String("same")}))
-	pr := must(c.RotateSecret(ctx, &sm.RotateSecretInput{SecretId: aws.String("plain")}))
-	got := must(c.GetSecretValue(ctx, &sm.GetSecretValueInput{SecretId: aws.String("plain")}))
-	if aws.ToString(got.SecretString) != "same" || aws.ToString(got.VersionId) != aws.ToString(pr.VersionId) {
-		t.Fatalf("copy rotation = %+v", got)
+	var bad *types.InvalidRequestException
+	if _, err := c.RotateSecret(ctx, &sm.RotateSecretInput{SecretId: aws.String("plain")}); !errors.As(err, &bad) ||
+		!strings.Contains(err.Error(), "No Lambda rotation function ARN is associated with this secret.") {
+		t.Fatalf("rotating without a function: %v", err)
 	}
 }

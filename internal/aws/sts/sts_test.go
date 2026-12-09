@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/smithy-go"
+	"github.com/nrndev/pogi/internal/aws/generic"
 	iamsvc "github.com/nrndev/pogi/internal/aws/iam"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -95,4 +97,70 @@ func TestExpiryMissingRoleAndShortSession(t *testing.T) {
 	if err := web(jwt(time.Now().Add(time.Hour))); err != nil {
 		t.Errorf("fresh web identity token: %v", err)
 	}
+}
+
+// In strict mode AssumeRole reads the role's trust policy (an ExternalId condition, the sts:SetSourceIdentity
+// grant); in every mode it checks its input before it authorizes and words a malformed session policy as AWS does.
+func TestAssumeRoleChecks(t *testing.T) {
+	ctx := context.Background()
+	h, url := core.ServeTest(t, func(h *core.Hub) core.Service { return iamsvc.New(h) }, func(h *core.Hub) core.Service { return stssvc.New(h) })
+	h.CheckInput = generic.CheckInput // the model's input limits, as pogi's server sets them
+	h.Cfg.IAM = "strict"
+	root := awstest.Config(t, url)
+	c := sts.NewFromConfig(root)
+	admin := iam.NewFromConfig(root)
+	if _, err := admin.CreateUser(ctx, &iam.CreateUserInput{UserName: aws.String("bob")}); err != nil {
+		t.Fatal(err)
+	}
+	key, err := admin.CreateAccessKey(ctx, &iam.CreateAccessKeyInput{UserName: aws.String("bob")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob := sts.NewFromConfig(awstest.ConfigAs(t, url, *key.AccessKey.AccessKeyId, *key.AccessKey.SecretAccessKey, ""))
+	code := func(err error) (string, string) {
+		var ae smithy.APIError
+		if errors.As(err, &ae) {
+			return ae.ErrorCode(), ae.ErrorMessage()
+		}
+		return "", ""
+	}
+	trust := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::000000000000:user/bob"},"Action":"sts:AssumeRole","Condition":{"StringEquals":{"sts:ExternalId":"abc"}}}]}`
+	if _, err := admin.CreateRole(ctx, &iam.CreateRoleInput{RoleName: aws.String("r"), AssumeRolePolicyDocument: aws.String(trust)}); err != nil {
+		t.Fatal(err)
+	}
+	arn := aws.String("arn:aws:iam::000000000000:role/r")
+	assume := func(in sts.AssumeRoleInput) (string, string) {
+		in.RoleArn = arn
+		if in.RoleSessionName == nil {
+			in.RoleSessionName = aws.String("ss")
+		}
+		_, err := bob.AssumeRole(ctx, &in)
+		return code(err)
+	}
+	if got, msg := assume(sts.AssumeRoleInput{}); got != "AccessDenied" || msg != "User: arn:aws:iam::000000000000:user/bob is not authorized to perform: sts:AssumeRole on resource: "+*arn {
+		t.Errorf("no ExternalId: %s %s", got, msg)
+	}
+	if got, _ := assume(sts.AssumeRoleInput{ExternalId: aws.String("abc")}); got != "" {
+		t.Errorf("right ExternalId: %s", got)
+	}
+	if got, msg := assume(sts.AssumeRoleInput{ExternalId: aws.String("abc"), SourceIdentity: aws.String("me")}); got != "AccessDenied" || !strings.Contains(msg, "sts:SetSourceIdentity") {
+		t.Errorf("source identity without a grant: %s %s", got, msg)
+	}
+	if got, _ := assume(sts.AssumeRoleInput{RoleSessionName: aws.String("bad name!"), ExternalId: aws.String("abc")}); got != "ValidationError" {
+		t.Errorf("bad session name: %s", got)
+	}
+	if got, msg := assume(sts.AssumeRoleInput{ExternalId: aws.String("abc"), Policy: aws.String("{not json")}); got != "MalformedPolicyDocument" || !strings.HasPrefix(msg, "Unexpected IOException: Unexpected character ('n' (code 110)): was expecting double-quote to start field name\n at [Source: REDACTED") {
+		t.Errorf("malformed policy: %s %s", got, msg)
+	}
+	if got, msg := code2(c.DecodeAuthorizationMessage(ctx, &sts.DecodeAuthorizationMessageInput{EncodedMessage: aws.String("not-an-encoded-message")})); got != "InvalidAuthorizationMessageException" || msg != "Message is not valid: [-98, -117, 126, 106, 127, -98, -99, -54, 29, 121, -33, -90, 122, -53, 26, -127]" {
+		t.Errorf("decode: %s %s", got, msg)
+	}
+}
+
+func code2(_ any, err error) (string, string) {
+	var ae smithy.APIError
+	if errors.As(err, &ae) {
+		return ae.ErrorCode(), ae.ErrorMessage()
+	}
+	return "", ""
 }

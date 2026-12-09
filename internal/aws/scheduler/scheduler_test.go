@@ -170,7 +170,7 @@ func TestUniversalTargets(t *testing.T) {
 			ScheduleExpression: aws.String("at(" + when.Format("2006-01-02T15:04:05") + ")")}))
 	}
 	svc.Tick(when.Add(time.Second))
-	if b := bodies(); len(b) != 1 || !strings.Contains(b[0], `"Message":"hello"`) {
+	if b := bodies(); len(b) != 1 || !strings.Contains(b[0], `"Message" : "hello"`) {
 		t.Fatalf("sns:publish delivered %q", b)
 	}
 	if b := directBodies(); len(b) != 1 || b[0] != "hi" {

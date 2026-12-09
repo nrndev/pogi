@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"mime"
 	"net/http"
 	"net/url"
@@ -25,16 +26,42 @@ import (
 // tokenTTL is how long a poll token stays good, as on AWS.
 const tokenTTL = 24 * time.Hour
 
-// session is an AppConfigData configuration session.
+// session is what an AppConfigData poll token stands for. A token can be used
+// more than once; each poll hands out a new token and leaves the old one valid.
+// ponytail: spent tokens are kept until their 24 hours end.
 type session struct {
-	Account  string    `json:"account"`
-	Region   string    `json:"region"`
-	App      string    `json:"app"`
-	Env      string    `json:"env"`
-	Profile  string    `json:"profile"`
-	Interval int       `json:"interval"` // seconds between polls
-	Seen     string    `json:"seen"`     // hash of the content the client has
-	Issued   time.Time `json:"issued"`   // of its current token
+	Account   string    `json:"account"`
+	Region    string    `json:"region"`
+	App       string    `json:"app"`
+	Env       string    `json:"env"`
+	Profile   string    `json:"profile"`
+	Interval  int       `json:"interval"`  // seconds a client must wait between polls; 0: none required (60 suggested)
+	Seen      string    `json:"seen"`      // hash of the content the client had when it got this token
+	Issued    time.Time `json:"issued"`    // of this token
+	NotBefore time.Time `json:"notBefore"` // the earliest a poll with this token is allowed
+	Bucket    float64   `json:"bucket"`    // 0 to 100: the share of clients a rollout must have reached to serve this one
+}
+
+// dataNotFound is AppConfigData's ResourceNotFoundException: a short message, the resource type and what named it.
+func dataNotFound(kind, member, ident string) error {
+	msg := kind + " not found"
+	return &core.ErrorWith{E: core.Errorf(404, "ResourceNotFoundException", "%s", msg),
+		Extra: map[string]any{"ResourceType": kind, "ReferencedBy": map[string]string{member: ident}}}
+}
+
+// dataBadToken is BadRequestException for a poll token, with the Problem AWS names.
+func dataBadToken(msg, problem string) error {
+	return &core.ErrorWith{E: core.Errorf(400, "BadRequestException", "%s", msg), Extra: map[string]any{"Reason": "InvalidParameters",
+		"Details": map[string]any{"InvalidParameters": map[string]any{"ConfigurationToken": map[string]string{"Problem": problem}}}}}
+}
+
+// validation is the error of a request that breaks the API's rules on its members.
+func validation(problems ...string) error {
+	n := strconv.Itoa(len(problems)) + " validation error"
+	if len(problems) > 1 {
+		n += "s"
+	}
+	return badRequest("%s detected: %s", n, strings.Join(problems, "; "))
 }
 
 func (s *Service) startSession(c *core.Ctx, r *http.Request) (any, error) {
@@ -45,55 +72,94 @@ func (s *Service) startSession(c *core.Ctx, r *http.Request) (any, error) {
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	interval := 60
+	var bad []string
+	for _, m := range []struct{ name, v string }{{"applicationIdentifier", in.ApplicationIdentifier}, {"environmentIdentifier", in.EnvironmentIdentifier},
+		{"configurationProfileIdentifier", in.ConfigurationProfileIdentifier}} {
+		if m.v == "" {
+			bad = append(bad, "Value null at '"+m.name+"' failed to satisfy constraint: Member must not be null")
+		}
+	}
+	interval := 0 // none asked: AWS suggests 60 s and enforces nothing (checks poll every 3 s against AWS)
 	if p := in.RequiredMinimumPollIntervalInSeconds; p != nil {
-		if *p < 15 || *p > 86400 {
-			return nil, badRequest("RequiredMinimumPollIntervalInSeconds %d is not between 15 and 86400.", *p)
+		switch {
+		case *p < 15:
+			bad = append(bad, fmt.Sprintf("Value '%d' at 'requiredMinimumPollIntervalInSeconds' failed to satisfy constraint: Member must have value greater than or equal to 15", *p))
+		case *p > 86400:
+			bad = append(bad, fmt.Sprintf("Value '%d' at 'requiredMinimumPollIntervalInSeconds' failed to satisfy constraint: Member must have value less than or equal to 86400", *p))
 		}
 		interval = *p
 	}
+	if len(bad) > 0 {
+		return nil, validation(bad...)
+	}
+	for _, id := range []string{in.ApplicationIdentifier, in.EnvironmentIdentifier, in.ConfigurationProfileIdentifier} {
+		if strings.HasPrefix(id, "arn:") {
+			return nil, badRequest("Identifier %s is not an id or a name.", id)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a, e, err := s.env(c, in.ApplicationIdentifier, in.EnvironmentIdentifier)
+	a, err := s.app(c, in.ApplicationIdentifier)
 	if err != nil {
-		return nil, err
+		return nil, dataNotFound("Application", "ApplicationIdentifier", in.ApplicationIdentifier)
 	}
-	_, p, err := s.profile(c, a.Id, in.ConfigurationProfileIdentifier)
-	if err != nil {
-		return nil, err
+	p := find(a.Profiles, "", in.ConfigurationProfileIdentifier, func(p *profile) string { return p.Name })
+	if p == nil {
+		return nil, dataNotFound("ConfigurationProfile", "ConfigurationProfileIdentifier", in.ConfigurationProfileIdentifier)
 	}
-	tok := core.RandHex(32)
-	s.st.Sessions[tok] = &session{c.Account, c.Region, a.Id, e.Id, p.Id, interval, "", time.Now().UTC()}
+	e := find(a.Envs, "", in.EnvironmentIdentifier, func(e *env) string { return e.Name })
+	if e == nil {
+		return nil, dataNotFound("Environment", "EnvironmentIdentifier", in.EnvironmentIdentifier)
+	}
+	if !e.deployed(p.Id) {
+		return nil, dataNotFound("Deployment", "ConfigurationProfileIdentifier", in.ConfigurationProfileIdentifier)
+	}
+	tok, now := core.RandHex(32), time.Now().UTC()
+	s.st.Sessions[tok] = &session{c.Account, c.Region, a.Id, e.Id, p.Id, interval, "", now, now, rand.Float64() * 100}
 	return map[string]string{"InitialConfigurationToken": tok}, nil
 }
 
 // latest is GetLatestConfiguration: what is deployed, an empty body when the
-// session has it already, and the next token. Tokens are single-use.
+// token's session has it already, and the next token.
 func (s *Service) latest(c *core.Ctx, r *http.Request) (any, error) {
 	tok := r.URL.Query().Get("configuration_token")
+	if tok == "" {
+		return nil, badRequest("ConfigurationToken must be provided. Use the StartConfigurationSession API to obtain an InitialConfigurationToken")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ss := s.st.Sessions[tok]
-	if ss == nil || time.Since(ss.Issued) > tokenTTL {
-		return nil, badRequest("The configuration token is invalid, expired or already used.")
+	now := time.Now().UTC()
+	switch {
+	case ss == nil:
+		return nil, dataBadToken("Token not valid", "Corrupted")
+	case now.Sub(ss.Issued) > tokenTTL:
+		return nil, dataBadToken("Token not valid", "Expired")
+	case now.Before(ss.NotBefore):
+		return nil, dataBadToken("Request too early", "PollIntervalNotSatisfied")
 	}
-	_, e, err := s.env(&core.Ctx{Account: ss.Account, Region: ss.Region}, ss.App, ss.Env)
+	a, e, err := s.env(&core.Ctx{Account: ss.Account, Region: ss.Region}, ss.App, ss.Env)
 	if err != nil {
-		return nil, err
+		return nil, dataNotFound("Environment", "EnvironmentIdentifier", ss.Env)
 	}
-	d := e.live(ss.Profile)
-	if d == nil {
-		return nil, notFound("Configuration profile %s has no deployment to environment %s.", ss.Profile, ss.Env)
+	if a.Profiles[ss.Profile] == nil {
+		return nil, dataNotFound("ConfigurationProfile", "ConfigurationProfileIdentifier", ss.Profile)
 	}
 	next := core.RandHex(32)
-	delete(s.st.Sessions, tok)
-	s.st.Sessions[next], ss.Issued = ss, time.Now().UTC()
+	ns := *ss
+	ns.Issued, ns.NotBefore = now, now.Add(time.Duration(ss.Interval)*time.Second)
 	h := http.Header{}
 	h.Set("Next-Poll-Configuration-Token", next)
-	h.Set("Next-Poll-Interval-In-Seconds", strconv.Itoa(ss.Interval))
+	h.Set("Next-Poll-Interval-In-Seconds", strconv.Itoa(cmp.Or(ss.Interval, 60)))
+	d := e.live(ss.Profile, ss.Bucket)
+	if d == nil {
+		s.st.Sessions[next] = &ns
+		return raw{h, nil}, nil
+	}
 	sum := sha256.Sum256(append([]byte(d.ContentType+"\n"), d.Content...))
-	if seen := hex.EncodeToString(sum[:]); seen != ss.Seen {
-		ss.Seen = seen
+	ns.Seen = hex.EncodeToString(sum[:])
+	s.st.Sessions[next] = &ns
+	if ns.Seen != ss.Seen {
 		h.Set("Content-Type", d.ContentType)
 		if wantsIon(r.Header.Get("Accept")) && d.ContentType == "application/json" {
 			// ponytail: Ion text, which reads JSON as it is, not Ion binary; any Ion reader accepts both.
@@ -118,25 +184,34 @@ func wantsIon(accept string) bool {
 }
 
 // getConfiguration is the deprecated GetConfiguration: what is deployed, or
-// nothing when the client says it has that version.
+// nothing when the client says it has that version. It answers a missing
+// resource with BadRequestException.
 func (s *Service) getConfiguration(c *core.Ctx, r *http.Request) (any, error) {
 	q := r.URL.Query()
 	if q.Get("client_id") == "" {
-		return nil, badRequest("ClientId is required.")
+		return nil, validation("Value null at 'clientId' failed to satisfy constraint: Member must not be null")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a, e, err := s.envOf(c, r)
+	appID, envID, profID := r.PathValue("ApplicationId"), r.PathValue("EnvironmentId"), r.PathValue("Configuration")
+	a, err := s.app(c, appID)
+	var e *env
+	var p *profile
+	if err == nil {
+		if p = find(a.Profiles, "", profID, func(p *profile) string { return p.Name }); p == nil {
+			err = badRequest("Configuration Profile with Application Id %s and Configuration Profile Id %s could not be found for account %s.", a.Id, profID, c.Account)
+		} else if e = find(a.Envs, "", envID, func(e *env) string { return e.Name }); e == nil {
+			err = badRequest("No deployed version for configuration profile %s in environment %s and app %s", profID, envID, appID)
+		}
+	} else {
+		err = badRequest("Configuration Profile with Application Id %s and Configuration Profile Id %s could not be found for account %s.", appID, profID, c.Account)
+	}
 	if err != nil {
 		return nil, err
 	}
-	_, p, err := s.profile(c, a.Id, r.PathValue("Configuration"))
-	if err != nil {
-		return nil, err
-	}
-	d := e.live(p.Id)
+	d := e.live(p.Id, 0)
 	if d == nil {
-		return nil, notFound("Configuration profile %s has no deployment to environment %s.", p.Id, e.Id)
+		return nil, badRequest("No deployed version for configuration profile %s in environment %s and app %s", profID, envID, appID)
 	}
 	h := http.Header{}
 	h.Set("Configuration-Version", d.ConfigurationVersion)
@@ -237,25 +312,24 @@ func (s *Service) fetch(c *core.Ctx, p ConfigurationProfile, version string) (fe
 // check runs a profile's validators over content; call it without the lock.
 func (s *Service) check(c *core.Ctx, p ConfigurationProfile, version string, content []byte) error {
 	for _, v := range p.Validators {
-		var problems []string
 		switch v.Type {
 		case "JSON_SCHEMA":
 			var schema, doc any
 			json.Unmarshal([]byte(v.Content), &schema) // checked when the profile was saved
-			if err := json.Unmarshal(content, &doc); err != nil {
-				problems = []string{"the content is not JSON: " + err.Error()}
-			} else {
-				problems = conform(schema, doc, "$")
+			// Content that is not JSON is read as one string, as AWS does.
+			if json.Unmarshal(content, &doc) != nil {
+				doc = string(content)
+			}
+			if f := conform(schema, doc, ""); f != nil {
+				return badRequest("Could not build JSON schema from invalid input:\n %s.\n Original error message:\n[message: \"%s\" - parent node: %s]",
+					v.Content, f.msg, cmp.Or(f.at, "/"))
 			}
 		case "LAMBDA":
 			event, _ := json.Marshal(map[string]string{"applicationId": p.ApplicationId, "configurationProfileId": p.Id,
 				"configurationVersion": version, "content": base64.StdEncoding.EncodeToString(content), "uri": p.LocationUri})
 			if _, err := s.hub.Invoke(v.Content, event); err != nil {
-				problems = []string{err.Error()}
+				return badRequest("Version %s failed %s validation: %s", version, v.Type, err.Error())
 			}
-		}
-		if len(problems) > 0 {
-			return badRequest("Version %s failed %s validation: %s", version, v.Type, strings.Join(problems, "; "))
 		}
 	}
 	return nil
@@ -287,52 +361,104 @@ func flagValues(doc []byte) ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// conform checks doc against a JSON schema and lists what does not match.
-// ponytail: a subset: type, enum, required, properties, items and the
-// minimum/maximum, minLength/maxLength and minItems/maxItems bounds; $ref,
-// combinators, additionalProperties, patterns and formats pass unchecked.
-func conform(schema, doc any, at string) []string {
+// failure is the first way a document breaks its schema: AWS's wording and the JSON pointer of the node.
+type failure struct{ msg, at string }
+
+// kind names a JSON value's type as AWS's schema checker does.
+func kind(v any) string {
+	switch v := v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "boolean"
+	case float64:
+		if v == math.Trunc(v) {
+			return "integer"
+		}
+		return "number"
+	case string:
+		return "string"
+	case []any:
+		return "array"
+	}
+	return "object"
+}
+
+// conform checks doc against a JSON schema and returns the first thing that does not match, or nil.
+// ponytail: a subset: type, enum, required, properties, additionalProperties false, items and the
+// minimum/maximum, minLength/maxLength and minItems/maxItems bounds; $ref, combinators, patterns
+// and formats pass unchecked.
+func conform(schema, doc any, at string) *failure {
 	sc, _ := schema.(map[string]any)
 	if t, ok := sc["type"]; ok && !typed(t, doc) {
-		return []string{fmt.Sprintf("%s is not of type %v", at, t)}
+		names, _ := t.([]any)
+		if n, ok := t.(string); ok {
+			names = []any{n}
+		}
+		quoted := make([]string, len(names))
+		for i, n := range names {
+			quoted[i] = fmt.Sprintf("\\\"%v\\\"", n)
+		}
+		return &failure{fmt.Sprintf("instance type (%s) does not match any allowed primitive type (allowed: [%s])", kind(doc), strings.Join(quoted, ",")), at}
 	}
-	var out []string
 	if e, ok := sc["enum"].([]any); ok && !slices.ContainsFunc(e, func(x any) bool { return reflect.DeepEqual(x, doc) }) {
-		out = append(out, fmt.Sprintf("%s is not one of %v", at, e))
+		return &failure{fmt.Sprintf("instance value (%v) not found in enum (possible values: %v)", doc, e), at}
 	}
-	bound := func(n float64, lo, hi string) {
+	bound := func(n float64, lo, hi, loMsg, hiMsg string) *failure {
 		if m, ok := sc[lo].(float64); ok && n < m {
-			out = append(out, fmt.Sprintf("%s is under its %s, %v", at, lo, m))
+			return &failure{fmt.Sprintf(loMsg, m, n), at}
 		}
 		if m, ok := sc[hi].(float64); ok && n > m {
-			out = append(out, fmt.Sprintf("%s is over its %s, %v", at, hi, m))
+			return &failure{fmt.Sprintf(hiMsg, m, n), at}
 		}
+		return nil
 	}
 	switch v := doc.(type) {
 	case float64:
-		bound(v, "minimum", "maximum")
+		return bound(v, "minimum", "maximum", "numeric instance is lower than the required minimum (minimum: %v, found: %v)", "numeric instance is greater than the required maximum (maximum: %v, found: %v)")
 	case string:
-		bound(float64(utf8.RuneCountInString(v)), "minLength", "maxLength")
+		return bound(float64(utf8.RuneCountInString(v)), "minLength", "maxLength", "string is too short (length: %[2]v, required minimum: %[1]v)", "string is too long (length: %[2]v, maximum allowed: %[1]v)")
 	case []any:
-		bound(float64(len(v)), "minItems", "maxItems")
+		if f := bound(float64(len(v)), "minItems", "maxItems", "array is too short: must have at least %v elements but instance has %v elements", "array is too long: must have at most %v elements but instance has %v elements"); f != nil {
+			return f
+		}
 		for i, x := range v {
-			out = append(out, conform(sc["items"], x, at+"["+strconv.Itoa(i)+"]")...)
+			if f := conform(sc["items"], x, at+"/"+strconv.Itoa(i)); f != nil {
+				return f
+			}
 		}
 	case map[string]any:
 		req, _ := sc["required"].([]any)
+		var missing []string
 		for _, k := range req {
 			if name, _ := k.(string); !hasKey(v, name) {
-				out = append(out, fmt.Sprintf("%s.%s is required", at, name))
+				missing = append(missing, fmt.Sprintf("\\\"%s\\\"", name))
 			}
+		}
+		if len(missing) > 0 {
+			return &failure{fmt.Sprintf("object has missing required properties ([%s])", strings.Join(missing, ",")), at}
 		}
 		props, _ := sc["properties"].(map[string]any)
 		for _, k := range core.SortedKeys(props) {
 			if x, ok := v[k]; ok {
-				out = append(out, conform(props[k], x, at+"."+k)...)
+				if f := conform(props[k], x, at+"/"+k); f != nil {
+					return f
+				}
+			}
+		}
+		if ap, ok := sc["additionalProperties"].(bool); ok && !ap {
+			var extra []string
+			for _, k := range core.SortedKeys(v) {
+				if _, known := props[k]; !known {
+					extra = append(extra, fmt.Sprintf("\\\"%s\\\"", k))
+				}
+			}
+			if len(extra) > 0 {
+				return &failure{fmt.Sprintf("object instance has properties which are not allowed by the schema: [%s]", strings.Join(extra, ",")), at}
 			}
 		}
 	}
-	return out
+	return nil
 }
 
 func hasKey(m map[string]any, k string) bool {

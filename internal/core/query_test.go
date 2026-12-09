@@ -82,3 +82,24 @@ func TestXMLEmptyList(t *testing.T) {
 		t.Fatalf("got %q", b.String())
 	}
 }
+
+// TestXMLListedMapValue: a Listed list in a map value is written empty, a plain one is left out.
+func TestXMLListedMapValue(t *testing.T) {
+	var b strings.Builder
+	WriteXMLFields(&b, reflect.ValueOf(map[string]any{"Users": Listed[string](nil), "Other": []string(nil)}))
+	if b.String() != "<Users/>" {
+		t.Fatalf("got %q", b.String())
+	}
+}
+
+// TestXMLEmptyString: a string tagged query:",empty" is written as an empty element, an untagged one is left out.
+func TestXMLEmptyString(t *testing.T) {
+	var b strings.Builder
+	WriteXMLFields(&b, reflect.ValueOf(struct {
+		Zones string `query:",empty"`
+		Other string
+	}{}))
+	if b.String() != "<Zones></Zones>" {
+		t.Fatalf("got %q", b.String())
+	}
+}

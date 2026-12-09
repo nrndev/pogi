@@ -229,7 +229,7 @@ func upstream(t *testing.T) (string, chan []string) {
 }
 
 func TestRelay(t *testing.T) {
-	svc, hub, _, cfg := setup(t)
+	svc, hub, url, cfg := setup(t)
 	relay, got := upstream(t)
 	hub.Cfg.SMTPRelay = "smtp://" + relay
 	next := func() []string {
@@ -242,6 +242,7 @@ func TestRelay(t *testing.T) {
 		}
 	}
 
+	ready(t, cfg, url, "shop@example.com")
 	must(ses.NewFromConfig(cfg).SendEmail(ctx, &ses.SendEmailInput{Source: aws.String("Shop <shop@example.com>"),
 		Destination: &types.Destination{ToAddresses: []string{"a@example.com"}, BccAddresses: []string{"b@example.com"}},
 		Message: &types.Message{Subject: &types.Content{Data: aws.String("Ünïcode order")},

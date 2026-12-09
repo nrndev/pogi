@@ -87,6 +87,7 @@ type shape struct {
 	Min             *float64        `json:"min"`
 	Max             *float64        `json:"max"`
 	Pattern         string          `json:"pattern"`
+	Sensitive       bool            `json:"sensitive"` // AWS leaves its value out of a validation message
 	Payload         string          `json:"payload"`
 	TimestampFormat string          `json:"timestampFormat"`
 	Exception       bool            `json:"exception"`
@@ -162,6 +163,21 @@ func first(raw json.RawMessage) string {
 	return ""
 }
 
+// modelPatches add the members AWS sends or takes that the SDK model of a service lacks (service name to
+// the function that adds them).
+var modelPatches = map[string]func(*model){}
+
+// addMember adds a member of a basic type to a structure of the model.
+func (m *model) addMember(shape, member, typ string) {
+	sh, base := m.shapes[shape], m.shapes[typ]
+	if sh == nil || base == nil || sh.Members[member] != nil {
+		return
+	}
+	sh.Members[member] = &ref{Shape: typ, sh: base}
+	sh.names = append(sh.names, member)
+	sort.Strings(sh.names)
+}
+
 func loadModel(md *meta) (*model, error) {
 	f, err := modelFS.Open("models/" + md.Name + ".json.gz")
 	if err != nil {
@@ -187,6 +203,9 @@ func loadModel(md *meta) (*model, error) {
 		return nil, fmt.Errorf("%s: %w", md.Name, err)
 	}
 	m := link(md, doc.M.Operations, doc.M.Shapes)
+	if f := modelPatches[md.Name]; f != nil {
+		f(m)
+	}
 	for n, op := range m.ops {
 		if p, ok := doc.P[n]; ok {
 			op.pager = &pager{In: first(p.In), Out: first(p.Out), Limit: p.Limit, Result: first(p.Result)}

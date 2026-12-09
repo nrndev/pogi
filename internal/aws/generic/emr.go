@@ -1,7 +1,6 @@
 package generic
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -15,7 +14,18 @@ import (
 // is a "Cluster" resource keeping its RunJobFlow input and its steps; its
 // state is worked out when it is read.
 func init() {
+	OnError("emr", emrOnError)
+	// members AWS sends and takes that the SDK model lacks
+	modelPatches["emr"] = func(m *model) {
+		for _, sh := range []string{"Cluster", "RunJobFlowInput"} {
+			m.addMember(sh, "StepExecutionMode", "String")
+			m.addMember(sh, "SystemLogUploadDisabled", "Boolean")
+		}
+	}
 	Override("emr", "RunJobFlow", func(c *Call) (map[string]any, error) {
+		if err := emrCheckRun(c); err != nil {
+			return nil, err
+		}
 		now := c.now()
 		id := "j-" + core.RandString(13, core.UpperNum)
 		data := map[string]any{}
@@ -31,6 +41,8 @@ func init() {
 			steps = append(steps, emrNewStep(s, now))
 		}
 		data["_steps"] = orEmpty(steps)
+		emrBuildInstances(data, inst, asList(c.In["PlacementGroupConfigs"]))
+		data["Applications"] = emrApps(str(c.In["ReleaseLabel"]), asList(c.In["Applications"]))
 		r := &Resource{Type: "Cluster", Key: id, ID: id, IDs: map[string]string{"ClusterId": id}, ARN: c.arnOf("cluster/"+id, nil), Account: c.Account, Region: c.Region,
 			Data: data, Tags: tagMap(c.In["Tags"]), Created: now, Updated: now}
 		if len(r.Tags) == 0 {
@@ -39,35 +51,12 @@ func init() {
 		c.Put(r)
 		return map[string]any{"JobFlowId": id, "ClusterArn": r.ARN}, nil
 	})
-	// EMR has no not-found error: a missing thing is an InvalidRequestException.
-	for _, op := range []string{"DescribeSecurityConfiguration", "DeleteSecurityConfiguration", "DescribeStudio", "DeleteStudio", "UpdateStudio"} {
-		Override("emr", op, func(c *Call) (map[string]any, error) {
-			out, err := c.Default()
-			if err != nil {
-				return nil, c.Invalid("%s", core.AsError(err).Msg)
-			}
-			return out, nil
-		})
-	}
 	Override("emr", "DescribeCluster", func(c *Call) (map[string]any, error) {
 		r, err := emrFind(c, str(c.In["ClusterId"]))
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"Cluster": emrClusterOut(r)}, nil
-	})
-	Override("emr", "ListClusters", func(c *Call) (map[string]any, error) {
-		want := asList(c.In["ClusterStates"])
-		var out []any
-		for _, r := range c.List("Cluster") {
-			st, _, _ := emrState(r)
-			if len(want) > 0 && !slices.Contains(want, any(st)) {
-				continue
-			}
-			full := emrClusterOut(r)
-			out = append(out, map[string]any{"Id": r.ID, "Name": full["Name"], "Status": full["Status"], "ClusterArn": r.ARN, "NormalizedInstanceHours": 0.0})
-		}
-		return map[string]any{"Clusters": orEmpty(out)}, nil
 	})
 	Override("emr", "AddJobFlowSteps", func(c *Call) (map[string]any, error) {
 		r, err := emrFind(c, str(c.In["JobFlowId"]))
@@ -94,6 +83,11 @@ func init() {
 			return nil, err
 		}
 		states, ids := asList(c.In["StepStates"]), asList(c.In["StepIds"])
+		for _, st := range states {
+			if !slices.Contains(emrStepStates, str(st)) {
+				return nil, emrReq("InvalidStepStates", "Step states [%s] are not valid.", str(st))
+			}
+		}
 		var out []any
 		for _, s := range slices.Backward(asList(r.Data["_steps"])) { // newest first, like EMR
 			so := emrStepOut(r, s.(map[string]any))
@@ -147,7 +141,7 @@ func init() {
 			if err != nil {
 				return nil, err
 			}
-			if r.Data["TerminationProtected"] == true || emrInstances(r)["TerminationProtected"] == true {
+			if r.Data["TerminationProtected"] == true {
 				return nil, core.Errorf(400, "ValidationException", "Could not shut down one or more job flows since they are termination protected.")
 			}
 			rs = append(rs, r)
@@ -176,46 +170,8 @@ func init() {
 	}
 	emrSet("SetTerminationProtection", "TerminationProtected", "TerminationProtected")
 	emrSet("SetVisibleToAllUsers", "VisibleToAllUsers", "VisibleToAllUsers")
+	emrSet("SetUnhealthyNodeReplacement", "UnhealthyNodeReplacement", "UnhealthyNodeReplacement")
 	emrSet("SetKeepJobFlowAliveWhenNoSteps", "KeepJobFlowAliveWhenNoSteps", "_keep")
-	Override("emr", "ModifyCluster", func(c *Call) (map[string]any, error) {
-		r, err := emrFind(c, str(c.In["ClusterId"]))
-		if err != nil {
-			return nil, err
-		}
-		if v, ok := c.In["StepConcurrencyLevel"]; ok {
-			r.Data["StepConcurrencyLevel"] = v
-			c.Put(r)
-		}
-		return map[string]any{"StepConcurrencyLevel": r.Data["StepConcurrencyLevel"]}, nil
-	})
-	Override("emr", "ListInstanceGroups", func(c *Call) (map[string]any, error) {
-		r, err := emrFind(c, str(c.In["ClusterId"]))
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"InstanceGroups": orEmpty(emrGroups(r))}, nil
-	})
-	Override("emr", "ListInstanceFleets", func(c *Call) (map[string]any, error) {
-		if _, err := emrFind(c, str(c.In["ClusterId"])); err != nil {
-			return nil, err
-		}
-		return map[string]any{"InstanceFleets": []any{}}, nil
-	})
-	Override("emr", "ListInstances", func(c *Call) (map[string]any, error) {
-		r, err := emrFind(c, str(c.In["ClusterId"]))
-		if err != nil {
-			return nil, err
-		}
-		var out []any
-		for _, g := range emrGroups(r) {
-			g := g.(map[string]any)
-			for i := range int(g["RunningInstanceCount"].(float64)) {
-				out = append(out, map[string]any{"Id": fmt.Sprintf("ci-%s%d", g["Id"].(string)[3:], i), "Ec2InstanceId": fmt.Sprintf("i-%s%d", strings.ToLower(g["Id"].(string)[3:]), i),
-					"InstanceGroupId": g["Id"], "InstanceType": g["InstanceType"], "Market": g["Market"], "Status": map[string]any{"State": "RUNNING"}})
-			}
-		}
-		return map[string]any{"Instances": orEmpty(out)}, nil
-	})
 	Override("emr", "ListBootstrapActions", func(c *Call) (map[string]any, error) {
 		r, err := emrFind(c, str(c.In["ClusterId"]))
 		if err != nil {
@@ -235,7 +191,10 @@ func emrFind(c *Call, id string) (*Resource, error) {
 	if r := c.Get("Cluster", id); r != nil {
 		return r, nil
 	}
-	return nil, c.Invalid("Cluster id '%s' is not valid.", id)
+	if _, has := c.In["ClusterId"]; !has && c.In["JobFlowId"] == nil && c.In["ResourceId"] == nil && c.In["JobFlowIds"] == nil {
+		id = "null" // a missing id is worded 'null'
+	}
+	return nil, emrNoCluster(c.Op, id)
 }
 
 func emrInstances(r *Resource) map[string]any {
@@ -278,9 +237,18 @@ func emrStepOut(r *Resource, s map[string]any) map[string]any {
 	if state == "COMPLETED" {
 		tl["EndDateTime"] = time.Now().UTC().Format(timeFmt)
 	}
-	cfg := orDefault(s["Config"], map[string]any{})
+	cfg := map[string]any{}
+	for k, v := range mapOf(orDefault(s["Config"], map[string]any{})) {
+		cfg[k] = v
+	}
+	if cfg["Properties"] == nil {
+		cfg["Properties"] = map[string]any{}
+	}
+	if cfg["Args"] == nil {
+		cfg["Args"] = []any{}
+	}
 	return map[string]any{"Id": s["Id"], "Name": s["Name"], "ActionOnFailure": s["ActionOnFailure"], "Config": cfg,
-		"Status": map[string]any{"State": state, "Timeline": tl}}
+		"Status": map[string]any{"State": state, "StateChangeReason": map[string]any{}, "Timeline": tl}}
 }
 
 // emrState is the cluster's state and, for the final ones, why.
@@ -321,20 +289,37 @@ func emrClusterOut(r *Resource) map[string]any {
 	inst := emrInstances(r)
 	out := map[string]any{
 		"Id": r.ID, "Name": r.Data["Name"], "ClusterArn": r.ARN, "ReleaseLabel": r.Data["ReleaseLabel"], "LogUri": r.Data["LogUri"],
-		"Status":                  map[string]any{"State": state, "StateChangeReason": reason, "Timeline": tl},
-		"AutoTerminate":           r.Data["_keep"] != true,
-		"TerminationProtected":    r.Data["TerminationProtected"] == true || inst["TerminationProtected"] == true,
-		"VisibleToAllUsers":       r.Data["VisibleToAllUsers"] != false,
-		"Applications":            orEmpty(asList(r.Data["Applications"])),
-		"Configurations":          orEmpty(asList(r.Data["Configurations"])),
-		"Tags":                    []any{},
-		"InstanceCollectionType":  "INSTANCE_GROUP",
-		"NormalizedInstanceHours": 0.0,
-		"ScaleDownBehavior":       orDefault(r.Data["ScaleDownBehavior"], "TERMINATE_AT_TASK_COMPLETION"),
-		"ServiceRole":             r.Data["ServiceRole"],
-		"StepConcurrencyLevel":    orDefault(r.Data["StepConcurrencyLevel"], 1.0),
+		"Status":                   map[string]any{"State": state, "StateChangeReason": reason, "Timeline": tl},
+		"AutoTerminate":            r.Data["_keep"] != true,
+		"TerminationProtected":     r.Data["TerminationProtected"] == true,
+		"VisibleToAllUsers":        r.Data["VisibleToAllUsers"] != false,
+		"UnhealthyNodeReplacement": r.Data["UnhealthyNodeReplacement"] == true,
+		"Applications":             orEmpty(asList(r.Data["Applications"])),
+		"Configurations":           emrConfsOut(asList(r.Data["Configurations"])),
+		"Tags":                     []any{},
+		"InstanceCollectionType":   "INSTANCE_GROUP",
+		"NormalizedInstanceHours":  0.0,
+		"KerberosAttributes":       orDefault(r.Data["KerberosAttributes"], map[string]any{}),
+		"PlacementGroups":          orEmpty(asList(r.Data["PlacementGroups"])),
+		"SessionEnabled":           false,
+		"StepExecutionMode":        orDefault(r.Data["StepExecutionMode"], "STANDARD"),
+		"SystemLogUploadDisabled":  r.Data["SystemLogUploadDisabled"] == true,
+		"ScaleDownBehavior":        orDefault(r.Data["ScaleDownBehavior"], "TERMINATE_AT_TASK_COMPLETION"),
+		"ServiceRole":              r.Data["ServiceRole"],
+		"StepConcurrencyLevel":     orDefault(r.Data["StepConcurrencyLevel"], 1.0),
 		"Ec2InstanceAttributes": map[string]any{"Ec2KeyName": inst["Ec2KeyName"], "Ec2SubnetId": inst["Ec2SubnetId"], "IamInstanceProfile": r.Data["JobFlowRole"],
-			"EmrManagedMasterSecurityGroup": inst["EmrManagedMasterSecurityGroup"], "EmrManagedSlaveSecurityGroup": inst["EmrManagedSlaveSecurityGroup"]},
+			"EmrManagedMasterSecurityGroup": inst["EmrManagedMasterSecurityGroup"], "EmrManagedSlaveSecurityGroup": inst["EmrManagedSlaveSecurityGroup"],
+			"ServiceAccessSecurityGroup": inst["ServiceAccessSecurityGroup"], "AdditionalMasterSecurityGroups": inst["AdditionalMasterSecurityGroups"],
+			"AdditionalSlaveSecurityGroups": inst["AdditionalSlaveSecurityGroups"],
+			"RequestedEc2AvailabilityZones": emrZones(inst), "RequestedEc2SubnetIds": emrSubnets(inst)},
+	}
+	if len(asList(r.Data["_fleets"])) > 0 {
+		out["InstanceCollectionType"] = "INSTANCE_FLEET"
+	}
+	for _, k := range []string{"CustomAmiId", "EbsRootVolumeSize", "RepoUpgradeOnBoot", "OSReleaseLabel", "SecurityConfiguration", "AutoScalingRole", "LogEncryptionKmsKeyId"} {
+		if v, ok := r.Data[k]; ok {
+			out[k] = v
+		}
 	}
 	if state != "STARTING" {
 		out["MasterPublicDnsName"] = "ec2-" + strings.ToLower(r.ID[2:]) + ".compute.localhost"
@@ -351,33 +336,54 @@ func emrClusterOut(r *Resource) map[string]any {
 			delete(out, k)
 		}
 	}
+	for k, v := range out["Ec2InstanceAttributes"].(map[string]any) {
+		if v == nil {
+			delete(out["Ec2InstanceAttributes"].(map[string]any), k)
+		}
+	}
 	return out
 }
 
-// emrGroups are the cluster's instance groups, from its instance groups or its master and core settings.
-func emrGroups(r *Resource) []any {
-	inst := emrInstances(r)
-	var groups []map[string]any
-	for _, g := range asList(inst["InstanceGroups"]) {
-		groups = append(groups, g.(map[string]any))
-	}
-	if len(groups) == 0 && str(inst["MasterInstanceType"]) != "" {
-		groups = append(groups, map[string]any{"Name": "Master", "InstanceRole": "MASTER", "InstanceType": inst["MasterInstanceType"], "InstanceCount": 1.0})
-		if n, _ := inst["InstanceCount"].(float64); n > 1 {
-			groups = append(groups, map[string]any{"Name": "Core", "InstanceRole": "CORE", "InstanceType": orDefault(inst["SlaveInstanceType"], inst["MasterInstanceType"]), "InstanceCount": n - 1})
+func emrZones(inst map[string]any) []any {
+	if p := mapOf(inst["Placement"]); p != nil {
+		if zs := asList(p["AvailabilityZones"]); zs != nil {
+			return zs
 		}
 	}
-	state, _, _ := emrState(r)
-	gs := map[string]string{"STARTING": "PROVISIONING", "WAITING": "RUNNING", "RUNNING": "RUNNING", "TERMINATING": "TERMINATING", "TERMINATED": "TERMINATED"}[state]
-	var out []any
-	for i, g := range groups {
-		n, _ := g["InstanceCount"].(float64)
-		running := n
-		if gs != "RUNNING" {
-			running = 0
+	return []any{}
+}
+
+func emrSubnets(inst map[string]any) []any {
+	if l := asList(inst["Ec2SubnetIds"]); l != nil {
+		return l
+	}
+	if s := str(inst["Ec2SubnetId"]); s != "" {
+		return []any{s}
+	}
+	return []any{}
+}
+
+var emrStepStates = []string{"PENDING", "CANCEL_PENDING", "RUNNING", "COMPLETED", "CANCELLED", "FAILED", "INTERRUPTED"}
+
+// emrConfsOut gives every configuration (and nested one) a Properties map, as EMR describes them.
+func emrConfsOut(l []any) []any {
+	out := []any{}
+	for _, x := range l {
+		m := mapOf(x)
+		if m == nil {
+			continue
 		}
-		out = append(out, map[string]any{"Id": fmt.Sprintf("ig-%s%d", r.ID[2:11], i), "Name": g["Name"], "Market": orDefault(g["Market"], "ON_DEMAND"), "InstanceGroupType": g["InstanceRole"],
-			"InstanceType": g["InstanceType"], "RequestedInstanceCount": n, "RunningInstanceCount": running, "Status": map[string]any{"State": gs}})
+		cp := map[string]any{}
+		for k, v := range m {
+			cp[k] = v
+		}
+		if mapOf(cp["Properties"]) == nil {
+			cp["Properties"] = map[string]any{}
+		}
+		if n := asList(cp["Configurations"]); len(n) > 0 {
+			cp["Configurations"] = emrConfsOut(n)
+		}
+		out = append(out, cp)
 	}
 	return out
 }

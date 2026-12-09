@@ -6,8 +6,10 @@ package transfer
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -55,7 +57,8 @@ type Server struct {
 
 // New makes a server; Listen starts it.
 func New(h *core.Hub, lookup func(user string) *Account) (*Server, error) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	// An RSA host key, as a Transfer server's own (its ListHostKeys type is ssh-rsa).
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +73,16 @@ func New(h *core.Hub, lookup func(user string) *Account) (*Server, error) {
 }
 
 // Fingerprint is the host key fingerprint, as DescribeServer shows it.
-func (s *Server) Fingerprint() string { return ssh.FingerprintSHA256(s.key.PublicKey()) }
+func (s *Server) Fingerprint() string { return Fingerprint(s.key.PublicKey()) }
+
+// KeyType is the SSH name of the host key ("ssh-rsa").
+func (s *Server) KeyType() string { return s.key.PublicKey().Type() }
+
+// Fingerprint is the SHA256 fingerprint of a key as AWS writes it: standard base64, with its padding.
+func Fingerprint(k ssh.PublicKey) string {
+	sum := sha256.Sum256(k.Marshal())
+	return "SHA256:" + base64.StdEncoding.EncodeToString(sum[:])
+}
 
 // Listen serves on addr (a port of 0 takes a free one) and returns the address.
 func (s *Server) Listen(addr string) (string, error) {

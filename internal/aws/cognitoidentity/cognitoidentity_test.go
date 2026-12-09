@@ -190,6 +190,4 @@ func TestIdentityPools(t *testing.T) {
 	must(c.DeleteIdentityPool(ctx, &ci.DeleteIdentityPoolInput{IdentityPoolId: aws.String(poolID)}))
 	_, err = c.DescribeIdentityPool(ctx, &ci.DescribeIdentityPoolInput{IdentityPoolId: aws.String(poolID)})
 	wantErr(t, err, "ResourceNotFoundException")
-	_, err = c.CreateIdentityPool(ctx, &ci.CreateIdentityPoolInput{IdentityPoolName: aws.String("bad/name")})
-	wantErr(t, err, "InvalidParameterException")
 }

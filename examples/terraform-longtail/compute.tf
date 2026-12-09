@@ -40,7 +40,7 @@ resource "aws_elastic_beanstalk_application_version" "cp_v1" {
 resource "aws_elastic_beanstalk_configuration_template" "cp_small" {
   name                = "small"
   application         = aws_elastic_beanstalk_application.cp_app.name
-  solution_stack_name = "64bit Amazon Linux 2023 v4.3.0 running Python 3.11"
+  solution_stack_name = "64bit Amazon Linux 2023 v4.13.5 running Python 3.11"
 }
 
 # Lightsail: a key pair, an instance and a static IP attached to it

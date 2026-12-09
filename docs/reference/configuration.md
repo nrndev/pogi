@@ -230,7 +230,7 @@ S3 bucket CORS, API Gateway and Lambda URLs still shape their responses, but onl
 
 ### `*.localhost` names
 
-With `hostname: aws.localhost`, S3 answers `<bucket>.aws.localhost`. `<api>.execute-api.localhost` and `<url-id>.lambda-url.localhost` reach API Gateway and Lambda URLs. `pogi env --hostname aws.localhost` prints matching variables, and `pogi doctor` says whether such names resolve on your machine.
+With `hostname: aws.localhost`, S3 answers `<bucket>.aws.localhost`. `<api>.execute-api.localhost` and `<url-id>.lambda-url.localhost` reach API Gateway and Lambda URLs. The regional domain name of an API Gateway custom domain is also an `execute-api.localhost` name (`d-<id>.execute-api.localhost`), and it serves the domain's base path mappings. `pogi env --hostname aws.localhost` prints matching variables, and `pogi doctor` says whether such names resolve on your machine.
 
 ### Partitions
 
@@ -256,7 +256,7 @@ Pick how functions run with `--lambda auto|native|docker` (`lambda.executor` in 
 
 - **Native** runs Python and Node.js on your machine, or your own `bootstrap` binary for custom runtimes. pogi speaks the Lambda Runtime API (the calls a function uses to fetch events) to a small bootstrap.
 - **Docker** uses the AWS base images. It is used when native is not possible, and always for container image functions (`PackageType: Image`, with `ImageConfig` overrides).
-- **Docker engine.** Any engine with the Docker API works: Docker, Podman, Colima or OrbStack, on its usual socket or through `DOCKER_HOST`. On Linux without Docker Desktop, function containers use the host network, because a bridge cannot reach a pogi that listens on `127.0.0.1`.
+- **Docker engine.** Any engine with the Docker API works: Docker, Podman, Colima or OrbStack, on its usual socket or through `DOCKER_HOST`. On Linux without Docker Desktop, function containers use the host network, because a bridge cannot reach a pogi that listens on `127.0.0.1`. See [A container behaves differently on Linux](../how-to/troubleshoot.md#a-container-behaves-differently-on-linux) for what that changes.
 - **What a function gets.** Session credentials for its execution role, and `AWS_ENDPOINT_URL` pointing back at pogi. Its logs go to CloudWatch Logs.
 - **Hot reload.** Create the function with the S3 bucket `hot-reload` and an absolute directory as the key. pogi runs the code in that directory.
 - **Concurrency.** Each concurrent invocation gets its own environment. Up to `lambda.warmPool` (4) idle environments per function stay warm for 10 minutes, and provisioned concurrency keeps its environments started. Reserved concurrency and the account limit of 1000 concurrent executions throttle synchronous invokes with a `429`. Async events and event source mappings wait for capacity instead.

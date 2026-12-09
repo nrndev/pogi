@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/redshift"
@@ -16,6 +17,18 @@ import (
 	"github.com/nrndev/pogi/internal/awstest"
 	"github.com/nrndev/pogi/internal/core"
 )
+
+// settled waits until the cluster is no longer creating or modifying.
+func settled(c *redshift.Client, id string) {
+	for range 40 {
+		out := must(c.DescribeClusters(context.Background(), &redshift.DescribeClustersInput{ClusterIdentifier: aws.String(id)}))
+		if st := aws.ToString(out.Clusters[0].ClusterStatus); st != "creating" && st != "modifying" {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	panic("cluster never settled: " + id)
+}
 
 func must[T any](v T, err error) T {
 	if err != nil {
@@ -46,19 +59,24 @@ func TestClustersWithoutDocker(t *testing.T) {
 			{ParameterName: aws.String("query_group"), ParameterValue: aws.String("etl")}}}))
 	must(c.CreateClusterSubnetGroup(ctx, &redshift.CreateClusterSubnetGroupInput{ClusterSubnetGroupName: aws.String("private"),
 		Description: aws.String("private"), SubnetIds: []string{"subnet-1", "subnet-2"}}))
-	must(c.CreateClusterSecurityGroup(ctx, &redshift.CreateClusterSecurityGroupInput{ClusterSecurityGroupName: aws.String("legacy"), Description: aws.String("legacy")}))
+	_, err := c.CreateClusterSecurityGroup(ctx, &redshift.CreateClusterSecurityGroupInput{ClusterSecurityGroupName: aws.String("legacy"), Description: aws.String("legacy")})
+	fails(t, err, "InvalidParameterValue") // AWS has discontinued cluster security groups
 
-	create := &redshift.CreateClusterInput{ClusterIdentifier: aws.String("Analytics"), NodeType: aws.String("ra3.xlplus"), NumberOfNodes: aws.Int32(2),
+	create := &redshift.CreateClusterInput{ClusterIdentifier: aws.String("analytics"), NodeType: aws.String("ra3.xlplus"), NumberOfNodes: aws.Int32(2),
 		MasterUsername: aws.String("awsuser"), MasterUserPassword: aws.String("Secret123"), ClusterParameterGroupName: aws.String("strict"),
-		ClusterSubnetGroupName: aws.String("private"), ClusterSecurityGroups: []string{"legacy"}, VpcSecurityGroupIds: []string{"sg-1"},
+		ClusterSubnetGroupName: aws.String("private"), VpcSecurityGroupIds: []string{"sg-1"},
 		IamRoles: []string{"arn:aws:iam::000000000000:role/copy"}, Tags: []types.Tag{{Key: aws.String("env"), Value: aws.String("dev")}}}
-	cl := must(c.CreateCluster(ctx, create)).Cluster
+	if made := must(c.CreateCluster(ctx, create)).Cluster; *made.ClusterStatus != "creating" || *made.ClusterAvailabilityStatus != "Modifying" || made.Endpoint != nil {
+		t.Fatalf("create answered %+v", made)
+	}
+	settled(c, "analytics")
+	cl := must(c.DescribeClusters(ctx, &redshift.DescribeClustersInput{ClusterIdentifier: aws.String("analytics")})).Clusters[0]
 	if *cl.ClusterIdentifier != "analytics" || *cl.ClusterStatus != "available" || *cl.ClusterAvailabilityStatus != "Available" || *cl.Endpoint.Address != "localhost" || *cl.Endpoint.Port != 5439 ||
 		*cl.DBName != "dev" || *cl.NumberOfNodes != 2 || len(cl.ClusterNodes) != 3 || *cl.ClusterNodes[0].NodeRole != "LEADER" ||
 		*cl.ClusterParameterGroups[0].ParameterGroupName != "strict" || *cl.ClusterSubnetGroupName != "private" ||
-		*cl.ClusterSecurityGroups[0].ClusterSecurityGroupName != "legacy" || *cl.VpcSecurityGroups[0].VpcSecurityGroupId != "sg-1" ||
+		*cl.VpcSecurityGroups[0].VpcSecurityGroupId != "sg-1" ||
 		*cl.IamRoles[0].ApplyStatus != "in-sync" || *cl.Tags[0].Key != "env" || *cl.ClusterVersion != "1.0" || *cl.ManualSnapshotRetentionPeriod != -1 ||
-		*cl.AvailabilityZoneRelocationStatus != "disabled" || !strings.HasPrefix(*cl.ClusterNamespaceArn, "arn:aws:redshift:us-east-1:000000000000:namespace:") {
+		*cl.AvailabilityZoneRelocationStatus != "enabled" || !strings.HasPrefix(*cl.ClusterNamespaceArn, "arn:aws:redshift:us-east-1:000000000000:namespace:") {
 		t.Fatalf("created %+v", cl)
 	}
 	if v := svc.Inspect("Clusters", "analytics").(*redshiftsvc.Cluster); v.Pogi.Note != rds.NoDocker || v.Pogi.Password != "Secret123" {
@@ -68,7 +86,7 @@ func TestClustersWithoutDocker(t *testing.T) {
 		t.Fatalf("db %+v", db)
 	}
 
-	_, err := c.CreateCluster(ctx, create)
+	_, err = c.CreateCluster(ctx, create)
 	fails(t, err, "ClusterAlreadyExists")
 	_, err = c.DescribeClusters(ctx, &redshift.DescribeClustersInput{ClusterIdentifier: aws.String("nope")})
 	fails(t, err, "ClusterNotFound")
@@ -85,18 +103,19 @@ func TestClustersWithoutDocker(t *testing.T) {
 	bad.ClusterParameterGroupName, bad.ClusterType = nil, aws.String("multi-node")
 	bad.NumberOfNodes = aws.Int32(1)
 	_, err = c.CreateCluster(ctx, &bad)
-	fails(t, err, "InvalidParameterCombination")
+	fails(t, err, "InvalidParameterValue")
 
 	// the other cluster takes the defaults
 	single := must(c.CreateCluster(ctx, &redshift.CreateClusterInput{ClusterIdentifier: aws.String("single"), NodeType: aws.String("dc2.large"),
 		MasterUsername: aws.String("admin"), MasterUserPassword: aws.String("Secret123"), DBName: aws.String("sales")})).Cluster
-	if len(single.ClusterNodes) != 1 || *single.ClusterNodes[0].NodeRole != "SHARED" || *single.ClusterParameterGroups[0].ParameterGroupName != "default.redshift-1.0" {
+	if len(single.ClusterNodes) != 1 || *single.ClusterNodes[0].NodeRole != "SHARED" || *single.ClusterParameterGroups[0].ParameterGroupName != "default.redshift-2.0" {
 		t.Fatalf("single %+v", single)
 	}
 	list := must(c.DescribeClusters(ctx, &redshift.DescribeClustersInput{})).Clusters
 	if len(list) != 2 || *list[0].ClusterIdentifier != "analytics" || *list[1].ClusterIdentifier != "single" {
 		t.Fatalf("clusters %+v", list)
 	}
+	settled(c, "single")
 	var in struct {
 		Clusters []struct{ ClusterIdentifier, ClusterStatus string }
 	} // pogi's own in-process calls speak JSON
@@ -113,6 +132,7 @@ func TestClustersWithoutDocker(t *testing.T) {
 	if v := svc.Inspect("Clusters", "analytics").(*redshiftsvc.Cluster); v.Pogi.Password != "Changed123" {
 		t.Fatalf("password %q", v.Pogi.Password)
 	}
+	settled(c, "analytics")
 	if r := must(c.ResizeCluster(ctx, &redshift.ResizeClusterInput{ClusterIdentifier: aws.String("analytics"), NumberOfNodes: aws.Int32(4)})).Cluster; *r.NumberOfNodes != 4 || len(r.ClusterNodes) != 5 {
 		t.Fatalf("resize %+v", r)
 	}
@@ -172,15 +192,15 @@ func TestClustersWithoutDocker(t *testing.T) {
 	}
 	must(c.ResetClusterParameterGroup(ctx, &redshift.ResetClusterParameterGroupInput{ParameterGroupName: aws.String("strict"),
 		Parameters: []types.Parameter{{ParameterName: aws.String("query_group")}}}))
-	if ps := must(c.DescribeClusterParameters(ctx, &redshift.DescribeClusterParametersInput{ParameterGroupName: aws.String("strict")})).Parameters; len(ps) != 1 {
+	if ps := must(c.DescribeClusterParameters(ctx, &redshift.DescribeClusterParametersInput{ParameterGroupName: aws.String("strict"), Source: aws.String("user")})).Parameters; len(ps) != 1 {
 		t.Fatalf("after reset %+v", ps)
 	}
 	pgs := must(c.DescribeClusterParameterGroups(ctx, &redshift.DescribeClusterParameterGroupsInput{})).ParameterGroups
-	if len(pgs) != 2 || *pgs[0].ParameterGroupName != "default.redshift-1.0" || *pgs[1].Tags[0].Value != "data" {
+	if len(pgs) != 3 || *pgs[0].ParameterGroupName != "default.redshift-1.0" || *pgs[2].Tags[0].Value != "data" {
 		t.Fatalf("parameter groups %+v", pgs)
 	}
 	_, err = c.ModifyClusterParameterGroup(ctx, &redshift.ModifyClusterParameterGroupInput{ParameterGroupName: aws.String("default.redshift-1.0"),
-		Parameters: []types.Parameter{{ParameterName: aws.String("x"), ParameterValue: aws.String("y")}}})
+		Parameters: []types.Parameter{{ParameterName: aws.String("query_group"), ParameterValue: aws.String("y")}}})
 	fails(t, err, "InvalidClusterParameterGroupState")
 	_, err = c.DeleteClusterParameterGroup(ctx, &redshift.DeleteClusterParameterGroupInput{ParameterGroupName: aws.String("strict")})
 	fails(t, err, "InvalidClusterParameterGroupState")
@@ -190,7 +210,7 @@ func TestClustersWithoutDocker(t *testing.T) {
 
 	// subnet and security groups
 	sgs := must(c.DescribeClusterSubnetGroups(ctx, &redshift.DescribeClusterSubnetGroupsInput{})).ClusterSubnetGroups
-	if len(sgs) != 1 || len(sgs[0].Subnets) != 2 || *sgs[0].Subnets[1].SubnetAvailabilityZone.Name != "us-east-1b" {
+	if len(sgs) != 2 || *sgs[0].ClusterSubnetGroupName != "default" || len(sgs[1].Subnets) != 2 || *sgs[1].Subnets[1].SubnetAvailabilityZone.Name != "us-east-1b" {
 		t.Fatalf("subnet groups %+v", sgs)
 	}
 	must(c.ModifyClusterSubnetGroup(ctx, &redshift.ModifyClusterSubnetGroupInput{ClusterSubnetGroupName: aws.String("private"), SubnetIds: []string{"subnet-3"}}))
@@ -198,18 +218,13 @@ func TestClustersWithoutDocker(t *testing.T) {
 	fails(t, err, "InvalidClusterSubnetGroupStateFault")
 	_, err = c.DescribeClusterSubnetGroups(ctx, &redshift.DescribeClusterSubnetGroupsInput{ClusterSubnetGroupName: aws.String("nope")})
 	fails(t, err, "ClusterSubnetGroupNotFoundFault")
-	if g := must(c.DescribeClusterSecurityGroups(ctx, &redshift.DescribeClusterSecurityGroupsInput{})).ClusterSecurityGroups; len(g) != 1 || *g[0].Description != "legacy" {
-		t.Fatalf("security groups %+v", g)
-	}
-	_, err = c.DeleteClusterSecurityGroup(ctx, &redshift.DeleteClusterSecurityGroupInput{ClusterSecurityGroupName: aws.String("legacy")})
-	fails(t, err, "InvalidClusterSecurityGroupState")
 
 	// tags
 	arn := "arn:aws:redshift:us-east-1:000000000000:cluster:analytics"
 	must(c.CreateTags(ctx, &redshift.CreateTagsInput{ResourceName: aws.String(arn), Tags: []types.Tag{{Key: aws.String("owner"), Value: aws.String("me")}}}))
 	must(c.DeleteTags(ctx, &redshift.DeleteTagsInput{ResourceName: aws.String(arn), TagKeys: []string{"env"}}))
 	tags := must(c.DescribeTags(ctx, &redshift.DescribeTagsInput{ResourceType: aws.String("cluster")})).TaggedResources
-	if len(tags) != 1 || *tags[0].ResourceName != arn || *tags[0].Tag.Key != "owner" || *tags[0].ResourceType != "Cluster" {
+	if len(tags) != 1 || *tags[0].ResourceName != arn || *tags[0].Tag.Key != "owner" || *tags[0].ResourceType != "cluster" {
 		t.Fatalf("tags %+v", tags)
 	}
 	if all := must(c.DescribeTags(ctx, &redshift.DescribeTagsInput{})).TaggedResources; len(all) != 2 {
@@ -220,7 +235,7 @@ func TestClustersWithoutDocker(t *testing.T) {
 
 	// snapshots, and deleting
 	sn := must(c.CreateClusterSnapshot(ctx, &redshift.CreateClusterSnapshotInput{ClusterIdentifier: aws.String("analytics"), SnapshotIdentifier: aws.String("before")})).Snapshot
-	if *sn.Status != "available" || *sn.SnapshotType != "manual" || *sn.SnapshotArn != "arn:aws:redshift:us-east-1:000000000000:snapshot:analytics/before" {
+	if *sn.Status != "creating" || *sn.SnapshotType != "manual" || *sn.SnapshotArn != "arn:aws:redshift:us-east-1:000000000000:snapshot:analytics/before" {
 		t.Fatalf("snapshot %+v", sn)
 	}
 	_, err = c.CreateClusterSnapshot(ctx, &redshift.CreateClusterSnapshotInput{ClusterIdentifier: aws.String("analytics"), SnapshotIdentifier: aws.String("before")})
@@ -242,7 +257,6 @@ func TestClustersWithoutDocker(t *testing.T) {
 	fails(t, err, "ClusterSnapshotNotFound")
 	must(c.DeleteClusterParameterGroup(ctx, &redshift.DeleteClusterParameterGroupInput{ParameterGroupName: aws.String("strict")}))
 	must(c.DeleteClusterSubnetGroup(ctx, &redshift.DeleteClusterSubnetGroupInput{ClusterSubnetGroupName: aws.String("private")}))
-	must(c.DeleteClusterSecurityGroup(ctx, &redshift.DeleteClusterSecurityGroupInput{ClusterSecurityGroupName: aws.String("legacy")}))
 
 	// state survives a save and load
 	b := must(svc.Save())
@@ -262,6 +276,7 @@ func TestSnapshotCopyAndSchedules(t *testing.T) {
 	c, ctx := redshift.NewFromConfig(awstest.Config(t, url)), context.Background()
 	must(c.CreateCluster(ctx, &redshift.CreateClusterInput{ClusterIdentifier: aws.String("c1"), NodeType: aws.String("dc2.large"),
 		MasterUsername: aws.String("admin"), MasterUserPassword: aws.String("Secret123")}))
+	settled(c, "c1")
 	id := aws.String("c1")
 
 	_, err := c.DisableSnapshotCopy(ctx, &redshift.DisableSnapshotCopyInput{ClusterIdentifier: id})
@@ -288,21 +303,22 @@ func TestSnapshotCopyAndSchedules(t *testing.T) {
 		t.Fatalf("schedule = %+v", cr)
 	}
 	_, err = c.CreateSnapshotSchedule(ctx, &redshift.CreateSnapshotScheduleInput{ScheduleIdentifier: sched, ScheduleDefinitions: []string{"rate(1 hour)"}})
-	fails(t, err, "SnapshotScheduleAlreadyExistsFault")
+	fails(t, err, "SnapshotScheduleAlreadyExists")
 	_, err = c.CreateSnapshotSchedule(ctx, &redshift.CreateSnapshotScheduleInput{ScheduleIdentifier: aws.String("bad"), ScheduleDefinitions: []string{"every day"}})
-	fails(t, err, "InvalidScheduleFault")
+	fails(t, err, "InvalidSchedule")
 	must(c.ModifyClusterSnapshotSchedule(ctx, &redshift.ModifyClusterSnapshotScheduleInput{ClusterIdentifier: id, ScheduleIdentifier: sched}))
 	l := must(c.DescribeSnapshotSchedules(ctx, &redshift.DescribeSnapshotSchedulesInput{ClusterIdentifier: id})).SnapshotSchedules
 	if len(l) != 1 || *l[0].AssociatedClusterCount != 1 || *l[0].AssociatedClusters[0].ClusterIdentifier != "c1" {
 		t.Fatalf("schedules of the cluster = %+v", l)
 	}
 	_, err = c.DeleteSnapshotSchedule(ctx, &redshift.DeleteSnapshotScheduleInput{ScheduleIdentifier: sched})
-	fails(t, err, "SnapshotScheduleActiveFault")
+	fails(t, err, "InvalidClusterSnapshotScheduleState")
 	must(c.ModifySnapshotSchedule(ctx, &redshift.ModifySnapshotScheduleInput{ScheduleIdentifier: sched, ScheduleDefinitions: []string{"rate(6 hours)"}}))
 	must(c.ModifyClusterSnapshotSchedule(ctx, &redshift.ModifyClusterSnapshotScheduleInput{ClusterIdentifier: id, DisassociateSchedule: aws.Bool(true)}))
 	must(c.DeleteSnapshotSchedule(ctx, &redshift.DeleteSnapshotScheduleInput{ScheduleIdentifier: sched}))
-	_, err = c.DescribeSnapshotSchedules(ctx, &redshift.DescribeSnapshotSchedulesInput{ScheduleIdentifier: sched})
-	fails(t, err, "SnapshotScheduleNotFoundFault")
+	if l := must(c.DescribeSnapshotSchedules(ctx, &redshift.DescribeSnapshotSchedulesInput{ScheduleIdentifier: sched})).SnapshotSchedules; len(l) != 0 {
+		t.Fatalf("deleted schedule listed: %+v", l)
+	}
 
 	must(c.CreateSnapshotCopyGrant(ctx, &redshift.CreateSnapshotCopyGrantInput{SnapshotCopyGrantName: aws.String("g1"), KmsKeyId: aws.String("alias/k")}))
 	if g := must(c.DescribeSnapshotCopyGrants(ctx, &redshift.DescribeSnapshotCopyGrantsInput{})).SnapshotCopyGrants; len(g) != 1 || *g[0].KmsKeyId != "alias/k" {
@@ -318,11 +334,49 @@ func TestSnapshotCopyAndSchedules(t *testing.T) {
 	}
 	must(c.CreateCluster(ctx, &redshift.CreateClusterInput{ClusterIdentifier: aws.String("c2"), NodeType: aws.String("dc2.large"),
 		MasterUsername: aws.String("admin"), MasterUserPassword: aws.String("Secret123")}))
-	n := 0
-	for pages := redshift.NewDescribeClustersPaginator(c, &redshift.DescribeClustersInput{MaxRecords: aws.Int32(1)}); pages.HasMorePages(); {
-		n += len(must(pages.NextPage(ctx)).Clusters)
+	if n := len(must(c.DescribeClusters(ctx, &redshift.DescribeClustersInput{MaxRecords: aws.Int32(20)})).Clusters); n != 2 {
+		t.Fatalf("clusters = %d", n)
 	}
-	if n != 2 {
-		t.Fatalf("clusters over pages = %d", n)
+	_, err = c.DescribeClusters(ctx, &redshift.DescribeClustersInput{MaxRecords: aws.Int32(1)})
+	fails(t, err, "InvalidParameterValue")
+}
+
+func TestSnapshotOpsAndExtras(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///nonexistent")
+	_, url := core.ServeTest(t, func(h *core.Hub) core.Service { return redshiftsvc.New(h) })
+	c, ctx := redshift.NewFromConfig(awstest.Config(t, url)), context.Background()
+	must(c.CreateCluster(ctx, &redshift.CreateClusterInput{ClusterIdentifier: aws.String("c1"), NodeType: aws.String("dc2.large"),
+		MasterUsername: aws.String("admin"), MasterUserPassword: aws.String("Secret123")}))
+	settled(c, "c1")
+	must(c.CreateClusterSnapshot(ctx, &redshift.CreateClusterSnapshotInput{ClusterIdentifier: aws.String("c1"), SnapshotIdentifier: aws.String("s1")}))
+
+	sn := must(c.AuthorizeSnapshotAccess(ctx, &redshift.AuthorizeSnapshotAccessInput{SnapshotIdentifier: aws.String("s1"), AccountWithRestoreAccess: aws.String("123456789012")})).Snapshot
+	if len(sn.AccountsWithRestoreAccess) != 1 {
+		t.Fatalf("access = %+v", sn.AccountsWithRestoreAccess)
 	}
+	_, err := c.AuthorizeSnapshotAccess(ctx, &redshift.AuthorizeSnapshotAccessInput{SnapshotIdentifier: aws.String("s1"), AccountWithRestoreAccess: aws.String("123456789012")})
+	fails(t, err, "AuthorizationAlreadyExists")
+	must(c.RevokeSnapshotAccess(ctx, &redshift.RevokeSnapshotAccessInput{SnapshotIdentifier: aws.String("s1"), AccountWithRestoreAccess: aws.String("123456789012")}))
+
+	_, err = c.CopyClusterSnapshot(ctx, &redshift.CopyClusterSnapshotInput{SourceSnapshotIdentifier: aws.String("s1"), TargetSnapshotIdentifier: aws.String("s2")})
+	fails(t, err, "InvalidParameterValue") // only automated snapshots can be copied
+	_, err = c.CopyClusterSnapshot(ctx, &redshift.CopyClusterSnapshotInput{SourceSnapshotIdentifier: aws.String("nope"), TargetSnapshotIdentifier: aws.String("s3")})
+	fails(t, err, "ClusterSnapshotNotFound")
+	must(c.RestoreFromClusterSnapshot(ctx, &redshift.RestoreFromClusterSnapshotInput{ClusterIdentifier: aws.String("c2"), SnapshotIdentifier: aws.String("s1")}))
+
+	b := must(c.BatchDeleteClusterSnapshots(ctx, &redshift.BatchDeleteClusterSnapshotsInput{Identifiers: []types.DeleteClusterSnapshotMessage{
+		{SnapshotIdentifier: aws.String("s1")}, {SnapshotIdentifier: aws.String("gone")}}}))
+	if len(b.Resources) != 1 || len(b.Errors) != 1 || *b.Errors[0].FailureCode != "ClusterSnapshotNotFoundFault" {
+		t.Fatalf("batch = %+v %+v", b.Resources, b.Errors)
+	}
+
+	// A usage limit keeps its state and is gone after the delete.
+	l := must(c.CreateUsageLimit(ctx, &redshift.CreateUsageLimitInput{ClusterIdentifier: aws.String("c1"), FeatureType: types.UsageLimitFeatureTypeConcurrencyScaling,
+		LimitType: types.UsageLimitLimitTypeTime, Amount: aws.Int64(60)}))
+	must(c.DeleteUsageLimit(ctx, &redshift.DeleteUsageLimitInput{UsageLimitId: l.UsageLimitId}))
+	if d := must(c.DescribeUsageLimits(ctx, &redshift.DescribeUsageLimitsInput{})); len(d.UsageLimits) != 0 {
+		t.Fatalf("limits left: %+v", d.UsageLimits)
+	}
+	_, err = c.DeleteUsageLimit(ctx, &redshift.DeleteUsageLimitInput{UsageLimitId: l.UsageLimitId})
+	fails(t, err, "UsageLimitNotFound")
 }

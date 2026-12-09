@@ -393,9 +393,93 @@ func TestParseSchedule(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{"rate(5 minute)", "rate(1 minutes)", "rate(0 minutes)", "rate(2 weeks)", "cron(0 12 * * * *)",
-		"cron(0 12 ? * ? *)", "cron(0 12 1W * ? *)", "cron(0 12 ? * 2#1 *)", "cron(60 * * * ? *)", "cron(0 12 * *)", "at(2026-10-12)", "every(5 minutes)"} {
+		"cron(0 12 ? * ? *)", "cron(0 12 ? * 2#9 *)", "cron(60 * * * ? *)", "cron(0 12 * *)", "at(2026-10-12)", "every(5 minutes)"} {
 		if _, err := events.ParseSchedule(bad); err == nil {
 			t.Errorf("%s should not parse", bad)
 		}
+	}
+}
+
+// PutTargets refuses what AWS refuses before it stores anything: the whole batch is rejected.
+func TestPutTargetsRefusals(t *testing.T) {
+	e := setup(t)
+	_, qarn := e.queue("tq")
+	must(e.eb.PutRule(ctx, &eventbridge.PutRuleInput{Name: aws.String("r"), EventPattern: aws.String(`{"source":["x"]}`)}))
+	put := func(ts ...types.Target) error {
+		_, err := e.eb.PutTargets(ctx, &eventbridge.PutTargetsInput{Rule: aws.String("r"), Targets: ts})
+		return err
+	}
+	ok := types.Target{Id: aws.String("ok"), Arn: aws.String(qarn)}
+	for name, c := range map[string]struct {
+		targets []types.Target
+		want    string
+	}{
+		"duplicate id":      {[]types.Target{ok, ok}, "More than one target with Id 'ok' is provided."},
+		"bad arn":           {[]types.Target{ok, {Id: aws.String("b"), Arn: aws.String("nope")}}, "Parameter nope is not valid. Reason: Provided Arn is not in correct format."},
+		"ecs params on sqs": {[]types.Target{{Id: aws.String("b"), Arn: aws.String(qarn), EcsParameters: &types.EcsParameters{TaskDefinitionArn: aws.String("arn:aws:ecs:us-east-1:000000000000:task-definition/t:1")}}}, "Parameter(s) EcsParameters not supported for target: b."},
+		"role needed":       {[]types.Target{{Id: aws.String("b"), Arn: aws.String("arn:aws:states:us-east-1:000000000000:stateMachine:m")}}, "RoleArn is required for target arn:aws:states:us-east-1:000000000000:stateMachine:m."},
+	} {
+		err := put(c.targets...)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want %q", name, err, c.want)
+		}
+	}
+	if got := must(e.eb.ListTargetsByRule(ctx, &eventbridge.ListTargetsByRuleInput{Rule: aws.String("r")})); len(got.Targets) != 0 {
+		t.Errorf("a refused batch stored %d targets", len(got.Targets))
+	}
+	// A rule holds five targets.
+	for i := range 5 {
+		must(e.eb.PutTargets(ctx, &eventbridge.PutTargetsInput{Rule: aws.String("r"), Targets: []types.Target{{Id: aws.String(string(rune('a' + i))), Arn: aws.String(qarn)}}}))
+	}
+	if err := put(types.Target{Id: aws.String("z"), Arn: aws.String(qarn)}); err == nil || !strings.Contains(err.Error(), "LimitExceededException") {
+		t.Errorf("sixth target: %v", err)
+	}
+}
+
+func TestPartnerSourcesAndEndpoints(t *testing.T) {
+	e := setup(t)
+	_, err := e.eb.CreatePartnerEventSource(ctx, &eventbridge.CreatePartnerEventSourceInput{Name: aws.String("aws.partner/acme.com/x"), Account: aws.String("000000000000")})
+	if err == nil || !strings.Contains(err.Error(), "not whitelisted for the event source partner namespace aws.partner/acme.com") {
+		t.Errorf("partner source: %v", err)
+	}
+	_, err = e.eb.DescribeEndpoint(ctx, &eventbridge.DescribeEndpointInput{Name: aws.String("nope")})
+	if err == nil || !strings.Contains(err.Error(), "Endpoint nope does not exist in region") {
+		t.Errorf("describe endpoint: %v", err)
+	}
+	if out := must(e.eb.ListEndpoints(ctx, &eventbridge.ListEndpointsInput{})); len(out.Endpoints) != 0 {
+		t.Errorf("endpoints: %v", out.Endpoints)
+	}
+}
+
+func TestCronSpecials(t *testing.T) {
+	from := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for expr, want := range map[string]string{
+		"cron(0 12 L * ? *)":      "2026-01-31 12:00",
+		"cron(0 12 LW * ? *)":     "2026-01-30 12:00", // 31 Jan 2026 is a Saturday
+		"cron(0 12 3W * ? *)":     "2026-01-02 12:00", // 3 Jan is a Saturday, so the Friday
+		"cron(15 10 ? * 6L *)":    "2026-01-30 10:15", // last Friday
+		"cron(0 12 ? * 3#2 *)":    "2026-01-13 12:00", // second Tuesday
+		"cron(0/30 20-2 ? * * *)": "2026-01-01 00:00", // the hour range wraps past midnight
+	} {
+		s, err := events.ParseSchedule(expr)
+		if err != nil {
+			t.Errorf("%s: %v", expr, err)
+			continue
+		}
+		if got := s.Next(from.Add(-time.Minute)).Format("2006-01-02 15:04"); got != want {
+			t.Errorf("%s: next %s, want %s", expr, got, want)
+		}
+	}
+}
+
+func TestForgedTokenAndReservedBusName(t *testing.T) {
+	e := setup(t)
+	_, err := e.eb.ListEventBuses(ctx, &eventbridge.ListEventBusesInput{NextToken: aws.String("not-issued")})
+	if err == nil || !strings.Contains(err.Error(), "Parameter NextToken is not valid.") {
+		t.Errorf("forged token: %v", err)
+	}
+	_, err = e.eb.CreateEventBus(ctx, &eventbridge.CreateEventBusInput{Name: aws.String("aws.mine")})
+	if err == nil || !strings.Contains(err.Error(), "starting with 'aws.' is not valid") {
+		t.Errorf("reserved name: %v", err)
 	}
 }

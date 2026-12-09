@@ -34,7 +34,7 @@ func TestInputLimits(t *testing.T) {
 			_, err := iam.NewFromConfig(cfg).ListUsers(ctx, &iam.ListUsersInput{MaxItems: aws.Int32(0)})
 			return err
 		}},
-		{"lambda (its own code, enum)", "InvalidParameterValueException", "'compatibleRuntime'", "satisfy enum value set", func() error {
+		{"lambda (enum)", "ValidationException", "'compatibleRuntime'", "satisfy enum value set", func() error {
 			_, err := lambda.NewFromConfig(cfg).ListLayers(ctx, &lambda.ListLayersInput{CompatibleRuntime: "bogus9.x"})
 			return err
 		}},

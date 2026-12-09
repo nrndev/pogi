@@ -156,8 +156,8 @@ You'll write two log entries and read back the ones at ERROR or above.
 
 ## Limits
 
-- CloudWatch Logs: Insights does not run `stats` or `parse` yet. Metric filters read JSON fields only, not space-delimited fields such as `$name`.
-- CloudWatch metrics: composite alarms are not evaluated yet.
+- CloudWatch Logs: Insights runs `fields`, `filter`, `filterIndex`, `sort`, `limit`, `dedup`, `display`, `parse`, `stats`, `unnest` and `lookup`. It does not run `pattern`, `anomaly`, SQL or PPL yet. Metric filters read JSON fields only, not space-delimited fields such as `$name`.
+- CloudWatch metrics: log alarms, anomaly-band alarms and PromQL alarms are stored but not evaluated, metric streams are stored but nothing is delivered to Firehose, and `GetMetricWidgetImage` and resource metrics configurations are not implemented.
 - Cloud Logging: log views, links, analytics and log scopes are not supported yet.
 - Azure Monitor is left out.
 

@@ -36,7 +36,7 @@ func TestLambdaCreateFollowsScope(t *testing.T) {
 func TestSQSSendDelayAttributesAndFIFO(t *testing.T) {
 	c := start(t, "sqs")
 	c.ok("/_pogi/new/sqs/CreateQueue", url.Values{"QueueName": {"jobs"}})
-	c.ok("/_pogi/new/sqs/CreateQueue", url.Values{"QueueName": {"jobs.fifo"}, "Attributes.0.key": {"FifoQueue"}, "Attributes.0.value": {"true"}})
+	c.ok("/_pogi/new/sqs/CreateQueue", url.Values{"QueueName": {"jobs.fifo"}, "Attributes.0.k": {"FifoQueue"}, "Attributes.0.v": {"true"}})
 	base := "/_pogi/sqs/" + core.DefaultAccount + "/" + core.DefaultRegion + "/"
 	want(t, c.get(base+"jobs"), `name="delay"`, `name="ak4"`, "Same thing from the CLI", `hx-post="`+base+`jobs/cli"`)
 	wantNot(t, c.get(base+"jobs"), `name="dedup"`)

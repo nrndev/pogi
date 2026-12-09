@@ -75,9 +75,9 @@ func TestClusters(t *testing.T) {
 		t.Fatalf("list %v, %v", l, err)
 	}
 
-	_, err = c.CreateCluster(ctx, &eks.CreateClusterInput{Name: name, RoleArn: cl.RoleArn, ResourcesVpcConfig: &types.VpcConfigRequest{}})
+	_, err = c.CreateCluster(ctx, &eks.CreateClusterInput{Name: name, RoleArn: cl.RoleArn, ResourcesVpcConfig: &types.VpcConfigRequest{SubnetIds: []string{"subnet-1", "subnet-2"}}})
 	wantCode(t, err, "ResourceInUseException")
-	_, err = c.CreateCluster(ctx, &eks.CreateClusterInput{Name: aws.String("old"), Version: aws.String("1.20"), RoleArn: cl.RoleArn, ResourcesVpcConfig: &types.VpcConfigRequest{}})
+	_, err = c.CreateCluster(ctx, &eks.CreateClusterInput{Name: aws.String("old"), Version: aws.String("1.20"), RoleArn: cl.RoleArn, ResourcesVpcConfig: &types.VpcConfigRequest{SubnetIds: []string{"subnet-1", "subnet-2"}}})
 	wantCode(t, err, "InvalidParameterException")
 	_, err = c.DescribeCluster(ctx, &eks.DescribeClusterInput{Name: aws.String("nope")})
 	wantCode(t, err, "ResourceNotFoundException")
@@ -87,12 +87,32 @@ func TestClusters(t *testing.T) {
 	if err != nil || u.Update.Status != types.UpdateStatusInProgress || u.Update.Type != types.UpdateTypeLoggingUpdate {
 		t.Fatalf("update config %+v, %v", u, err)
 	}
-	if du, err := c.DescribeUpdate(ctx, &eks.DescribeUpdateInput{Name: name, UpdateId: u.Update.Id}); err != nil || du.Update.Status != types.UpdateStatusSuccessful {
+	if du, err := c.DescribeUpdate(ctx, &eks.DescribeUpdateInput{Name: name, UpdateId: u.Update.Id}); err != nil || du.Update.Status != types.UpdateStatusInProgress {
 		t.Fatalf("describe update %+v, %v", du, err)
 	}
-	if _, err := c.UpdateClusterVersion(ctx, &eks.UpdateClusterVersionInput{Name: name, Version: aws.String("1.36")}); err != nil {
+	// One update runs at a time.
+	_, err = c.UpdateClusterVersion(ctx, &eks.UpdateClusterVersionInput{Name: name, Version: aws.String("1.36")})
+	wantCode(t, err, "ResourceInUseException")
+	waitUpdate := func(id *string) {
+		t.Helper()
+		for i := 0; i < 100; i++ {
+			if du, err := c.DescribeUpdate(ctx, &eks.DescribeUpdateInput{Name: name, UpdateId: id}); err == nil && du.Update.Status == types.UpdateStatusSuccessful {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("update %s did not end", *id)
+	}
+	waitUpdate(u.Update.Id)
+	uv, err := c.UpdateClusterVersion(ctx, &eks.UpdateClusterVersionInput{Name: name, Version: aws.String("1.36")})
+	if err != nil {
 		t.Fatal(err)
 	}
+	d, _ = c.DescribeCluster(ctx, &eks.DescribeClusterInput{Name: name})
+	if *d.Cluster.Version != "1.35" || d.Cluster.Status != types.ClusterStatusUpdating {
+		t.Fatalf("during the version update %+v", d.Cluster)
+	}
+	waitUpdate(uv.Update.Id)
 	if lu, err := c.ListUpdates(ctx, &eks.ListUpdatesInput{Name: name}); err != nil || len(lu.UpdateIds) != 2 {
 		t.Fatalf("list updates %+v, %v", lu, err)
 	}
@@ -214,7 +234,7 @@ func TestParts(t *testing.T) {
 	}
 	_, err = c.DescribeAccessEntry(ctx, &eks.DescribeAccessEntryInput{ClusterName: name, PrincipalArn: role})
 	wantCode(t, err, "ResourceNotFoundException")
-	if p, err := c.ListAccessPolicies(ctx, &eks.ListAccessPoliciesInput{}); err != nil || len(p.AccessPolicies) != 4 {
+	if p, err := c.ListAccessPolicies(ctx, &eks.ListAccessPoliciesInput{}); err != nil || len(p.AccessPolicies) != 39 {
 		t.Fatalf("access policies %+v, %v", p, err)
 	}
 
@@ -234,6 +254,10 @@ func TestParts(t *testing.T) {
 	if err != nil || a.Addon.Status != types.AddonStatusCreating || *a.Addon.AddonVersion == "" {
 		t.Fatalf("create addon %+v, %v", a, err)
 	}
+	// An add-on cannot be updated while it is CREATING.
+	_, err = c.UpdateAddon(ctx, &eks.UpdateAddonInput{ClusterName: name, AddonName: aws.String("vpc-cni")})
+	wantCode(t, err, "ResourceInUseException")
+	time.Sleep(3300 * time.Millisecond)
 	ua, err := c.UpdateAddon(ctx, &eks.UpdateAddonInput{ClusterName: name, AddonName: aws.String("vpc-cni"), ConfigurationValues: aws.String(`{"env":{}}`)})
 	if err != nil {
 		t.Fatal(err)
@@ -501,15 +525,15 @@ func TestClusterSubnets(t *testing.T) {
 		}
 		return o
 	}
-	subnet := func(v *ec2.CreateVpcOutput, cidr string) string {
-		o, err := e.CreateSubnet(ctx, &ec2.CreateSubnetInput{VpcId: v.Vpc.VpcId, CidrBlock: aws.String(cidr)})
+	subnet := func(v *ec2.CreateVpcOutput, cidr, az string) string {
+		o, err := e.CreateSubnet(ctx, &ec2.CreateSubnetInput{VpcId: v.Vpc.VpcId, CidrBlock: aws.String(cidr), AvailabilityZone: aws.String(az)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return *o.Subnet.SubnetId
 	}
 	v1, v2 := vpc("10.70.0.0/16"), vpc("10.71.0.0/16")
-	a, b, other := subnet(v1, "10.70.1.0/24"), subnet(v1, "10.70.2.0/24"), subnet(v2, "10.71.1.0/24")
+	a, b, other := subnet(v1, "10.70.1.0/24", "us-east-1a"), subnet(v1, "10.70.2.0/24", "us-east-1b"), subnet(v2, "10.71.1.0/24", "us-east-1a")
 	_, err = c.CreateCluster(ctx, &eks.CreateClusterInput{Name: aws.String("mixed"), RoleArn: role, ResourcesVpcConfig: &types.VpcConfigRequest{SubnetIds: []string{a, other}}})
 	wantCode(t, err, "InvalidParameterException")
 	o, err := c.CreateCluster(ctx, &eks.CreateClusterInput{Name: aws.String("good"), RoleArn: role, ResourcesVpcConfig: &types.VpcConfigRequest{SubnetIds: []string{a, b}}})
@@ -518,5 +542,52 @@ func TestClusterSubnets(t *testing.T) {
 	}
 	if got := aws.ToString(o.Cluster.ResourcesVpcConfig.VpcId); got != *v1.Vpc.VpcId {
 		t.Fatalf("vpcId = %q, want %q", got, *v1.Vpc.VpcId)
+	}
+}
+
+// A new certificate authority is distributed, then activated; while it
+// activates it reads ACTIVATING and cannot be deleted, and the old one stops being in use.
+func TestCertificateAuthorities(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///nonexistent")
+	_, _, _, c := start(t)
+	name := aws.String("ca")
+	create(t, c, "ca")
+	list := func() []types.CertificateAuthoritySummary {
+		out, err := c.ListCertificateAuthorities(ctx, &eks.ListCertificateAuthoritiesInput{ClusterName: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.CertificateAuthorities
+	}
+	if cas := list(); len(cas) != 1 || cas[0].SigningStatus != types.CertificateAuthoritySigningStatusInUse {
+		t.Fatalf("first CA %+v", cas)
+	}
+	made, err := c.CreateCertificateAuthority(ctx, &eks.CreateCertificateAuthorityInput{ClusterName: name})
+	if err != nil || made.CertificateAuthority.DistributionStatus != types.CertificateAuthorityDistributionStatusInProgress {
+		t.Fatalf("create CA %+v, %v", made, err)
+	}
+	id := made.CertificateAuthority.Id
+	time.Sleep(3300 * time.Millisecond)
+	if d, err := c.DescribeCertificateAuthority(ctx, &eks.DescribeCertificateAuthorityInput{ClusterName: name, CertificateAuthorityId: id}); err != nil ||
+		d.CertificateAuthority.DistributionStatus != types.CertificateAuthorityDistributionStatusComplete {
+		t.Fatalf("distribution %+v, %v", d, err)
+	}
+	if _, err := c.ActivateCertificateAuthority(ctx, &eks.ActivateCertificateAuthorityInput{ClusterName: name, CertificateAuthorityId: id}); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := c.DescribeCertificateAuthority(ctx, &eks.DescribeCertificateAuthorityInput{ClusterName: name, CertificateAuthorityId: id}); d.CertificateAuthority.SigningStatus != types.CertificateAuthoritySigningStatusActivating {
+		t.Fatalf("while activating: %+v", d)
+	}
+	_, err = c.DeleteCertificateAuthority(ctx, &eks.DeleteCertificateAuthorityInput{ClusterName: name, CertificateAuthorityId: id})
+	wantCode(t, err, "ResourceInUseException")
+	time.Sleep(3300 * time.Millisecond)
+	for _, ca := range list() {
+		want := types.CertificateAuthoritySigningStatusNotUsed
+		if *ca.Id == *id {
+			want = types.CertificateAuthoritySigningStatusInUse
+		}
+		if ca.SigningStatus != want {
+			t.Fatalf("after activation %+v", ca)
+		}
 	}
 }

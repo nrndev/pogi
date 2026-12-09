@@ -36,11 +36,6 @@ var k3sTags = map[string]string{"1.30": "v1.30.14-k3s2", "1.31": "v1.31.14-k3s1"
 
 const defaultVersion = "1.35"
 
-// addons are the add-ons on offer and the version each installs by default.
-// ponytail: one version per add-on, compatible with every Kubernetes version.
-var addons = map[string]string{"vpc-cni": "v1.20.4-eksbuild.2", "coredns": "v1.12.4-eksbuild.1", "kube-proxy": "v1.35.0-eksbuild.2",
-	"aws-ebs-csi-driver": "v1.51.0-eksbuild.1", "eks-pod-identity-agent": "v1.3.9-eksbuild.3", "metrics-server": "v0.8.0-eksbuild.3"}
-
 // doc is an API shape as JSON decodes it; resources are kept in this form,
 // member names and all, and returned as they are.
 type doc = map[string]any
@@ -56,7 +51,8 @@ type Service struct {
 }
 
 type state struct {
-	Clusters map[string]*cluster `json:"clusters"` // account/region/name
+	Clusters map[string]*cluster `json:"clusters"`       // account/region/name
+	Subs     map[string]doc      `json:"subs,omitempty"` // EKS Anywhere subscriptions: account/region/id
 }
 
 // cluster is a cluster as DescribeCluster shows it, its parts and pogi's side.
@@ -65,9 +61,12 @@ type cluster struct {
 	Parts     map[string]map[string]doc `json:"parts,omitempty"`    // path segment (node-groups…) → id → API shape
 	Policies  map[string][]doc          `json:"policies,omitempty"` // principal ARN → associated access policies
 	Updates   map[string]*update        `json:"updates,omitempty"`
+	Pend      map[string]pend           `json:"pend,omitempty"`      // add-on id → its CREATING or DELETING state ending
 	Creator   string                    `json:"creator"`             // ARN of the caller that created it
 	Container string                    `json:"container,omitempty"` // k3s; empty: metadata only
 	Token     string                    `json:"token,omitempty"`     // k3s server token, never shown
+	Insights  *refresh                  `json:"insights,omitempty"`  // the last insights refresh
+	Connected bool                      `json:"connected,omitempty"` // registered with RegisterCluster; no EKS-managed parts
 	Note      string                    `json:"pogiNote,omitempty"`
 	cancel    context.CancelFunc        // stops its k3s start
 }
@@ -75,8 +74,16 @@ type cluster struct {
 // update is a change made by an Update* call. It succeeds at once; the
 // caller sees it InProgress.
 type update struct {
-	Doc doc    `json:"doc"`
-	Of  string `json:"of,omitempty"` // nodegroup:<name> or addon:<name>; empty: the cluster
+	Doc    doc    `json:"doc"`
+	Of     string `json:"of,omitempty"`     // nodegroup:<name> or addon:<name>; empty: the cluster
+	Settle int64  `json:"settle,omitempty"` // unix nanoseconds at which it ends; 0: it has
+	Apply  doc    `json:"apply,omitempty"`  // what it sets on the cluster when it ends
+}
+
+// pend is an add-on that is CREATING (it turns ACTIVE) or DELETING (it goes away) until At.
+type pend struct {
+	At     int64 `json:"at"` // unix nanoseconds
+	Delete bool  `json:"delete,omitempty"`
 }
 
 // kind is a part of a cluster served at /clusters/{name}/<path segment>.
@@ -103,7 +110,7 @@ const idps = "identity-provider-configs"
 
 // New creates the EKS service.
 func New(hub *core.Hub) *Service {
-	s := &Service{hub: hub, mux: http.NewServeMux(), st: state{Clusters: map[string]*cluster{}}}
+	s := &Service{hub: hub, mux: http.NewServeMux(), st: state{Clusters: map[string]*cluster{}, Subs: map[string]doc{}}}
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	s.routes()
 	hub.Mount("/_aws/eks/authn/", http.HandlerFunc(s.authn))
@@ -126,7 +133,11 @@ func (s *Service) route(pattern, op string, h handler) {
 		c.Op = op
 		out, err := s.serve(c, r, h)
 		if err != nil {
-			core.RESTJSONError(w, c, err)
+			writeError(w, c, err)
+			return
+		}
+		if op == "TagResource" || op == "UntagResource" {
+			core.RESTJSON(w, c, http.StatusNoContent, nil)
 			return
 		}
 		core.RESTJSON(w, c, http.StatusOK, json.RawMessage(out))
@@ -144,10 +155,64 @@ func (s *Service) serve(c *core.Ctx, r *http.Request, h handler) ([]byte, error)
 	delete(in, "clientRequestToken")
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if id := r.PathValue("id"); strings.Contains(r.URL.Path, "/pod-identity-associations/") && len(id) != 19 {
+		return nil, inCluster(400, "InvalidParameterException", r.PathValue("name"), "The parameter associationId should be 19 characters long.")
+	}
 	var cl *cluster
 	if name := r.PathValue("name"); name != "" {
+		param := "clusterName"
+		if clusterOps[c.Op] {
+			param = "name"
+		}
+		if err := checkName(param, name); err != nil {
+			return nil, err
+		}
+		// A role in another account is refused before the cluster is looked up.
+		if k := roleParam[c.Op]; k != "" {
+			if a, ok := in[k].(string); ok && a != "" {
+				if err := passRole(c, a); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if v := r.URL.Query().Get("maxResults"); v != "" && strings.HasPrefix(c.Op, "List") {
+			if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 100 {
+				return nil, invalid("maxResults needs to be between 1 and 100")
+			}
+		}
+		if c.Op == "CreateCapability" {
+			if !slices.Contains([]string{"ACK", "KRO", "ARGOCD"}, str(in["type"])) {
+				return nil, invalid("Invalid capability type")
+			}
+			if p := in["deletePropagationPolicy"]; p != nil && p != "RETAIN" {
+				return nil, invalid("Invalid delete propagation policy")
+			}
+		}
+		if c.Op == "CreateAddon" {
+			if str(in["addonName"]) == "" {
+				return nil, invalid("The addon name parameter is required.")
+			}
+			for _, a := range list(in["podIdentityAssociations"]) {
+				if r := str(object(a)["roleArn"]); !strings.HasPrefix(r, "arn:") {
+					return nil, invalid("The provided addonServiceAccountRoleArn is invalid.")
+				}
+			}
+		}
+
 		if cl = s.st.Clusters[c.Account+"/"+c.Region+"/"+name]; cl == nil {
-			return nil, core.Errorf(404, "ResourceNotFoundException", "No cluster found for name: %s.", name)
+			if quietGone[c.Op] {
+				return nil, errGone
+			}
+			return nil, inCluster(404, "ResourceNotFoundException", name, "No cluster found for name: %s.", name)
+		}
+	}
+	if cl != nil {
+		if c.Op == "CreateFargateProfile" && len(list(in["selectors"])) == 0 { // the payload is checked before the connected-cluster gate
+			return nil, invalid("Fargate profile requires at least one selector")
+		}
+		cl.settle()
+		if err := cl.gate(c.Op); err != nil {
+			return nil, err
 		}
 	}
 	out, err := h(c, r, cl, in)
@@ -157,6 +222,22 @@ func (s *Service) serve(c *core.Ctx, r *http.Request, h handler) ([]byte, error)
 	return json.Marshal(out) // under the lock: out shares the state's maps
 }
 
+// roleParam names the role member each create operation checks first.
+var roleParam = map[string]string{"CreateAddon": "serviceAccountRoleArn", "CreateNodegroup": "nodeRole",
+	"CreateFargateProfile": "podExecutionRoleArn", "CreatePodIdentityAssociation": "roleArn"}
+
+// clusterOps are the operations whose cluster parameter is called name.
+var clusterOps = map[string]bool{"DescribeCluster": true, "DeleteCluster": true, "UpdateClusterConfig": true, "UpdateClusterVersion": true,
+	"ListUpdates": true, "DescribeUpdate": true}
+
+// quietGone are the operations on a part of a cluster that answer "The requested
+// resource does not exist." when the cluster is missing too.
+var quietGone = map[string]bool{"DescribeNodegroup": true, "DescribeFargateProfile": true, "DescribeAddon": true, "DescribeAccessEntry": true,
+	"DescribeIdentityProviderConfig": true, "DescribeCapability": true, "DeleteNodegroup": true, "DeleteFargateProfile": true,
+	"DeleteAddon": true, "DeleteAccessEntry": true, "DeleteCapability": true, "UpdateNodegroupConfig": true, "UpdateNodegroupVersion": true,
+	"UpdateAddon": true, "UpdateAccessEntry": true, "UpdateCapability": true, "ListAssociatedAccessPolicies": true,
+	"AssociateAccessPolicy": true, "DisassociateAccessPolicy": true, "DisassociateIdentityProviderConfig": true}
+
 func (s *Service) routes() {
 	s.route("POST /clusters", "CreateCluster", s.createCluster)
 	s.route("GET /clusters", "ListClusters", s.listClusters)
@@ -164,11 +245,12 @@ func (s *Service) routes() {
 	s.route("DELETE /clusters/{name}", "DeleteCluster", s.deleteCluster)
 	s.route("POST /clusters/{name}/update-config", "UpdateClusterConfig", updateClusterConfig)
 	s.route("POST /clusters/{name}/updates", "UpdateClusterVersion", updateClusterVersion)
+	s.route("POST /clusters/{name}/updates/{id}/cancel-update", "CancelUpdate", cancelUpdate)
 	s.route("GET /clusters/{name}/updates", "ListUpdates", listUpdates)
 	s.route("GET /clusters/{name}/updates/{id}", "DescribeUpdate", describeUpdate)
 	for seg, k := range kinds {
 		p := "/clusters/{name}/" + seg
-		s.route("POST "+p, "Create"+k.op, createPart(seg))
+		s.route("POST "+p, "Create"+k.op, s.createPart(seg))
 		s.route("GET "+p, "List"+k.ops, listParts(seg))
 		s.route("GET "+p+"/{id}", "Describe"+k.op, describePart(seg))
 		s.route("DELETE "+p+"/{id}", "Delete"+k.op, deletePart(seg))
@@ -186,7 +268,24 @@ func (s *Service) routes() {
 	s.route("POST /clusters/{name}/"+idps+"/disassociate", "DisassociateIdentityProviderConfig", idp(true))
 	s.route("GET /clusters/{name}/"+idps, "ListIdentityProviderConfigs", listIdps)
 	s.route("GET /addons/supported-versions", "DescribeAddonVersions", addonVersions)
+	s.route("GET /addons/configuration-schemas", "DescribeAddonConfiguration", describeAddonConfiguration)
 	s.route("GET /access-policies", "ListAccessPolicies", accessPolicies)
+	s.route("POST /cluster-registrations", "RegisterCluster", s.registerCluster)
+	s.route("DELETE /cluster-registrations/{name}", "DeregisterCluster", s.deregisterCluster)
+	p := "/clusters/{name}/" + caSeg
+	s.route("POST "+p, "CreateCertificateAuthority", createCA)
+	s.route("GET "+p, "ListCertificateAuthorities", listCAs)
+	s.route("GET "+p+"/{id}", "DescribeCertificateAuthority", describeCA)
+	s.route("DELETE "+p+"/{id}", "DeleteCertificateAuthority", deleteCA)
+	s.route("POST "+p+"/{id}/activate", "ActivateCertificateAuthority", activateCA)
+	s.route("POST /clusters/{name}/insights-refresh", "StartInsightsRefresh", startInsightsRefresh)
+	s.route("GET /clusters/{name}/insights-refresh", "DescribeInsightsRefresh", describeInsightsRefresh)
+	s.route("POST /clusters/{name}/insights", "ListInsights", listInsights)
+	s.route("GET /clusters/{name}/insights/{id}", "DescribeInsight", describeInsight)
+	s.route("POST /clusters/{name}/encryption-config/associate", "AssociateEncryptionConfig", associateEncryptionConfig)
+	s.capabilityRoutes()
+	s.anywhereRoutes()
+	s.route("GET /cluster-versions", "DescribeClusterVersions", describeClusterVersions)
 	s.route("POST /tags/{arn...}", "TagResource", s.tagResource)
 	s.route("GET /tags/{arn...}", "ListTagsForResource", s.listTags)
 	s.route("DELETE /tags/{arn...}", "UntagResource", s.untagResource)
@@ -201,39 +300,78 @@ var nameRe = regexp.MustCompile(`^[0-9A-Za-z][A-Za-z0-9_-]{0,99}$`)
 
 func (s *Service) createCluster(c *core.Ctx, _ *http.Request, _ *cluster, d doc) (any, error) {
 	name := str(d["name"])
-	if !nameRe.MatchString(name) {
-		return nil, invalid("The cluster name %q must start with a letter or digit and have at most 100 letters, digits, hyphens and underscores.", name)
+	if err := checkName("name", name); err != nil {
+		return nil, err
+	}
+	coerce(d)
+	if str(d["roleArn"]) == "" {
+		return nil, invalid("The roleArn parameter is required")
+	}
+	if err := passRole(c, str(d["roleArn"])); err != nil {
+		return nil, err
+	}
+	// EKS refuses subnetIds written as one string with an authorization error, not a validation one.
+	if _, bad := object(d["resourcesVpcConfig"])["subnetIds"].(string); bad {
+		return nil, core.Errorf(403, "AccessDeniedException", "User: %s is not authorized to perform: eks:CreateCluster", c.Principal)
 	}
 	version := cmp.Or(str(d["version"]), defaultVersion)
 	if k3sTags[version] == "" {
-		return nil, invalid("unsupported Kubernetes version %s", version)
+		return nil, inCluster(400, "InvalidParameterException", name, "unsupported Kubernetes version %s", version)
+	}
+	if v := findVersion(version); v != nil && v.status(time.Now()) != "STANDARD_SUPPORT" && object(d["upgradePolicy"])["supportType"] == "STANDARD" {
+		return nil, inCluster(400, "InvalidParameterException", name, "The requested Kubernetes version %q is only supported under extended support. Please change the supportType to extended support to create the cluster.", version)
+	}
+	if err := checkLogging(d); err != nil {
+		return nil, err
+	}
+	if m := str(object(d["accessConfig"])["authenticationMode"]); m != "" && m != "API" && m != "API_AND_CONFIG_MAP" && m != "CONFIG_MAP" {
+		return nil, invalid("authenticationMode must be one of [API, API_AND_CONFIG_MAP, CONFIG_MAP]")
+	}
+	if err := checkNetwork(name, d); err != nil {
+		return nil, err
 	}
 	key := c.Account + "/" + c.Region + "/" + name
 	if s.st.Clusters[key] != nil {
-		return nil, core.Errorf(409, "ResourceInUseException", "Cluster already exists with name: %s", name)
+		return nil, inCluster(409, "ResourceInUseException", name, "Cluster already exists with name: %s", name)
 	}
 	delete(d, "bootstrapSelfManagedAddons")
-	d["name"], d["arn"], d["version"], d["platformVersion"] = name, c.ARN("eks", "cluster/"+name), version, "eks.1"
+	d["name"], d["arn"], d["version"], d["platformVersion"] = name, c.ARN("eks", "cluster/"+name), version, cmp.Or(platformOf(version), "eks.1")
 	d["createdAt"] = core.Unix(time.Now())
 	vpc := child(d, "resourcesVpcConfig")
-	if id, err := s.subnetsVpc(c, list(vpc["subnetIds"])); err != nil {
+	id, vpcCidr, err := s.subnetsVpc(c, name, list(vpc["subnetIds"]))
+	if err != nil {
 		return nil, err
-	} else if id != "" {
+	}
+	if id != "" {
 		vpc["vpcId"] = id
 	}
+	def(vpc, "securityGroupIds", []any{})
+	def(vpc, "controlPlaneEgressMode", "AWS_MANAGED")
 	def(vpc, "endpointPublicAccess", true)
 	def(vpc, "endpointPrivateAccess", false)
 	def(vpc, "publicAccessCidrs", []any{"0.0.0.0/0"})
 	def(vpc, "clusterSecurityGroupId", "sg-"+core.RandHex(9)[:17])
 	def(vpc, "vpcId", "vpc-"+core.RandHex(9)[:17])
 	knc := child(d, "kubernetesNetworkConfig")
-	def(knc, "serviceIpv4Cidr", "10.100.0.0/16")
+	def(knc, "serviceIpv4Cidr", serviceCidr(vpcCidr))
 	def(knc, "ipFamily", "ipv4")
+	if lb := object(knc["elasticLoadBalancing"]); lb == nil {
+		knc["elasticLoadBalancing"] = doc{"enabled": false}
+	}
 	access := child(d, "accessConfig")
 	def(access, "authenticationMode", "CONFIG_MAP")
 	def(access, "bootstrapClusterCreatorAdminPermissions", true)
 	def(d, "upgradePolicy", doc{"supportType": "EXTENDED"})
-	def(d, "logging", doc{"clusterLogging": []any{doc{"types": []any{"api", "audit", "authenticator", "controllerManager", "scheduler"}, "enabled": false}}})
+	def(d, "tags", doc{})
+	def(d, "deletionProtection", false)
+	def(d, "controlPlaneScalingConfig", doc{"tier": "standard"})
+	def(d, "vendedLogs", false)
+	def(d, "kubeApiServerConfig", doc{"eventTtl": "60m", "serviceNodePortRange": doc{"minPort": 30000, "maxPort": 32767}})
+	def(d, "kubeSchedulerConfig", doc{"nodeResourcesFit": doc{"scoringStrategy": doc{"type": "LeastAllocated",
+		"resources": []any{doc{"name": "cpu", "weight": 1}, doc{"name": "memory", "weight": 1}}}}})
+	def(d, "kubeControllerManagerConfig", doc{"podGcControllerConfig": doc{"terminatedPodGcThreshold": 12500},
+		"horizontalPodAutoscalerControllerConfig": doc{"horizontalPodAutoscalerSyncPeriod": "15s"}})
+	d["logging"] = normalizeLogging(nil, object(d["logging"]))
 	d["identity"] = doc{"oidc": doc{"issuer": "https://oidc.eks." + c.Region + "." + core.URLSuffix(c.Region) + "/id/" + strings.ToUpper(core.RandHex(16))}}
 	cl := &cluster{Doc: d, Creator: c.Principal}
 	s.st.Clusters[key] = cl
@@ -245,20 +383,23 @@ func (s *Service) createCluster(c *core.Ctx, _ *http.Request, _ *cluster, d doc)
 		s.boot(key, cl, false)
 	} else {
 		d["status"], cl.Note = "ACTIVE", noDocker
+		d["certificateAuthority"] = doc{"data": newCAPEM(name)}
 		d["endpoint"] = "https://" + strings.ToUpper(core.RandHex(16)) + ".gr7." + c.Region + ".eks." + core.URLSuffix(c.Region)
 		s.hub.Log.Warn(noDocker, "service", "eks", "cluster", name)
 	}
 	out := created(d)
 	delete(out, "endpoint")
+	out["identity"], out["certificateAuthority"] = nil, doc{"data": nil, "active": nil}
+	child(out, "resourcesVpcConfig")["clusterSecurityGroupId"] = nil
 	return doc{"cluster": out}, nil
 }
 
 // subnetsVpc asks pogi's EC2 for the VPC of the subnets of a cluster, and
-// refuses subnets that do not exist or lie in different VPCs. It returns ""
-// when there is nothing to check against: no subnets, or EC2 is not enabled.
-func (s *Service) subnetsVpc(c *core.Ctx, ids []any) (string, error) {
+// refuses subnets that do not exist, lie in different VPCs or in one zone. It
+// returns "" when there is nothing to check against: no subnets, or EC2 is not enabled.
+func (s *Service) subnetsVpc(c *core.Ctx, cluster string, ids []any) (vpc, cidr string, err error) {
 	if len(ids) == 0 || s.hub.Service("ec2") == nil {
-		return "", nil
+		return "", "", nil
 	}
 	form := url.Values{"Action": {"DescribeSubnets"}, "Version": {"2016-11-15"}}
 	for i, id := range ids {
@@ -268,18 +409,41 @@ func (s *Service) subnetsVpc(c *core.Ctx, ids []any) (string, error) {
 		http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, []byte(form.Encode()))
 	var known struct {
 		Subnets []struct {
-			VPC string `xml:"vpcId"`
+			ID   string `xml:"subnetId"`
+			VPC  string `xml:"vpcId"`
+			AZ   string `xml:"availabilityZone"`
+			CIDR string `xml:"cidrBlock"`
 		} `xml:"subnetSet>item"`
 	}
 	if code != http.StatusOK || xml.Unmarshal(body, &known) != nil || len(known.Subnets) != len(ids) {
-		return "", invalid("One or more of the subnet IDs %v does not exist.", ids)
+		have, missing := map[string]bool{}, ""
+		for _, sn := range known.Subnets {
+			have[sn.ID] = true
+		}
+		for _, id := range ids {
+			if !have[str(id)] {
+				missing = str(id) // EC2 names the last one it misses
+			}
+		}
+		if missing != "" {
+			id := missing
+			{
+				return "", "", inCluster(400, "InvalidParameterException", cluster, "The subnet ID '%s' does not exist (Service: AmazonEC2; Status Code: 400; Error Code: InvalidSubnetID.NotFound; Request ID: %s; Proxy: null)", id, core.UUID())
+			}
+		}
+		return "", "", invalid("One or more of the subnet IDs %v does not exist.", ids)
 	}
+	zones := map[string]bool{}
 	for _, sn := range known.Subnets {
 		if sn.VPC != known.Subnets[0].VPC {
-			return "", invalid("The subnets %v must all be in the same VPC.", ids)
+			return "", "", invalid("The subnets %v must all be in the same VPC.", ids)
 		}
+		zones[sn.AZ] = true
 	}
-	return known.Subnets[0].VPC, nil
+	if len(zones) < 2 {
+		return "", "", inCluster(400, "InvalidParameterException", cluster, "Subnets specified must be in at least two different AZs")
+	}
+	return known.Subnets[0].VPC, known.Subnets[0].CIDR, nil
 }
 
 // boot runs the k3s container of a cluster in the background (restart: the
@@ -293,10 +457,8 @@ func (s *Service) boot(key string, cl *cluster, restart bool) {
 	if u, err := url.Parse(s.hub.URL); err == nil && u.Port() != "" {
 		port = u.Port()
 	}
-	// ponytail: an engine without a VM (Linux) cannot reach pogi on 127.0.0.1; kubectl
-	// then gets Unauthorized until pogi listens where the container can reach it.
 	k := &K3s{Name: cl.Container, Image: "rancher/k3s:" + k3sTags[str(cl.Doc["version"])], Service: "eks", Resource: str(cl.Doc["name"]),
-		Token: cl.Token, Webhook: "http://" + d.HostAddr() + ":" + port + "/_aws/eks/authn/" + key,
+		Token: cl.Token, Webhook: "/_aws/eks/authn/" + key, Port: port,
 		Args: []string{"--service-cidr=" + str(object(cl.Doc["kubernetesNetworkConfig"])["serviceIpv4Cidr"])}}
 	k.Watch, k.OnExit = s.ctx, func(note string) {
 		s.mu.Lock()
@@ -344,79 +506,59 @@ func (s *Service) drop(cl *cluster) {
 }
 
 func describeCluster(_ *core.Ctx, _ *http.Request, cl *cluster, _ doc) (any, error) {
-	return doc{"cluster": cl.Doc}, nil
+	return doc{"cluster": cl.view()}, nil
 }
 
 // ponytail: lists return everything in one page; add nextToken when someone has thousands.
-func (s *Service) listClusters(c *core.Ctx, _ *http.Request, _ *cluster, _ doc) (any, error) {
+func (s *Service) listClusters(c *core.Ctx, r *http.Request, _ *cluster, _ doc) (any, error) {
+	include := r.URL.Query()["include"]
+	for _, v := range include {
+		if v != "all" {
+			return nil, core.Errorf(400, "InvalidRequestException", "One or more values in the 'include' parameter is not valid")
+		}
+	}
 	names := []string{}
 	for _, k := range core.SortedKeys(s.st.Clusters) {
-		if n, ok := strings.CutPrefix(k, c.Account+"/"+c.Region+"/"); ok {
+		if n, ok := strings.CutPrefix(k, c.Account+"/"+c.Region+"/"); ok && (!s.st.Clusters[k].Connected || len(include) > 0) {
 			names = append(names, n)
 		}
 	}
-	return doc{"clusters": names}, nil
+	pg, next, err := page(r, names, "nextToken is not valid or expired.", 100)
+	if err != nil {
+		return nil, err
+	}
+	return doc{"clusters": pg, "nextToken": nilIf(next)}, nil
 }
 
 func (s *Service) deleteCluster(c *core.Ctx, r *http.Request, cl *cluster, _ doc) (any, error) {
+	name := str(cl.Doc["name"])
+	if cl.Doc["deletionProtection"] == true {
+		return nil, core.Errorf(400, "InvalidRequestException", "Cluster %s cannot be deleted while DeletionProtection is enabled.", name)
+	}
 	if len(cl.Parts["node-groups"]) > 0 {
 		return nil, core.Errorf(409, "ResourceInUseException", "Cluster has nodegroups attached")
 	}
 	if len(cl.Parts["fargate-profiles"]) > 0 {
-		return nil, core.Errorf(409, "ResourceInUseException", "Cluster has fargate profiles attached")
+		return nil, core.Errorf(409, "ResourceInUseException", "Cluster has Fargate Profiles in ACTIVE/CREATING state")
 	}
 	delete(s.st.Clusters, c.Account+"/"+c.Region+"/"+r.PathValue("name"))
 	s.drop(cl)
-	cl.Doc["status"] = "DELETING"
-	return doc{"cluster": cl.Doc}, nil
-}
-
-// updateTypes names the update a member of UpdateClusterConfig makes.
-var updateTypes = map[string]string{"resourcesVpcConfig": "EndpointAccessUpdate", "logging": "LoggingUpdate",
-	"accessConfig": "AccessConfigUpdate", "upgradePolicy": "UpgradePolicyUpdate", "zonalShiftConfig": "ZonalShiftConfigUpdate"}
-
-func updateClusterConfig(_ *core.Ctx, _ *http.Request, cl *cluster, in doc) (any, error) {
-	typ := "ConfigUpdate"
-	for k := range in {
-		typ = cmp.Or(updateTypes[k], typ)
+	out := cl.view()
+	out = maps.Clone(out)
+	out["status"] = "DELETING"
+	// EKS answers a delete with the cluster as it was while still being made.
+	out["endpoint"], out["identity"], out["certificateAuthority"] = nil, nil, doc{"data": nil, "active": nil}
+	for _, k := range []string{"kubeApiServerConfig", "kubeSchedulerConfig", "kubeControllerManagerConfig"} {
+		out[k] = nil
 	}
-	merge(cl.Doc, in)
-	return doc{"update": cl.change("", typ, in)}, nil
-}
-
-func updateClusterVersion(_ *core.Ctx, _ *http.Request, cl *cluster, in doc) (any, error) {
-	v := str(in["version"])
-	if k3sTags[v] == "" {
-		return nil, invalid("unsupported Kubernetes version %s", v)
-	}
-	// ponytail: a running k3s keeps its version; create the cluster again to run another
-	cl.Doc["version"] = v
-	return doc{"update": cl.change("", "VersionUpdate", doc{"version": v, "platformVersion": "eks.1"})}, nil
-}
-
-// change records an update made with the members of in; lock held.
-func (cl *cluster) change(of, typ string, in doc) doc {
-	params := []any{}
-	for _, k := range slices.Sorted(maps.Keys(in)) {
-		if k == "" {
-			continue
+	for k, v := range map[string]string{"accessConfig": "bootstrapClusterCreatorAdminPermissions", "resourcesVpcConfig": "clusterSecurityGroupId"} {
+		if m := object(out[k]); m != nil {
+			m = maps.Clone(m)
+			m[v] = nil
+			out[k] = m
 		}
-		v, ok := in[k].(string)
-		if !ok {
-			b, _ := json.Marshal(in[k])
-			v = string(b)
-		}
-		params = append(params, doc{"type": strings.ToUpper(k[:1]) + k[1:], "value": v})
 	}
-	id := core.UUID()
-	u := doc{"id": id, "status": "Successful", "type": typ, "params": params, "createdAt": core.Unix(time.Now()), "errors": []any{}}
-	if cl.Updates == nil {
-		cl.Updates = map[string]*update{}
-	}
-	cl.Updates[id] = &update{Doc: u, Of: of}
-	out := maps.Clone(u)
-	out["status"] = "InProgress"
-	return out
+	return doc{"cluster": out}, nil
 }
 
 // of is what the nodegroupName or addonName parameter scopes an update to.
@@ -457,17 +599,25 @@ func part(r *http.Request, cl *cluster, seg string) (doc, error) {
 	if d := cl.Parts[seg][id]; d != nil {
 		return d, nil
 	}
-	k := kinds[seg]
-	return nil, core.Errorf(404, "ResourceNotFoundException", "No %s found for %s: %s.", k.op, k.id, id)
+	if seg == "pod-identity-associations" {
+		return nil, core.Errorf(404, "ResourceNotFoundException", "No service account role association found for ID: %s", id)
+	}
+	return nil, errGone
 }
 
-func createPart(seg string) handler {
+// errGone is what EKS says of a node group, add-on, access entry… that does not exist.
+var errGone = core.Errorf(404, "ResourceNotFoundException", "The requested resource does not exist.")
+
+func (s *Service) createPart(seg string) handler {
 	k := kinds[seg]
 	return func(c *core.Ctx, _ *http.Request, cl *cluster, in doc) (any, error) {
 		name, id := str(cl.Doc["name"]), str(in[k.id])
 		res := k.arn + "/" + name + "/" + id + "/" + core.UUID()
 		switch seg {
 		case "node-groups":
+			if err := s.createNodegroup(c, cl, in); err != nil {
+				return nil, err
+			}
 			def(in, "version", cl.Doc["version"])
 			def(in, "releaseVersion", str(in["version"])+".0-20260901")
 			def(in, "capacityType", "ON_DEMAND")
@@ -478,38 +628,81 @@ func createPart(seg string) handler {
 			}
 			def(in, "updateConfig", doc{"maxUnavailable": 1})
 			in["resources"] = doc{"autoScalingGroups": []any{doc{"name": "eks-" + id + "-" + core.UUID()}}}
+		case "fargate-profiles":
+			if err := passRole(c, str(in["podExecutionRoleArn"])); err != nil {
+				return nil, err
+			}
+			if len(list(in["selectors"])) == 0 {
+				return nil, invalid("Fargate profile requires at least one selector")
+			}
 		case "addons":
-			def(in, "addonVersion", cmp.Or(addons[id], "v1.0.0-eksbuild.1"))
-			delete(in, "resolveConflicts")
-			delete(in, "podIdentityAssociations") // ponytail: add-ons make no pod identity associations
+			if err := s.createAddon(c, cl, in); err != nil {
+				return nil, err
+			}
+			res = k.arn + "/" + name + "/" + id + "/" + core.UUID()
 		case "access-entries":
-			_, _, account, p, ok := core.ParseARN(id)
+			if err := createAccessEntry(cl, id, in); err != nil {
+				return nil, err
+			}
+			_, _, account, p, _ := core.ParseARN(id)
 			typ, rest, _ := strings.Cut(p, "/")
-			if !ok || typ != "role" && typ != "user" {
-				return nil, invalid("The specified principalArn is invalid: %s", id)
-			}
-			if object(cl.Doc["accessConfig"])["authenticationMode"] == "CONFIG_MAP" {
-				return nil, core.Errorf(400, "InvalidRequestException", "The cluster's authentication mode must be set to one of [API, API_AND_CONFIG_MAP] to perform this operation.")
-			}
 			res = k.arn + "/" + name + "/" + typ + "/" + account + "/" + path.Base(rest) + "/" + core.UUID()
-			def(in, "type", "STANDARD")
-			def(in, "username", id)
-			def(in, "kubernetesGroups", []any{})
 		case "pod-identity-associations":
+			if err := passRole(c, str(in["roleArn"])); err != nil {
+				return nil, err
+			}
+			for _, a := range cl.Parts[seg] {
+				if a["namespace"] == in["namespace"] && a["serviceAccount"] == in["serviceAccount"] {
+					if a["roleArn"] != in["roleArn"] {
+						return nil, core.Errorf(409, "ResourceInUseException", "The service account is already associated with a different IAM role: %s", str(a["roleArn"]))
+					}
+					return nil, core.Errorf(409, "ResourceInUseException", "Association already exists: %s", str(a["associationId"]))
+				}
+			}
+			if !s.trustsPods(c, str(in["roleArn"])) {
+				return nil, invalid("Trust policy of the role provided is invalid. Follow the official documentation to resolve the issue.")
+			}
+			if in["policy"] != nil && in["disableSessionTags"] != true {
+				return nil, invalid("When policy is specified, disableSessionTags must be set to true")
+			}
 			id = "a-" + core.RandString(17, "abcdefghijklmnopqrstuvwxyz0123456789")
 			res = k.arn + "/" + name + "/" + id
 		}
 		if cl.Parts[seg][id] != nil {
-			return nil, core.Errorf(409, "ResourceInUseException", "%s %s already exists in cluster %s.", k.op, id, name)
+			return nil, dupPart(seg, id, name)
 		}
 		now := core.Unix(time.Now())
 		in[k.id], in["clusterName"], in[k.one+"Arn"], in["createdAt"], in["modifiedAt"] = id, name, c.ARN("eks", res), now, now
 		if k.status {
 			in["status"], in["health"] = "ACTIVE", doc{"issues": []any{}}
 		}
+		def(in, "tags", doc{})
+		if seg == "addons" {
+			s.startAddon(cl, id, in)
+		}
 		cl.add(seg, id, in)
-		return doc{k.one: created(in)}, nil
+		out := created(in)
+		if in["status"] == "CREATE_FAILED" {
+			out["status"] = "CREATE_FAILED"
+		}
+		if seg == "node-groups" {
+			out["resources"] = nil // not known until the group is active
+		}
+		return doc{k.one: out}, nil
 	}
+}
+
+// dupPart is the error of a part that already exists.
+func dupPart(seg, id, cluster string) error {
+	switch seg {
+	case "node-groups":
+		return core.Errorf(409, "ResourceInUseException", "NodeGroup already exists with name %s and cluster name %s", id, cluster)
+	case "fargate-profiles":
+		return core.Errorf(409, "ResourceInUseException", "A Fargate Profile already exists with this name in this cluster.")
+	case "addons":
+		return core.Errorf(409, "ResourceInUseException", "Addon already exists.")
+	}
+	return core.Errorf(409, "ResourceInUseException", "The specified access entry resource is already in use on this cluster.")
 }
 
 // add stores a part; lock held.
@@ -525,6 +718,11 @@ func (cl *cluster) add(seg, id string, d doc) {
 
 func listParts(seg string) handler {
 	return func(_ *core.Ctx, r *http.Request, cl *cluster, _ doc) (any, error) {
+		if seg == "access-entries" {
+			if err := needAPIAuth(cl); err != nil {
+				return nil, err
+			}
+		}
 		q, out := r.URL.Query(), []any{}
 		ns, sa, policy := q.Get("namespace"), q.Get("serviceAccount"), q.Get("associatedPolicyArn")
 		for _, id := range core.SortedKeys(cl.Parts[seg]) {
@@ -558,6 +756,14 @@ func deletePart(seg string) handler {
 		if err != nil {
 			return nil, err
 		}
+		if seg == "addons" {
+			if cl.Pend == nil {
+				cl.Pend = map[string]pend{}
+			}
+			cl.Pend[r.PathValue("id")] = pend{At: time.Now().Add(updateWindow).UnixNano(), Delete: true}
+			d["status"] = "DELETING"
+			return doc{kinds[seg].one: d}, nil
+		}
 		delete(cl.Parts[seg], r.PathValue("id"))
 		if seg == "access-entries" {
 			delete(cl.Policies, r.PathValue("id"))
@@ -573,12 +779,39 @@ func deletePart(seg string) handler {
 // type typ, access entries and pod identity associations in place.
 func updatePart(seg, typ string) handler {
 	k := kinds[seg]
-	return func(_ *core.Ctx, r *http.Request, cl *cluster, in doc) (any, error) {
+	return func(c *core.Ctx, r *http.Request, cl *cluster, in doc) (any, error) {
 		d, err := part(r, cl, seg)
 		if err != nil {
 			return nil, err
 		}
 		params := maps.Clone(in)
+		switch seg {
+		case "addons":
+			if st := str(d["status"]); st != "ACTIVE" && st != "DEGRADED" {
+				return nil, fail(409, "ResourceInUseException", map[string]string{"clusterName": str(cl.Doc["name"]), "addonName": r.PathValue("id")},
+					"Addon %s cannot be updated as it is currently in %s state", r.PathValue("id"), st)
+			}
+		case "node-groups":
+			if sc := object(in["scalingConfig"]); sc != nil {
+				m := maps.Clone(object(d["scalingConfig"]))
+				maps.Copy(m, sc)
+				if err := checkScaling(m); err != nil {
+					return nil, err
+				}
+			}
+		case "pod-identity-associations":
+			if t := str(in["targetRoleArn"]); in["targetRoleArn"] != nil && !strings.HasPrefix(t, "arn:") {
+				return nil, invalid("The provided targetRoleArn %s is invalid.", t)
+			}
+			if in["roleArn"] != nil {
+				if err := passRole(c, str(in["roleArn"])); err != nil {
+					return nil, err
+				}
+			}
+			if in["policy"] != nil && in["disableSessionTags"] == false {
+				return nil, invalid("When policy is specified, disableSessionTags must be set to true")
+			}
+		}
 		if l := object(in["labels"]); l != nil && seg == "node-groups" { // {addOrUpdateLabels, removeLabels}
 			labels := child(d, "labels")
 			maps.Copy(labels, object(l["addOrUpdateLabels"]))
@@ -611,13 +844,22 @@ func updatePart(seg, typ string) handler {
 		if typ == "" {
 			return doc{k.one: d}, nil
 		}
+		if seg == "node-groups" {
+			return doc{"update": cl.record(k.one+":"+r.PathValue("id"), typ, nodegroupParams(params), nil, 0)}, nil
+		}
 		return doc{"update": cl.change(k.one+":"+r.PathValue("id"), typ, params)}, nil
 	}
 }
 
-func associatePolicy(_ *core.Ctx, r *http.Request, cl *cluster, in doc) (any, error) {
+func associatePolicy(c *core.Ctx, r *http.Request, cl *cluster, in doc) (any, error) {
 	if _, err := part(r, cl, "access-entries"); err != nil {
 		return nil, err
+	}
+	if !slices.ContainsFunc(accessPolicyNames, func(n string) bool { return accessPolicyArn(c, n) == str(in["policyArn"]) }) {
+		return nil, errGone
+	}
+	if sc := object(in["accessScope"]); str(sc["type"]) == "namespace" && len(list(sc["namespaces"])) == 0 {
+		return nil, errGone
 	}
 	id, now := r.PathValue("id"), core.Unix(time.Now())
 	p := doc{"policyArn": in["policyArn"], "accessScope": in["accessScope"], "associatedAt": now, "modifiedAt": now}
@@ -633,7 +875,11 @@ func listPolicies(_ *core.Ctx, r *http.Request, cl *cluster, _ doc) (any, error)
 		return nil, err
 	}
 	id := r.PathValue("id")
-	return doc{"clusterName": cl.Doc["name"], "principalArn": id, "associatedAccessPolicies": cl.Policies[id]}, nil
+	pg, next, err := page(r, append([]doc{}, cl.Policies[id]...), "The specified nextToken is invalid: unrecognized format.", 100)
+	if err != nil {
+		return nil, err
+	}
+	return doc{"clusterName": cl.Doc["name"], "principalArn": id, "associatedAccessPolicies": pg, "nextToken": nilIf(next)}, nil
 }
 
 func disassociatePolicy(_ *core.Ctx, r *http.Request, cl *cluster, _ doc) (any, error) {
@@ -643,30 +889,9 @@ func disassociatePolicy(_ *core.Ctx, r *http.Request, cl *cluster, _ doc) (any, 
 	id, policy := r.PathValue("id"), r.PathValue("policy")
 	n := len(cl.Policies[id])
 	if cl.Policies[id] = slices.DeleteFunc(cl.Policies[id], func(x doc) bool { return x["policyArn"] == policy }); len(cl.Policies[id]) == n {
-		return nil, core.Errorf(404, "ResourceNotFoundException", "The policy %s is not associated with %s.", policy, id)
+		return nil, errGone
 	}
 	return doc{}, nil
-}
-
-func accessPolicies(c *core.Ctx, _ *http.Request, _ *cluster, _ doc) (any, error) {
-	out := []any{}
-	for _, n := range []string{"AmazonEKSAdminPolicy", "AmazonEKSClusterAdminPolicy", "AmazonEKSEditPolicy", "AmazonEKSViewPolicy"} {
-		out = append(out, doc{"name": n, "arn": "arn:" + core.Partition(c.Region) + ":eks::aws:cluster-access-policy/" + n})
-	}
-	return doc{"accessPolicies": out}, nil
-}
-
-func addonVersions(_ *core.Ctx, r *http.Request, _ *cluster, _ doc) (any, error) {
-	q, out := r.URL.Query(), []any{}
-	for _, name := range core.SortedKeys(addons) {
-		if cmp.Or(q.Get("addonName"), name) != name {
-			continue
-		}
-		out = append(out, doc{"addonName": name, "owner": "aws", "publisher": "eks", "addonVersions": []any{doc{
-			"addonVersion": addons[name], "architecture": []any{"amd64", "arm64"}, "requiresConfiguration": false,
-			"compatibilities": []any{doc{"clusterVersion": cmp.Or(q.Get("kubernetesVersion"), defaultVersion), "platformVersions": []any{"*"}, "defaultVersion": true}}}}})
-	}
-	return doc{"addons": out}, nil
 }
 
 // ---- identity provider configs ----
@@ -695,7 +920,7 @@ func idp(disassociate bool) handler {
 		d := cl.Parts[idps][name]
 		switch {
 		case d == nil:
-			return nil, core.Errorf(404, "ResourceNotFoundException", "No identity provider config found for name: %s.", name)
+			return nil, errGone
 		case !disassociate:
 			return doc{"identityProviderConfig": doc{"oidc": d}}, nil
 		}
@@ -719,7 +944,7 @@ func (s *Service) tags(arn string) (doc, error) {
 	_, region, account, res, ok := core.ParseARN(arn)
 	p := strings.Split(res, "/")
 	if !ok || len(p) < 2 {
-		return nil, core.Errorf(400, "BadRequestException", "%s is not a valid ARN.", arn)
+		return nil, core.Errorf(400, "BadRequestException", "Invalid input resource arn: bad syntax")
 	}
 	if cl := s.st.Clusters[account+"/"+region+"/"+p[1]]; cl != nil {
 		if cl.Doc["arn"] == arn {
@@ -737,7 +962,7 @@ func (s *Service) tags(arn string) (doc, error) {
 			}
 		}
 	}
-	return nil, core.Errorf(404, "NotFoundException", "Resource %s was not found.", arn)
+	return nil, core.Errorf(404, "NotFoundException", "Resource was not found")
 }
 
 func (s *Service) tagResource(_ *core.Ctx, r *http.Request, _ *cluster, in doc) (any, error) {
@@ -786,6 +1011,9 @@ func (s *Service) Load(b []byte) error {
 	}
 	if st.Clusters == nil {
 		st.Clusters = map[string]*cluster{}
+	}
+	if st.Subs == nil {
+		st.Subs = map[string]doc{}
 	}
 	engine := false
 	for _, cl := range st.Clusters {
@@ -864,7 +1092,7 @@ func (s *Service) Kubeconfig(name string) (string, error) {
 			continue
 		}
 		ca := str(object(cl.Doc["certificateAuthority"])["data"])
-		if str(cl.Doc["status"]) != "ACTIVE" || ca == "" {
+		if str(cl.Doc["status"]) != "ACTIVE" || ca == "" || cl.Container == "" {
 			return "", core.Errorf(409, "ResourceNotReady", "Cluster %s has no API server yet. Try again when its status is ACTIVE.", name)
 		}
 		region := strings.SplitN(k, "/", 3)[1]

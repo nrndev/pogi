@@ -278,8 +278,12 @@ step_e2e() {
 }
 
 step_gate() {
-  go test -race -count=1 ./...
-  sh scripts/conformance.sh
+  # conformance runs even when go test fails, so one gate shows both sets of failures
+  ok=1
+  # 30m: with Docker and -race the generic package takes about 10 minutes on a GitHub runner (Go's default limit)
+  go test -race -count=1 -timeout 30m ./... || ok=0
+  sh scripts/conformance.sh || ok=0
+  [ "$ok" = 1 ] || die "gate: go test or conformance failed (see above)"
   step_e2e
 }
 

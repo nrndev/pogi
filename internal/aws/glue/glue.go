@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nrndev/pogi/internal/aws/generic"
 	"github.com/nrndev/pogi/internal/core"
 )
 
@@ -30,7 +31,8 @@ type obj = map[string]any
 type Service struct {
 	hub    *core.Hub
 	rpc    *core.RPC
-	ctx    context.Context // crawls stop with it
+	gen    *generic.Service // answers the operations that have no code here, from Glue's model
+	ctx    context.Context  // crawls stop with it
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // running crawls
 
@@ -43,8 +45,9 @@ type state struct {
 	// Objects are databases, crawlers and the metadata-only resources by
 	// kind/account/region/name (functions …/database/name, job runs …/job/id).
 	Objects map[string]obj               `json:"objects"`
-	Tables  map[string]*table            `json:"tables"` // account/region/database/name
-	Tags    map[string]map[string]string `json:"tags"`   // account/region/resource, e.g. database/sales
+	Tables  map[string]*table            `json:"tables"`        // account/region/database/name
+	Tags    map[string]map[string]string `json:"tags"`          // account/region/resource, e.g. database/sales
+	Gen     json.RawMessage              `json:"gen,omitempty"` // what the model engine holds (Save and Load only)
 }
 
 // table is a table's versions (the current one last), partitions and indexes.
@@ -67,7 +70,7 @@ func (t *table) keys() []string {
 
 // New creates the Glue service.
 func New(hub *core.Hub) *Service {
-	s := &Service{hub: hub, stops: map[string]context.CancelFunc{}}
+	s := &Service{hub: hub, gen: generic.New(hub, "glue"), stops: map[string]context.CancelFunc{}}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.Reset()
 	s.rpc = &core.RPC{JSONVersion: "1.1", Ops: map[string]core.Handler{
@@ -104,6 +107,22 @@ func New(hub *core.Hub) *Service {
 		"CreateJob":                        core.H(s.createJob),
 		"GetJob":                           s.getter("Job", "JobName", "Job"),
 		"GetJobs":                          s.lister("Job", "Jobs"),
+		"UpdateJob":                        core.H(s.updateJob),
+		"ListJobs":                         core.H(s.listJobs),
+		"BatchGetJobs":                     s.batchGet("Job", "JobNames", "Jobs", "JobsNotFound"),
+		"BatchGetTriggers":                 s.batchGet("Trigger", "TriggerNames", "Triggers", "TriggersNotFound"),
+		"BatchGetCrawlers":                 s.batchGet("Crawler", "CrawlerNames", "Crawlers", "CrawlersNotFound"),
+		"UpdateCrawlerSchedule":            core.H(s.updateCrawlerSchedule),
+		"ListCrawlers":                     core.H(s.listCrawlers),
+		"CreatePartitionIndex":             core.H(s.createPartitionIndex),
+		"DeletePartitionIndex":             core.H(s.deletePartitionIndex),
+		"DeleteTableVersion":               core.H(s.deleteTableVersion),
+		"BatchDeleteTableVersion":          core.H(s.batchDeleteTableVersion),
+		"BatchDeleteConnection":            core.H(s.batchDeleteConnection),
+		"GetCatalogImportStatus":           core.H(s.getCatalogImportStatus),
+		"PutResourcePolicy":                core.H(s.putResourcePolicy),
+		"GetResourcePolicy":                core.H(s.getResourcePolicy),
+		"DeleteResourcePolicy":             core.H(s.deleteResourcePolicy),
 		"DeleteJob":                        core.H(s.deleteJob),
 		"StartJobRun":                      core.H(s.startJobRun),
 		"GetJobRun":                        core.H(s.getJobRun),
@@ -157,18 +176,36 @@ func (s *Service) Info() core.Info {
 	return core.Info{Name: "glue", Cloud: core.AWS, Title: "Glue", Targets: []string{"AWSGlue"}, Signing: []string{"glue"}, Protocol: "json"}
 }
 
-func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.rpc.ServeHTTP(w, r) }
+// ServeHTTP answers the operations coded here itself and hands every other one to the model engine.
+func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if t := r.Header.Get("X-Amz-Target"); t != "" {
+		if _, ok := s.rpc.Ops[core.TargetOp(t)]; !ok {
+			s.gen.ServeHTTP(w, r)
+			return
+		}
+	}
+	s.rpc.ServeHTTP(w, r)
+}
 
 func (s *Service) Reset() {
 	s.mu.Lock()
 	s.st = state{Objects: map[string]obj{}, Tables: map[string]*table{}, Tags: map[string]map[string]string{}}
 	s.mu.Unlock()
+	if s.gen != nil {
+		s.gen.Reset()
+	}
 }
 
 func (s *Service) Save() ([]byte, error) {
+	gen, err := s.gen.Save()
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return json.Marshal(s.st)
+	st := s.st
+	st.Gen = gen
+	return json.Marshal(st)
 }
 
 func (s *Service) Load(b []byte) error {
@@ -177,6 +214,11 @@ func (s *Service) Load(b []byte) error {
 		return err
 	}
 	s.Reset()
+	if len(st.Gen) > 0 {
+		if err := s.gen.Load(st.Gen); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	maps.Copy(s.st.Objects, st.Objects)
@@ -194,7 +236,7 @@ func (s *Service) Load(b []byte) error {
 func (s *Service) Close() error {
 	s.cancel()
 	s.wg.Wait()
-	return nil
+	return s.gen.Close()
 }
 
 func notFound(f string, a ...any) error { return core.Errorf(400, "EntityNotFoundException", f, a...) }
@@ -285,7 +327,7 @@ func (s *Service) put(c *core.Ctx, kind, name string, o obj, tags map[string]str
 	defer s.mu.Unlock()
 	k := kind + "/" + key(c, name)
 	if s.st.Objects[k] != nil {
-		return exists("%s %s already exists.", kind, name)
+		return dup(kind, name)
 	}
 	s.st.Objects[k] = o
 	if t := arnKinds[kind]; t != "" && len(tags) > 0 {
@@ -300,7 +342,7 @@ func (s *Service) get(c *core.Ctx, kind, name string) (obj, error) {
 	if o := s.st.Objects[kind+"/"+key(c, name)]; o != nil {
 		return o, nil
 	}
-	return nil, notFound("%s %s not found.", kind, name)
+	return nil, missing(c, kind, name)
 }
 
 // change stores what f makes of a copy of an object.
@@ -310,7 +352,7 @@ func (s *Service) change(c *core.Ctx, kind, name string, f func(obj) error) (obj
 	k := kind + "/" + key(c, name)
 	o := s.st.Objects[k]
 	if o == nil {
-		return nil, notFound("%s %s not found.", kind, name)
+		return nil, missing(c, kind, name)
 	}
 	o = maps.Clone(o)
 	if err := f(o); err != nil {
@@ -326,7 +368,7 @@ func (s *Service) drop(c *core.Ctx, kind, name string) error {
 	defer s.mu.Unlock()
 	k := kind + "/" + key(c, name)
 	if s.st.Objects[k] == nil {
-		return notFound("%s %s not found.", kind, name)
+		return missing(c, kind, name)
 	}
 	delete(s.st.Objects, k)
 	delete(s.st.Tags, key(c, arnKinds[kind], name))
@@ -354,7 +396,7 @@ func (s *Service) getter(kind, in, out string) core.Handler {
 		if err != nil {
 			return nil, err
 		}
-		return obj{out: o}, nil
+		return obj{out: shaped(c, kind, o)}, nil
 	})
 }
 
@@ -366,7 +408,11 @@ type pageInput struct {
 // lister serves Get<Kind>s: a page of every object of the kind.
 func (s *Service) lister(kind, out string) core.Handler {
 	return core.H(func(c *core.Ctx, in *pageInput) (any, error) {
-		items, next := page(s.all(c, kind, ""), in.NextToken, in.MaxResults)
+		all := s.all(c, kind, "")
+		for i, o := range all {
+			all[i] = shaped(c, kind, o)
+		}
+		items, next := page(all, in.NextToken, in.MaxResults)
 		return listOut(out, items, next), nil
 	})
 }
@@ -385,9 +431,12 @@ func (s *Service) createDatabase(c *core.Ctx, in *dbInput) (any, error) {
 	}
 	d := maps.Clone(in.DatabaseInput)
 	name := strings.ToLower(str(d["Name"]))
-	d["Name"], d["CatalogId"], d["CreateTime"] = name, c.Account, now()
+	if name == "" {
+		return nil, invalid("Database name cannot be equal to null or empty")
+	}
+	d["Name"], d["CatalogId"], d["CreateTime"], d["DatabaseId"] = name, c.Account, now(), core.RandHex(16)
 	if d["CreateTableDefaultPermissions"] == nil {
-		d["CreateTableDefaultPermissions"] = []obj{{"Principal": obj{"DataLakePrincipalIdentifier": "IAM_ALLOWED_PRINCIPALS"}, "Permissions": []string{"ALL"}}}
+		d["CreateTableDefaultPermissions"] = []obj{{"__type": "PrincipalPermissions", "Principal": obj{"DataLakePrincipalIdentifier": "IAM_ALLOWED_PRINCIPALS"}, "Permissions": []string{"ALL"}}}
 	}
 	return nil, s.put(c, "Database", name, d, in.Tags)
 }
@@ -397,7 +446,7 @@ func (s *Service) getDatabase(c *core.Ctx, in *dbInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return obj{"Database": d}, nil
+	return obj{"Database": shaped(c, "Database", d)}, nil
 }
 
 func (s *Service) updateDatabase(c *core.Ctx, in *dbInput) (any, error) {
@@ -406,7 +455,7 @@ func (s *Service) updateDatabase(c *core.Ctx, in *dbInput) (any, error) {
 	}
 	_, err := s.change(c, "Database", strings.ToLower(in.Name), func(d obj) error {
 		n := maps.Clone(in.DatabaseInput)
-		n["Name"], n["CatalogId"], n["CreateTime"] = d["Name"], d["CatalogId"], d["CreateTime"]
+		n["Name"], n["CatalogId"], n["CreateTime"], n["DatabaseId"] = d["Name"], d["CatalogId"], d["CreateTime"], d["DatabaseId"]
 		n["CreateTableDefaultPermissions"] = cmp.Or(n["CreateTableDefaultPermissions"], d["CreateTableDefaultPermissions"])
 		clear(d)
 		maps.Copy(d, n)
@@ -488,21 +537,30 @@ func (s *Service) createTable(c *core.Ctx, in *tableInput) (any, error) {
 func (s *Service) getTable(c *core.Ctx, in *tableInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if in.Name == "" {
+		return nil, invalid("Table name cannot be equal to null or empty")
+	}
 	t, err := s.table(c, in.DatabaseName, in.Name)
+	if code(err) == "EntityNotFoundException" && s.st.Objects["Database/"+key(c, strings.ToLower(in.DatabaseName))] != nil {
+		err = notFound("Entity Not Found")
+	}
 	if err != nil {
 		return nil, err
 	}
-	return obj{"Table": t.cur()}, nil
+	return obj{"Table": s.tableOut(c, t.cur())}, nil
 }
 
-// matcher compiles a Glue name pattern: a case-insensitive regular
+// matcher compiles a Glue name pattern: a regular
 // expression matching whole names, where a lone * means any characters.
 func matcher(expr string) (*regexp.Regexp, error) {
 	if expr == "" {
 		expr = ".*"
 	}
-	re, err := regexp.Compile("(?i)^(?:" + regexp.MustCompile(`(^|[^.])\*`).ReplaceAllString(expr, "$1.*") + ")$")
+	re, err := regexp.Compile("^(?:" + regexp.MustCompile(`(^|[^.])\*`).ReplaceAllString(expr, "$1.*") + ")$")
 	if err != nil {
+		if i := strings.LastIndex(expr, "["); i >= 0 && !strings.Contains(expr[i:], "]") { // Glue words it as Java does
+			return nil, invalid("Unclosed character class near index %d\n%s\n%s^", len(expr)-1, expr, strings.Repeat(" ", len(expr)-1))
+		}
 		return nil, invalid("Invalid expression %q: %v", expr, err)
 	}
 	return re, nil
@@ -522,7 +580,7 @@ func (s *Service) getTables(c *core.Ctx, in *tableInput) (any, error) {
 	out := []obj{}
 	for _, k := range core.SortedKeys(s.st.Tables) {
 		if t := s.st.Tables[k].cur(); strings.HasPrefix(k, key(c, db, "")) && re.MatchString(str(t["Name"])) {
-			out = append(out, t)
+			out = append(out, s.tableOut(c, t))
 		}
 	}
 	s.mu.Unlock()
@@ -570,7 +628,7 @@ func (s *Service) batchDeleteTable(c *core.Ctx, in *tableInput) (any, error) {
 	for _, name := range in.TablesToDelete {
 		if _, err := s.deleteTable(c, &tableInput{DatabaseName: in.DatabaseName, Name: name}); err != nil {
 			e := core.AsError(err)
-			errs = append(errs, obj{"TableName": name, "ErrorDetail": obj{"ErrorCode": e.Code, "ErrorMessage": e.Msg}})
+			errs = append(errs, obj{"TableName": name, "ErrorDetail": obj{"__type": "ErrorDetail", "ErrorCode": e.Code, "ErrorMessage": strings.TrimSuffix(e.Msg, ".")}})
 		}
 	}
 	return obj{"Errors": errs}, nil
@@ -582,7 +640,7 @@ func (s *Service) getTableVersions(c *core.Ctx, in *tableInput) (any, error) {
 	var out []obj
 	if err == nil {
 		for _, v := range slices.Backward(t.Versions) {
-			out = append(out, obj{"Table": v, "VersionId": v["VersionId"]})
+			out = append(out, obj{"Table": s.tableOut(c, v), "VersionId": v["VersionId"]})
 		}
 	}
 	s.mu.Unlock()
@@ -604,11 +662,11 @@ func (s *Service) getTableVersion(c *core.Ctx, in *tableInput) (any, error) {
 	if in.VersionId != "" {
 		i := slices.IndexFunc(t.Versions, func(v obj) bool { return v["VersionId"] == in.VersionId })
 		if i < 0 {
-			return nil, notFound("Version %s of table %s not found.", in.VersionId, in.TableName)
+			return nil, notFound("Table version not found.")
 		}
 		v = t.Versions[i]
 	}
-	return obj{"TableVersion": obj{"Table": v, "VersionId": v["VersionId"]}}, nil
+	return obj{"TableVersion": obj{"Table": s.tableOut(c, v), "VersionId": v["VersionId"]}}, nil
 }
 
 func (s *Service) getPartitionIndexes(c *core.Ctx, in *tableInput) (any, error) {
@@ -678,7 +736,7 @@ func (s *Service) createPartition(c *core.Ctx, in *partInput) (any, error) {
 // partError is a failed item of a batch partition call.
 func partError(values []string, err error) obj {
 	e := core.AsError(err)
-	return obj{"PartitionValues": values, "ErrorDetail": obj{"ErrorCode": e.Code, "ErrorMessage": e.Msg}}
+	return obj{"PartitionValues": values, "ErrorDetail": obj{"__type": "ErrorDetail", "ErrorCode": e.Code, "ErrorMessage": e.Msg}}
 }
 
 func (s *Service) batchCreatePartition(c *core.Ctx, in *partInput) (any, error) {
@@ -714,9 +772,9 @@ func (s *Service) getPartition(c *core.Ctx, in *partInput) (any, error) {
 	defer s.mu.Unlock()
 	_, p, err := s.partition(c, in, in.PartitionValues)
 	if err != nil {
-		return nil, err
+		return nil, notFound("Cannot find partition.")
 	}
-	return obj{"Partition": p}, nil
+	return obj{"Partition": partOut(p)}, nil
 }
 
 func (s *Service) getPartitions(c *core.Ctx, in *partInput) (any, error) {
@@ -733,7 +791,7 @@ func (s *Service) getPartitions(c *core.Ctx, in *partInput) (any, error) {
 	out := []obj{}
 	for _, k := range core.SortedKeys(t.Partitions) {
 		if p := t.Partitions[k]; keep(strs(p["Values"])) {
-			out = append(out, p)
+			out = append(out, partOut(p))
 		}
 	}
 	s.mu.Unlock()
@@ -750,7 +808,7 @@ func (s *Service) batchGetPartition(c *core.Ctx, in *partInput) (any, error) {
 	out := []obj{}
 	for _, v := range in.PartitionsToGet {
 		if _, p, err := s.partition(c, in, v.Values); err == nil {
-			out = append(out, p)
+			out = append(out, partOut(p))
 		}
 	}
 	return obj{"Partitions": out, "UnprocessedKeys": []obj{}}, nil
@@ -782,6 +840,9 @@ func (s *Service) deletePartition(c *core.Ctx, in *partInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, _, err := s.partition(c, in, in.PartitionValues)
+	if code(err) == "EntityNotFoundException" && strings.HasPrefix(err.Error(), "EntityNotFoundException: Partition") {
+		err = notFound("Partition not found")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -896,7 +957,9 @@ func (s *Service) createJob(c *core.Ctx, in *obj) (any, error) {
 	delete(j, "Tags")
 	at := now()
 	j["CreatedOn"], j["LastModifiedOn"] = at, at
-	j["Timeout"], j["MaxRetries"] = cmp.Or(j["Timeout"], any(float64(2880))), cmp.Or(j["MaxRetries"], any(float64(0)))
+	if err := normalizeJob(j); err != nil {
+		return nil, err
+	}
 	return obj{"Name": j["Name"]}, s.put(c, "Job", str(j["Name"]), j, tagMap(tags))
 }
 
@@ -918,12 +981,13 @@ func (s *Service) startJobRun(c *core.Ctx, in *obj) (any, error) {
 	name := str((*in)["JobName"])
 	j, err := s.get(c, "Job", name)
 	if err != nil {
-		return nil, err
+		return nil, notFound("Failed to start job run due to missing metadata.")
 	}
 	id, at := "jr_"+core.RandHex(32), now()
 	run := obj{"Id": id, "Attempt": 0, "JobName": name, "StartedOn": at, "LastModifiedOn": at, "CompletedOn": at,
 		"JobRunState": "SUCCEEDED", "ExecutionTime": 0, "Timeout": j["Timeout"], "GlueVersion": j["GlueVersion"],
 		"Arguments": cmp.Or((*in)["Arguments"], j["DefaultArguments"]), "WorkerType": j["WorkerType"], "NumberOfWorkers": j["NumberOfWorkers"]}
+	jobRunDefaults(run, j)
 	return obj{"JobRunId": id}, s.put(c, "JobRun", name+"/"+id, run, nil)
 }
 
@@ -940,6 +1004,9 @@ func (s *Service) getJobRuns(c *core.Ctx, in *struct {
 	pageInput
 }) (any, error) {
 	if _, err := s.get(c, "Job", in.JobName); err != nil {
+		return nil, err
+	}
+	if err := checkToken(in.NextToken, "Invalid pagination token."); err != nil {
 		return nil, err
 	}
 	runs := s.all(c, "JobRun", in.JobName+"/")
@@ -971,6 +1038,7 @@ func (s *Service) createConnection(c *core.Ctx, in *connInput) (any, error) {
 	o := maps.Clone(in.ConnectionInput)
 	at := now()
 	o["CreationTime"], o["LastUpdatedTime"], o["Status"] = at, at, "READY"
+	o["ConnectionSchemaVersion"], o["LastUpdatedBy"] = 1, "user/"+c.Principal
 	return nil, s.put(c, "Connection", str(o["Name"]), o, in.Tags)
 }
 
@@ -989,7 +1057,10 @@ func (s *Service) updateConnection(c *core.Ctx, in *connInput) (any, error) {
 }
 
 func (s *Service) deleteConnection(c *core.Ctx, in *connInput) (any, error) {
-	return nil, s.drop(c, "Connection", in.ConnectionName)
+	if err := s.drop(c, "Connection", in.ConnectionName); err != nil {
+		return nil, notFound("Connection not found")
+	}
+	return nil, nil
 }
 
 func (s *Service) createTrigger(c *core.Ctx, in *obj) (any, error) {
@@ -1018,7 +1089,8 @@ func (s *Service) updateTrigger(c *core.Ctx, in *struct {
 }
 
 func (s *Service) deleteTrigger(c *core.Ctx, in *struct{ Name string }) (any, error) {
-	return obj{"Name": in.Name}, s.drop(c, "Trigger", in.Name)
+	s.drop(c, "Trigger", in.Name) // a missing trigger is no error
+	return obj{"Name": in.Name}, nil
 }
 
 func (s *Service) triggerState(state string) func(*core.Ctx, *struct{ Name string }) (any, error) {
@@ -1051,7 +1123,7 @@ func (s *Service) getFunction(c *core.Ctx, in *fnInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return obj{"UserDefinedFunction": f}, nil
+	return obj{"UserDefinedFunction": shaped(c, "Function", f)}, nil
 }
 
 // getFunctions lists the functions of a database (all when none is named) whose names match Pattern.
@@ -1067,6 +1139,10 @@ func (s *Service) getFunctions(c *core.Ctx, in *fnInput) (any, error) {
 	out := []obj{}
 	for _, f := range s.all(c, "Function", prefix) {
 		if re.MatchString(str(f["FunctionName"])) {
+			f = shaped(c, "Function", f)
+			if f["FunctionType"] == "REGULAR_FUNCTION" { // the list shows the type in another spelling
+				f["FunctionType"] = "RegularFunction"
+			}
 			out = append(out, f)
 		}
 	}
@@ -1086,7 +1162,10 @@ func (s *Service) updateFunction(c *core.Ctx, in *fnInput) (any, error) {
 }
 
 func (s *Service) deleteFunction(c *core.Ctx, in *fnInput) (any, error) {
-	return nil, s.drop(c, "Function", strings.ToLower(in.DatabaseName)+"/"+in.FunctionName)
+	if err := s.drop(c, "Function", strings.ToLower(in.DatabaseName)+"/"+in.FunctionName); err != nil {
+		return nil, notFound("Function %s not found", in.FunctionName)
+	}
+	return nil, nil
 }
 
 // ---- tags and settings ----
@@ -1114,6 +1193,19 @@ func (s *Service) tagResource(c *core.Ctx, in *tagInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, region, _, _, _ := core.ParseARN(in.ResourceArn); region != "" && region != c.Region {
+		return nil, invalid("Arn passed doesn't belong to this region.")
+	}
+	if fwd, err := s.tagForward(c, in.ResourceArn); fwd || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		op := "TagResource"
+		if len(in.TagsToAdd) == 0 {
+			op = "UntagResource"
+		}
+		return s.gen.Do(c.Account, c.Region, op, map[string]any{"ResourceArn": in.ResourceArn, "TagsToAdd": jsonAny(in.TagsToAdd), "TagsToRemove": jsonAny(in.TagsToRemove)})
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := maps.Clone(s.st.Tags[k])
@@ -1132,6 +1224,12 @@ func (s *Service) getTags(c *core.Ctx, in *tagInput) (any, error) {
 	k, err := tagKey(c, in.ResourceArn)
 	if err != nil {
 		return nil, err
+	}
+	if fwd, err := s.tagForward(c, in.ResourceArn); fwd || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		return s.gen.Do(c.Account, c.Region, "GetTags", map[string]any{"ResourceArn": in.ResourceArn})
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1157,11 +1255,24 @@ func (s *Service) TaggedResources(account, region string) map[string]map[string]
 }
 
 func (s *Service) getEncryption(c *core.Ctx, _ *struct{}) (any, error) {
-	if o, err := s.get(c, "Encryption", "catalog"); err == nil {
-		return obj{"DataCatalogEncryptionSettings": o}, nil
+	o, err := s.get(c, "Encryption", "catalog")
+	o = maps.Clone(o)
+	if err != nil {
+		o = obj{}
 	}
-	return obj{"DataCatalogEncryptionSettings": obj{"EncryptionAtRest": obj{"CatalogEncryptionMode": "DISABLED"},
-		"ConnectionPasswordEncryption": obj{"ReturnConnectionPasswordEncrypted": false}}}, nil
+	o["EncryptionAtRest"] = cmp.Or(o["EncryptionAtRest"], any(obj{"CatalogEncryptionMode": "DISABLED"}))
+	o["EncryptedCatalogSearchStatus"] = cmp.Or(o["EncryptedCatalogSearchStatus"], any("NOT_ENABLED"))
+	pw, _ := o["ConnectionPasswordEncryption"].(obj)
+	pw = maps.Clone(pw)
+	if pw == nil {
+		pw = obj{}
+	}
+	pw["ReturnConnectionPasswordEncrypted"] = cmp.Or(pw["ReturnConnectionPasswordEncrypted"], any(false))
+	if pw["ReturnConnectionPasswordEncrypted"] == true {
+		pw["AwsKmsKeyId"] = cmp.Or(pw["AwsKmsKeyId"], any("alias/aws/glue"))
+	}
+	o["ConnectionPasswordEncryption"] = pw
+	return obj{"DataCatalogEncryptionSettings": o}, nil
 }
 
 func (s *Service) putEncryption(c *core.Ctx, in *struct{ DataCatalogEncryptionSettings obj }) (any, error) {
@@ -1221,4 +1332,36 @@ func (s *Service) Inspect(kind, id string) any {
 		}
 	}
 	return nil
+}
+
+// tagForward says whether the resource of an ARN belongs to the model engine (not to this package), and
+// refuses the ARN of a catalog object that does not exist.
+func (s *Service) tagForward(c *core.Ctx, arn string) (bool, error) {
+	_, _, _, res, _ := core.ParseARN(arn)
+	typ, name, _ := strings.Cut(res, "/")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch typ {
+	case "job", "trigger", "crawler", "connection", "registry", "schema", "database":
+		kind := strings.ToUpper(typ[:1]) + typ[1:]
+		if s.st.Objects[kind+"/"+key(c, name)] == nil {
+			return false, missing(c, kind, name)
+		}
+	case "table":
+		db, tbl, _ := strings.Cut(name, "/")
+		if s.st.Tables[key(c, strings.ToLower(db), strings.ToLower(tbl))] == nil {
+			return false, notFound("Entity Not Found")
+		}
+	default:
+		return true, nil
+	}
+	return false, nil
+}
+
+// jsonAny turns a Go value into the JSON types the model engine reads (maps and lists of any).
+func jsonAny(v any) any {
+	b, _ := json.Marshal(v)
+	var out any
+	json.Unmarshal(b, &out)
+	return out
 }

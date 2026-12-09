@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -30,6 +32,9 @@ const (
 func (m *model) wireOf(r *http.Request) int {
 	if strings.HasPrefix(r.Header.Get("Smithy-Protocol"), "rpc-v2-cbor") {
 		return wCBOR
+	}
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") && m.meta.Protocol == "json" {
+		return wQuery // a Query request to an awsQueryCompatible service, even with an X-Amz-Target left on it
 	}
 	if r.Header.Get("X-Amz-Target") != "" {
 		return wJSON // JSON also reaches Query services in-process (Hub.Call)
@@ -57,7 +62,7 @@ func normTime(v any) (string, bool) {
 	var t time.Time
 	switch x := v.(type) {
 	case float64:
-		t = time.UnixMilli(int64(x * 1000))
+		t = time.UnixMicro(int64(math.Round(x * 1e6))) // microseconds kept: a client may send them
 	case string:
 		var err error
 		if t, err = time.Parse(time.RFC3339Nano, x); err != nil {
@@ -66,7 +71,7 @@ func normTime(v any) (string, bool) {
 				if err != nil {
 					return "", false
 				}
-				t = time.UnixMilli(int64(f * 1000))
+				t = time.UnixMicro(int64(math.Round(f * 1e6)))
 			}
 		}
 	default:
@@ -217,6 +222,10 @@ func toJSON(r *ref, sh *shape, v any, loc, rest bool) any {
 		out := map[string]any{}
 		for n, x := range mm {
 			mr := sh.Members[n]
+			if n == "__type" && mr == nil && x != nil { // a service that names the type of a structure in its answers (Transfer's workflow steps)
+				out[n] = x
+				continue
+			}
 			if mr == nil || x == nil || (rest && mr.Location != "") {
 				continue
 			}
@@ -923,14 +932,65 @@ func (m *model) jsonVersion() string {
 	return "1.0"
 }
 
+// restJSONTypes are the REST-JSON services that AWS answers with another content-type than application/json.
+var restJSONTypes = map[string]string{"amp": "application/x-amz-json-1.1"}
+
+// restJSONOpTypes are the operations ("service/Operation") that AWS answers with another content-type than the rest
+// of their service: CloudWatch RUM's reads and deletes use x-amz-json-1.1, its other calls application/json.
+var restJSONOpTypes = map[string]string{}
+
+func init() {
+	for _, op := range []string{"BatchDeleteRumMetricDefinitions", "BatchGetRumMetricDefinitions", "DeleteAppMonitor", "DeleteResourcePolicy",
+		"DeleteRumMetricsDestination", "GetAppMonitor", "GetResourcePolicy", "ListAppMonitors", "ListRumMetricsDestinations"} {
+		restJSONOpTypes["rum/"+op] = "application/x-amz-json-1.1"
+	}
+}
+
+func (m *model) restJSONType(op string) string {
+	if t := restJSONOpTypes[m.meta.Name+"/"+op]; t != "" {
+		return t
+	}
+	if t := restJSONTypes[m.meta.Name]; t != "" {
+		return t
+	}
+	return "application/json"
+}
+
+// messageKey is the member that holds the message of the error code: the one its exception shape
+// declares ("Message" or "message"). A code the model does not know gets "message".
+func (m *model) messageKey(code string) string {
+	if k := msgKeys[m.meta.Name+"/"+code]; k != "" {
+		return k
+	}
+	for _, sh := range m.errs {
+		if sh.Name == code || (sh.Error != nil && sh.Error.Code == code) {
+			for _, k := range []string{"Message", "message"} {
+				if sh.Members[k] != nil {
+					return k
+				}
+			}
+		}
+	}
+	return "message"
+}
+
+// msgKeys are the message members of errors the model has no shape for ("service/Code"), where it is not "message".
+var msgKeys = map[string]string{"wafv2/AccessDeniedException": "Message"}
+
+// respCodes are the success statuses AWS answers with where the API model says another one ("service/Operation").
+var respCodes = map[string]int{}
+
 func (s *Service) respondREST(w http.ResponseWriter, m *model, wire int, op *operation, out map[string]any) {
 	status := op.HTTP.ResponseCode
+	if code, ok := respCodes[m.meta.Name+"/"+op.Name]; ok {
+		status = code
+	}
 	if status == 0 {
 		status = 200
 	}
 	sh := op.out
 	var body []byte
-	ct := "application/json"
+	ct := m.restJSONType(op.Name)
 	if wire == wRestXML {
 		ct = "application/xml"
 	}
@@ -1008,7 +1068,12 @@ func (m *model) writeErr(w http.ResponseWriter, c *core.Ctx, wire int, err error
 	e := core.AsError(err)
 	switch wire {
 	case wJSON:
-		core.WriteJSONError(w, c, m.jsonVersion(), e)
+		var x *core.ErrorWith // an error that carries more members (EMR's ErrorCode)
+		if errors.As(err, &x) {
+			core.WriteJSONErrorExtra(w, c, m.jsonVersion(), e, m.messageKey(e.Code), x.Extra)
+			return
+		}
+		core.WriteJSONErrorKey(w, c, m.jsonVersion(), e, m.messageKey(e.Code))
 	case wCBOR:
 		c.ErrCode = e.Code
 		cborReply(w, e.Status, map[string]string{"__type": e.Code, "message": e.Msg})
@@ -1021,7 +1086,16 @@ func (m *model) writeErr(w http.ResponseWriter, c *core.Ctx, wire int, err error
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>`+"\n"+`<Response><Errors><Error><Code>%s</Code><Message>%s</Message></Error></Errors><RequestID>%s</RequestID></Response>`,
 			xmlEsc.Replace(e.Code), xmlEsc.Replace(e.Msg), c.RequestID)
 	case wRestJSON:
-		core.RESTJSONError(w, c, e)
+		if m.meta.Name == "backup" { // AWS Backup's errors carry Code and Context members and no Type
+			bkWriteErr(w, c, err)
+			return
+		}
+		var x *core.ErrorWith // an error that carries more members (X-Ray's ResourceName)
+		if errors.As(err, &x) && (m.meta.Name == "xray" || m.meta.Name == "rum") {
+			core.RESTJSONErrorExtra(w, c, x, m.restJSONType(c.Op))
+			return
+		}
+		core.RESTJSONErrorAs(w, c, e, m.restJSONType(c.Op))
 	default:
 		c.ErrCode = e.Code
 		kind := "Sender"

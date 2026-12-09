@@ -152,7 +152,7 @@ func TestApprovalAndLambda(t *testing.T) {
 		ArtifactStore: &types.ArtifactStore{Type: types.ArtifactStoreTypeS3, Location: aws.String("artifacts")},
 		Stages:        []types.StageDeclaration{source(), stage("Approve", act("Gate", "Approval", "Manual", nil, "", "")), stage("Notify", invoke)}}
 	created := must(c.CreatePipeline(ctx, &codepipeline.CreatePipelineInput{Pipeline: decl, Tags: []types.Tag{{Key: aws.String("team"), Value: aws.String("web")}}}))
-	if *created.Pipeline.Version != 1 || *created.Pipeline.Stages[1].Actions[0].RunOrder != 1 || created.Pipeline.PipelineType != types.PipelineTypeV1 {
+	if *created.Pipeline.Version != 1 || *created.Pipeline.Stages[1].Actions[0].RunOrder != 1 || created.Pipeline.PipelineType != types.PipelineTypeV2 {
 		t.Fatalf("created %+v", created.Pipeline)
 	}
 	_, err := c.CreatePipeline(ctx, &codepipeline.CreatePipelineInput{Pipeline: decl})
@@ -166,6 +166,15 @@ func TestApprovalAndLambda(t *testing.T) {
 	if tags := must(c.ListTagsForResource(ctx, &codepipeline.ListTagsForResourceInput{ResourceArn: got.Metadata.PipelineArn})).Tags; len(tags) != 1 || *tags[0].Value != "web" {
 		t.Fatalf("tags %+v", tags)
 	}
+
+	// CreatePipeline starts one execution; stop it so the runs below are the only ones
+	first := must(c.ListPipelineExecutions(ctx, &codepipeline.ListPipelineExecutionsInput{PipelineName: aws.String("release")})).PipelineExecutionSummaries
+	if len(first) != 1 || first[0].Trigger.TriggerType != types.TriggerTypeCreatePipeline {
+		t.Fatalf("executions after create: %+v", first)
+	}
+	token(t, c, "release")
+	must(c.StopPipelineExecution(ctx, &codepipeline.StopPipelineExecutionInput{PipelineName: aws.String("release"), PipelineExecutionId: first[0].PipelineExecutionId, Abandon: true}))
+	wait(t, c, "release", *first[0].PipelineExecutionId, time.Minute)
 
 	// approved: the function runs and reports back
 	id := *must(c.StartPipelineExecution(ctx, &codepipeline.StartPipelineExecutionInput{Name: aws.String("release")})).PipelineExecutionId
@@ -228,7 +237,7 @@ func TestApprovalAndLambda(t *testing.T) {
 	if x := wait(t, c, "release", id, time.Minute); x.Status != types.PipelineExecutionStatusFailed || !strings.Contains(*x.StatusSummary, "asked to fail") {
 		t.Fatalf("failing function: %s %v", x.Status, aws.ToString(x.StatusSummary))
 	}
-	if list := must(c.ListPipelineExecutions(ctx, &codepipeline.ListPipelineExecutionsInput{PipelineName: aws.String("release")})).PipelineExecutionSummaries; len(list) != 4 || *list[0].PipelineExecutionId != id {
+	if list := must(c.ListPipelineExecutions(ctx, &codepipeline.ListPipelineExecutionsInput{PipelineName: aws.String("release")})).PipelineExecutionSummaries; len(list) != 5 || *list[0].PipelineExecutionId != id {
 		t.Fatalf("executions %+v", list)
 	}
 	must(c.DeletePipeline(ctx, &codepipeline.DeletePipelineInput{Name: aws.String("release")}))
@@ -337,12 +346,12 @@ func TestS3SourcePolling(t *testing.T) {
 		return len(must(c.ListPipelineExecutions(ctx, &codepipeline.ListPipelineExecutionsInput{PipelineName: aws.String("p")})).PipelineExecutionSummaries)
 	}
 	time.Sleep(2500 * time.Millisecond) // the first look records the object
-	if n := count(); n != 0 {
+	if n := count(); n != 1 {           // the run CreatePipeline starts
 		t.Fatalf("%d executions before any change", n)
 	}
 	put("two")
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
-		if count() > 0 {
+		if count() > 1 {
 			return
 		}
 	}

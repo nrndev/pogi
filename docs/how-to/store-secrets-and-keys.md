@@ -240,9 +240,9 @@ Run `pogi cert` to see where the CA file is and how to trust it for your whole s
 
 ## Limits
 
-- Secrets Manager stores replication settings but does not replicate.
+- Secrets Manager rotation calls your rotation Lambda function, so it needs Docker. Without a Lambda function, RotateSecret fails, as on AWS.
 - Parameter Store has no parameter policies.
-- KMS has no grants, imported key material or multi-region keys.
+- KMS stores and lists grants but does not enforce them as permissions. It has no multi-region keys, custom key stores or ML-KEM-512.
 - Secret Manager stores rotation and notification settings but does not act on them.
 - Cloud KMS has no raw encryption, import jobs, or ED25519 and post-quantum keys.
 - Key Vault has no certificate issuers or key release.

@@ -11,11 +11,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/transfer"
 	"github.com/aws/aws-sdk-go-v2/service/transfer/types"
+	"github.com/aws/smithy-go"
 	"github.com/nrndev/pogi"
 	"github.com/nrndev/pogi/internal/awstest"
 	"github.com/pkg/sftp"
@@ -88,7 +90,7 @@ func TestTransferSFTP(t *testing.T) {
 	login := func(user string, signer ssh.Signer) (*sftp.Client, error) {
 		conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{User: user, Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
 			HostKeyCallback: func(_ string, _ net.Addr, k ssh.PublicKey) error {
-				if ssh.FingerprintSHA256(k) != fingerprint {
+				if ssh.FingerprintSHA256(k) != strings.TrimRight(fingerprint, "=") { // AWS writes the fingerprint with its base64 padding
 					return errors.New("host key is not the server's")
 				}
 				return nil
@@ -290,6 +292,12 @@ func TestTransferSFTP(t *testing.T) {
 	if _, err := c.StartServer(ctx, &transfer.StartServerInput{ServerId: sv.ServerId}); err != nil {
 		t.Fatal(err)
 	}
+	for range 50 { // a started server is STARTING for a moment, and takes no logins
+		if ds, _ = c.DescribeServer(ctx, &transfer.DescribeServerInput{ServerId: sv.ServerId}); ds.Server.State == types.StateOnline {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if cl, err := login("alice", aliceKey); err != nil {
 		t.Fatalf("login after start: %v", err)
 	} else {
@@ -334,5 +342,82 @@ func TestTransferSFTP(t *testing.T) {
 	}
 	if _, err := c.DescribeUser(ctx, &transfer.DescribeUserInput{ServerId: sv.ServerId, UserName: aws.String("bob")}); !errors.As(err, &nf) {
 		t.Fatalf("a deleted server's user: %T %v", err, err)
+	}
+}
+
+// TestTransferErrors checks AWS's wording: a missing thing is "Unknown ..." with Resource and ResourceType, a bad
+// input is a ValidationException, and the settings AWS refuses are refused.
+func TestTransferErrors(t *testing.T) {
+	srv := pogi.Start(t)
+	c := transfer.NewFromConfig(awstest.Config(t, srv.URL))
+	ctx := context.Background()
+	code := func(err error) (string, string) {
+		var ae smithy.APIError
+		if !errors.As(err, &ae) {
+			t.Fatalf("not an API error: %v", err)
+		}
+		return ae.ErrorCode(), ae.ErrorMessage()
+	}
+	ghost := aws.String("s-00000000000000000")
+	_, err := c.DescribeServer(ctx, &transfer.DescribeServerInput{ServerId: ghost})
+	if k, m := code(err); k != "ResourceNotFoundException" || m != "Unknown server" {
+		t.Fatalf("describe a missing server: %s %s", k, m)
+	}
+	var nf *types.ResourceNotFoundException
+	if !errors.As(err, &nf) || aws.ToString(nf.Resource) != "s-00000000000000000" || aws.ToString(nf.ResourceType) != "Server" {
+		t.Fatalf("resource members: %+v", nf)
+	}
+	if _, err := c.ListUsers(ctx, &transfer.ListUsersInput{ServerId: ghost}); err == nil {
+		t.Fatal("ListUsers on a missing server succeeded")
+	}
+	if _, err := c.DescribeServer(ctx, &transfer.DescribeServerInput{ServerId: aws.String("s-xyz00000000000000")}); err == nil {
+		t.Fatal("a server id that breaks its pattern was accepted")
+	} else if k, _ := code(err); k != "ValidationException" {
+		t.Fatalf("bad server id: %s", k)
+	}
+	if _, err := c.CreateServer(ctx, &transfer.CreateServerInput{Protocols: []types.Protocol{types.ProtocolFtp}}); err == nil {
+		t.Fatal("FTP on a service-managed server was accepted")
+	} else if _, m := code(err); m != "FTP and FTPS protocols unsupported for IdentityProviderType SERVICE_MANAGED" {
+		t.Fatalf("FTP message: %s", m)
+	}
+	sv, err := c.CreateServer(ctx, &transfer.CreateServerInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := c.DescribeServer(ctx, &transfer.DescribeServerInput{ServerId: sv.ServerId})
+	if err != nil || d.Server.IpAddressType != types.IpAddressTypeIpv4 || d.Server.ProtocolDetails == nil || d.Server.S3StorageOptions == nil {
+		t.Fatalf("server defaults: %v %+v", err, d)
+	}
+	if _, err := c.UpdateServer(ctx, &transfer.UpdateServerInput{ServerId: sv.ServerId, IpAddressType: types.IpAddressTypeDualstack}); err == nil {
+		t.Fatal("IpAddressType changed on a running server")
+	}
+	// a stopped server goes STARTING, then ONLINE
+	if _, err := c.StopServer(ctx, &transfer.StopServerInput{ServerId: sv.ServerId}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.StartServer(ctx, &transfer.StartServerInput{ServerId: sv.ServerId}); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := c.DescribeServer(ctx, &transfer.DescribeServerInput{ServerId: sv.ServerId}); d.Server.State != types.StateStarting {
+		t.Fatalf("state after start: %s", d.Server.State)
+	}
+	hk, err := c.ListHostKeys(ctx, &transfer.ListHostKeysInput{ServerId: sv.ServerId})
+	if err != nil || len(hk.HostKeys) != 1 || aws.ToString(hk.HostKeys[0].Type) != "ssh-rsa" {
+		t.Fatalf("host keys: %v %+v", err, hk)
+	}
+	// logical home directories: overlapping entries are refused
+	_, err = c.CreateUser(ctx, &transfer.CreateUserInput{ServerId: sv.ServerId, UserName: aws.String("user"), Role: aws.String("arn:aws:iam::000000000000:role/r"),
+		HomeDirectoryType: types.HomeDirectoryTypeLogical, HomeDirectoryMappings: []types.HomeDirectoryMapEntry{
+			{Entry: aws.String("/"), Target: aws.String("/b/a")}, {Entry: aws.String("/inbound"), Target: aws.String("/b/i")}}})
+	if _, m := code(err); m != "[Contains overlapping mapping with: /inbound]" {
+		t.Fatalf("overlap message: %q", m)
+	}
+	if p, err := c.DescribeSecurityPolicy(ctx, &transfer.DescribeSecurityPolicyInput{SecurityPolicyName: aws.String("TransferSecurityPolicy-2024-01")}); err != nil || len(p.SecurityPolicy.SshKexs) == 0 {
+		t.Fatalf("security policy: %v", err)
+	}
+	if _, err := c.DescribeWebAppCustomization(ctx, &transfer.DescribeWebAppCustomizationInput{WebAppId: aws.String("webapp-00000000000000000")}); err == nil {
+		t.Fatal("customization of a missing web app")
+	} else if _, m := code(err); m != "Unknown WebApp" {
+		t.Fatalf("web app message: %s", m)
 	}
 }

@@ -7,17 +7,30 @@ package redshift
 import (
 	"cmp"
 	"encoding/base64"
+	"errors"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/nrndev/pogi/internal/aws/rds"
 	"github.com/nrndev/pogi/internal/core"
 )
 
+// checkMax refuses a MaxRecords under 20. ponytail: an explicit MaxRecords=0 reads as unset.
+func checkMax(max int) error {
+	if max != 0 && max < 20 {
+		return invalid("Invalid value for max records. Must be between 20 and 100")
+	}
+	return nil
+}
+
 // page is rds.Page with an opaque marker (the key, base64): a marker that
 // is not one is refused, as AWS refuses a made-up one.
 func page[T any](items []T, key func(T) string, marker string, max int) ([]T, string, error) {
+	if err := checkMax(max); err != nil {
+		return nil, "", err
+	}
 	if marker != "" {
 		b, err := base64.RawURLEncoding.DecodeString(marker)
 		if err != nil {
@@ -44,7 +57,7 @@ type CopyStatus struct {
 type CopyGrant struct {
 	SnapshotCopyGrantName string
 	KmsKeyId              string
-	Tags                  []rds.Tag
+	Tags                  []rds.Tag `query:",empty"`
 }
 
 // Schedule is a snapshot schedule; ScheduleDefinitions are rate() or cron() expressions.
@@ -52,9 +65,9 @@ type Schedule struct {
 	ScheduleDefinitions    []string
 	ScheduleIdentifier     string
 	ScheduleDescription    string
-	Tags                   []rds.Tag
+	Tags                   []rds.Tag `query:",empty"`
 	AssociatedClusterCount int
-	AssociatedClusters     []ClusterAssociation
+	AssociatedClusters     []ClusterAssociation `query:",empty"`
 }
 
 // ClusterAssociation is a cluster a schedule is set on.
@@ -97,7 +110,7 @@ func (s *Service) enableSnapshotCopy(c *core.Ctx, in *struct {
 	case manual < -1 || manual > 3653:
 		return nil, invalid("ManualSnapshotRetentionPeriod must be -1 or between 1 and 3653 days.")
 	case in.SnapshotCopyGrantName != "" && s.st.Grants[key(c, in.SnapshotCopyGrantName)] == nil:
-		return nil, fault("SnapshotCopyGrantNotFoundFault", 404, "Snapshot copy grant %s not found.", in.SnapshotCopyGrantName)
+		return nil, fault("SnapshotCopyGrantNotFoundFault", 404, "Snapshot copy grant '%s' not found.", in.SnapshotCopyGrantName)
 	}
 	cl.ClusterSnapshotCopyStatus = &CopyStatus{in.DestinationRegion, days, manual, in.SnapshotCopyGrantName}
 	return map[string]any{"Cluster": view(cl)}, nil
@@ -154,12 +167,18 @@ func (s *Service) createCopyGrant(c *core.Ctx, in *struct {
 	if err := rds.ValidID("SnapshotCopyGrantName", name, 63); err != nil {
 		return nil, err
 	}
+	var meta struct{ KeyMetadata struct{ Arn string } }
+	err := s.hub.Call(c.Account, c.Region, "TrentService", "DescribeKey", map[string]string{"KeyId": cmp.Or(in.KmsKeyId, "alias/aws/redshift")}, &meta)
+	var ke *core.Error
+	if errors.As(err, &ke) && ke.Code != "ServiceNotEnabled" && in.KmsKeyId != "" {
+		return nil, invalid("Unable to create snapshot copy grant. The KMS key '%s' does not exist or is inaccessible.", in.KmsKeyId)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.st.Grants[key(c, name)] != nil {
-		return nil, fault("SnapshotCopyGrantAlreadyExistsFault", 400, "Snapshot copy grant %s already exists.", name)
+		return nil, fault("SnapshotCopyGrantAlreadyExistsFault", 400, "Cannot create the snapshot copy grant because a grant with the identifier '%s' already exists.", name)
 	}
-	g := &CopyGrant{SnapshotCopyGrantName: name, KmsKeyId: cmp.Or(in.KmsKeyId, core.ARN("kms", c.Region, c.Account, "alias/aws/redshift")), Tags: in.Tags}
+	g := &CopyGrant{SnapshotCopyGrantName: name, KmsKeyId: cmp.Or(in.KmsKeyId, meta.KeyMetadata.Arn, core.ARN("kms", c.Region, c.Account, "alias/aws/redshift")), Tags: in.Tags}
 	s.st.Grants[key(c, name)] = g
 	return map[string]any{"SnapshotCopyGrant": rds.Clone(g)}, nil
 }
@@ -177,13 +196,13 @@ func (s *Service) describeCopyGrants(c *core.Ctx, in *struct {
 		}
 	}
 	if in.SnapshotCopyGrantName != "" && len(list) == 0 {
-		return nil, fault("SnapshotCopyGrantNotFoundFault", 404, "Snapshot copy grant %s not found.", in.SnapshotCopyGrantName)
+		return nil, fault("SnapshotCopyGrantNotFoundFault", 400, "Snapshot copy grant '%s' not found.", in.SnapshotCopyGrantName)
 	}
 	list, marker, err := page(list, func(g *CopyGrant) string { return g.SnapshotCopyGrantName }, in.Marker, in.MaxRecords)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"SnapshotCopyGrants": each(list, rds.Clone[CopyGrant]), "Marker": marker}, nil
+	return map[string]any{"SnapshotCopyGrants": listed(each(list, rds.Clone[CopyGrant])), "Marker": marker}, nil
 }
 
 func (s *Service) deleteCopyGrant(c *core.Ctx, in *struct{ SnapshotCopyGrantName string }) (any, error) {
@@ -191,7 +210,7 @@ func (s *Service) deleteCopyGrant(c *core.Ctx, in *struct{ SnapshotCopyGrantName
 	defer s.mu.Unlock()
 	k := key(c, in.SnapshotCopyGrantName)
 	if s.st.Grants[k] == nil {
-		return nil, fault("SnapshotCopyGrantNotFoundFault", 404, "Snapshot copy grant %s not found.", in.SnapshotCopyGrantName)
+		return nil, fault("SnapshotCopyGrantNotFoundFault", 400, "Snapshot copy grant not found: '%s'.", in.SnapshotCopyGrantName)
 	}
 	for _, cl := range s.st.Clusters {
 		if st := cl.ClusterSnapshotCopyStatus; st != nil && strings.EqualFold(st.SnapshotCopyGrantName, in.SnapshotCopyGrantName) {
@@ -204,15 +223,19 @@ func (s *Service) deleteCopyGrant(c *core.Ctx, in *struct{ SnapshotCopyGrantName
 
 // ---- snapshot schedules ----
 
-var scheduleDef = regexp.MustCompile(`^(rate\(\d+ (minute|minutes|hour|hours|day|days)\)|cron\(.+\))$`)
+var scheduleDef = regexp.MustCompile(`^(?:(rate)\((\d+) (minutes?|hours?|days?)\)|cron\(.+\))$`)
 
 func checkDefinitions(defs []string) error {
 	if len(defs) == 0 {
-		return fault("InvalidScheduleFault", 400, "At least one schedule definition is required.")
+		return fault("InvalidSchedule", 400, "At least one schedule definition is required.")
 	}
 	for _, d := range defs {
-		if !scheduleDef.MatchString(d) {
-			return fault("InvalidScheduleFault", 400, "The schedule %q is not a rate() or cron() expression.", d)
+		m := scheduleDef.FindStringSubmatch(d)
+		if m == nil {
+			return fault("InvalidSchedule", 400, "The schedule %q is not a rate() or cron() expression.", d)
+		}
+		if n, _ := strconv.Atoi(m[2]); m[1] != "" && n*map[string]int{"minute": 1, "hour": 60, "day": 1440}[strings.TrimSuffix(m[3], "s")] < 60 {
+			return fault("InvalidSchedule", 400, "Schedule interval %s is less than minimum interval of 60 minutes", d)
 		}
 	}
 	return nil
@@ -223,7 +246,7 @@ func (s *Service) schedule(c *core.Ctx, id string) (*Schedule, error) {
 	if sc := s.st.Schedules[key(c, id)]; sc != nil {
 		return sc, nil
 	}
-	return nil, fault("SnapshotScheduleNotFoundFault", 404, "Snapshot schedule %s not found.", id)
+	return nil, fault("SnapshotScheduleNotFound", 400, "No snapshot schedule found for schedule identifier %s", id)
 }
 
 // scheduleView is a schedule with its clusters, worked out from the clusters; lock held.
@@ -254,7 +277,7 @@ func (s *Service) createSchedule(c *core.Ctx, in *struct {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.st.Schedules[key(c, in.ScheduleIdentifier)] != nil {
-		return nil, fault("SnapshotScheduleAlreadyExistsFault", 400, "Snapshot schedule %s already exists.", in.ScheduleIdentifier)
+		return nil, fault("SnapshotScheduleAlreadyExists", 400, "Snapshot schedule %s already exists.", in.ScheduleIdentifier)
 	}
 	sc := &Schedule{ScheduleDefinitions: in.ScheduleDefinitions, ScheduleIdentifier: in.ScheduleIdentifier, ScheduleDescription: in.ScheduleDescription, Tags: in.Tags}
 	s.st.Schedules[key(c, in.ScheduleIdentifier)] = sc
@@ -295,14 +318,11 @@ func (s *Service) describeSchedules(c *core.Ctx, in *struct {
 		}
 		list = append(list, v)
 	}
-	if in.ScheduleIdentifier != "" && len(list) == 0 {
-		return nil, fault("SnapshotScheduleNotFoundFault", 404, "Snapshot schedule %s not found.", in.ScheduleIdentifier)
-	}
 	list, marker, err := page(list, func(sc *Schedule) string { return sc.ScheduleIdentifier }, in.Marker, in.MaxRecords)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"SnapshotSchedules": list, "Marker": marker}, nil
+	return map[string]any{"SnapshotSchedules": listed(list), "Marker": marker}, nil
 }
 
 func (s *Service) deleteSchedule(c *core.Ctx, in *struct{ ScheduleIdentifier string }) (any, error) {
@@ -310,10 +330,10 @@ func (s *Service) deleteSchedule(c *core.Ctx, in *struct{ ScheduleIdentifier str
 	defer s.mu.Unlock()
 	sc, err := s.schedule(c, in.ScheduleIdentifier)
 	if err != nil {
-		return nil, err
+		return nil, fault("SnapshotScheduleNotFound", 400, "Schedule not found for schedule identifier %s", in.ScheduleIdentifier)
 	}
 	if s.scheduleView(c, sc).AssociatedClusterCount > 0 {
-		return nil, fault("SnapshotScheduleActiveFault", 400, "Snapshot schedule %s is set on a cluster.", in.ScheduleIdentifier)
+		return nil, fault("InvalidClusterSnapshotScheduleState", 400, "Snapshot schedule %s is set on a cluster.", in.ScheduleIdentifier)
 	}
 	delete(s.st.Schedules, key(c, in.ScheduleIdentifier))
 	return nil, nil

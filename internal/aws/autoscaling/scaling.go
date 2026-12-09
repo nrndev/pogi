@@ -37,7 +37,7 @@ type Customized struct {
 type Tracking struct {
 	PredefinedMetricSpecification *Predefined `json:",omitempty"`
 	CustomizedMetricSpecification *Customized `json:",omitempty"`
-	TargetValue                   float64
+	TargetValue                   float64     `query:",double"`
 	DisableScaleIn                bool
 	ScaleOutCooldown              *int `json:",omitempty"`
 	ScaleInCooldown               *int `json:",omitempty"`
@@ -45,8 +45,8 @@ type Tracking struct {
 
 // StepAdjustment is one step of a step scaling policy.
 type StepAdjustment struct {
-	MetricIntervalLowerBound *float64 `json:",omitempty"`
-	MetricIntervalUpperBound *float64 `json:",omitempty"`
+	MetricIntervalLowerBound *float64 `json:",omitempty" query:",double"`
+	MetricIntervalUpperBound *float64 `json:",omitempty" query:",double"`
 	ScalingAdjustment        int
 }
 

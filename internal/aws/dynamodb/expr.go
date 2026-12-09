@@ -2,7 +2,9 @@ package dynamodb
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"math"
 	"math/big"
 	"regexp"
 	"slices"
@@ -116,11 +118,15 @@ func (v *Value) check() error {
 				return err
 			}
 		}
-		return checkSet("number", v.NS)
+		return checkSet("number", v.NS, "")
 	case v.SS != nil:
-		return checkSet("string", v.SS)
+		return checkSet("string", v.SS, quoted(v.SS, ", "))
 	case v.BS != nil:
-		return checkSet("binary", members(v))
+		enc := make([]string, len(v.BS))
+		for i, b := range v.BS {
+			enc[i] = base64.StdEncoding.EncodeToString(b)
+		}
+		return checkSet("binary", members(v), quoted(enc, ",")+"of type BS")
 	}
 	for _, x := range v.M {
 		if err := x.check(); err != nil {
@@ -135,14 +141,28 @@ func (v *Value) check() error {
 	return nil
 }
 
-func checkSet(kind string, xs []string) error {
+// quoted renders set members the way DynamoDB prints them in a duplicate-member error.
+func quoted(xs []string, sep string) string {
+	q := make([]string, len(xs))
+	for i, x := range xs {
+		q[i] = strconv.Quote(x)
+	}
+	return "[" + strings.Join(q, sep) + "]"
+}
+
+// checkSet rejects an empty set or one with a repeated member. shown is how the set is printed in the
+// duplicate error; number sets are not printed.
+func checkSet(kind string, xs []string, shown string) error {
 	if len(xs) == 0 {
 		return errVal("One or more parameter values were invalid: An %s set  may not be empty", kind)
 	}
 	seen := map[string]bool{}
 	for _, x := range xs {
 		if seen[x] {
-			return errVal("One or more parameter values were invalid: Input collection [%s] contains duplicates.", strings.Join(xs, ", "))
+			if shown == "" {
+				return errVal("One or more parameter values were invalid: Input collection contains duplicates.")
+			}
+			return errVal("One or more parameter values were invalid: Input collection %s contains duplicates.", shown)
 		}
 		seen[x] = true
 	}
@@ -158,12 +178,34 @@ func checkItem(it Item) error {
 	return nil
 }
 
-var numRe = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d{1,4})?$`)
+var numRe = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)(?:[eE]([+-]?\d+))?$`)
+
+// numPhrases start the messages about a bad number. They are not wrapped like other bad values.
+var numPhrases = []string{"The parameter cannot be converted to a numeric value", "Number overflow", "Number underflow", "Attempting to store more than 38"}
+
+func isNumErr(err error) bool {
+	m := core.AsError(err).Msg
+	return slices.ContainsFunc(numPhrases, func(p string) bool { return strings.HasPrefix(m, p) })
+}
 
 // canon returns a number the way DynamoDB stores it: "01.50" → "1.5", "1e2" → "100".
 func canon(n string) (string, error) {
-	if !numRe.MatchString(n) { // before SetString: the regexp bounds the exponent
-		return "", errVal("A value provided cannot be converted into a number")
+	m := numRe.FindStringSubmatch(n)
+	if m == nil {
+		return "", errVal("The parameter cannot be converted to a numeric value: %s", n)
+	}
+	exp, ok := new(big.Int).SetString(m[2], 10)
+	if m[2] != "" && (!ok || !exp.IsInt64() || exp.Int64() > math.MaxInt32 || exp.Int64() < math.MinInt32) {
+		return "", errVal("The parameter cannot be converted to a numeric value: %s", n)
+	}
+	if m[2] != "" && (exp.Int64() > 1000 || exp.Int64() < -1000) { // too far to build; only the sign of the exponent matters
+		if strings.Trim(n[:strings.IndexAny(n, "eE")], "+-.0") == "" {
+			return "0", nil
+		}
+		if exp.Sign() > 0 {
+			return "", errVal("Number overflow. Attempting to store a number with magnitude larger than supported range")
+		}
+		return "", errVal("Number underflow. Attempting to store a number with magnitude smaller than supported range")
 	}
 	r, _ := new(big.Rat).SetString(n)
 	return ratNum(r)
@@ -533,6 +575,9 @@ func newExprs(names map[string]string, values map[string]*Value) (*exprs, error)
 	}
 	for k, v := range values {
 		if err := v.check(); err != nil {
+			if isNumErr(err) {
+				return nil, err
+			}
 			return nil, errVal("ExpressionAttributeValues contains invalid value: %s for key %s", core.AsError(err).Msg, k)
 		}
 	}
@@ -917,15 +962,24 @@ func (x *exprs) update(src string) (acts []action, err error) {
 	return acts, nil
 }
 
-// overlap rejects paths that are equal or nested in one another.
+// overlap rejects paths that are equal or nested in one another ("overlap"), or that need the same
+// attribute to be both a map and a list ("conflict").
 func (p *parser) overlap(ps []path) {
 	for i, a := range ps {
 		for _, b := range ps[:i] {
-			if n := min(len(a), len(b)); slices.Equal(a[:n], b[:n]) {
-				kind := "overlap"
-				if len(a) == len(b) {
+			kind := "overlap"
+			for k := range min(len(a), len(b)) {
+				if a[k] == b[k] {
+					continue
+				}
+				if _, isKey := a[k].(string); isKey == (func() bool { _, ok := b[k].(string); return ok })() {
+					kind = "" // two different keys or indexes: no clash
+				} else {
 					kind = "conflict"
 				}
+				break
+			}
+			if kind != "" {
 				p.fail("Two document paths %s with each other; must remove or rewrite one of these paths; path one: %s, path two: %s", kind, b, a)
 			}
 		}

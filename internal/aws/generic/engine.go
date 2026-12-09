@@ -35,7 +35,7 @@ func Services() []Factory {
 var globalServices = map[string]bool{"globalaccelerator": true, "route53": true, "account": true, "shield": true}
 
 // arnSep is the separator after the first segment of an ARN's resource part (default "/").
-var arnSep = map[string]string{"backup": ":"}
+var arnSep = map[string]string{"backup": ":", "lambda-microvms": ":"}
 
 // arnService is the service part of ARNs where it differs from the endpoint prefix.
 var arnService = map[string]string{"bedrock-agent": "bedrock", "bedrock-agent-runtime": "bedrock", "bedrock-runtime": "bedrock", "bedrock-agentcore-control": "bedrock-agentcore", "sagemaker": "sagemaker"}
@@ -48,6 +48,10 @@ var arnTemplates = map[string]string{
 	"bedrock-agentcore-control/AgentRuntime": "runtime/{agentRuntimeId}",
 	"textract/Adapter":                       "/adapters/{AdapterId}",
 }
+
+// routeVeto lets a service refuse a request whose method and path it models but another service
+// that signs the same way owns (the Agents and Agents Runtime tag APIs share /tags/{resourceArn}).
+var routeVeto = map[string]func(r *http.Request, op string) bool{}
 
 // Service is one generated service. Its model is parsed on the first request.
 type Service struct {
@@ -115,6 +119,9 @@ func New(h *core.Hub, name string) *Service {
 				return false
 			}
 			op, _ := m.match(r)
+			if op != nil && routeVeto[name] != nil && routeVeto[name](r, op.Name) {
+				return false
+			}
 			return op != nil
 		}
 	}
@@ -250,15 +257,35 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.respond(w, c, m, wire, op, out)
 }
 
+// noRequired are the operations ("service/Op") that answer a missing required member in their own way:
+// the engine does not reject it, the operation's override does.
+var noRequired = map[string]bool{"emr/RunJobFlow": true, "emr/DescribeCluster": true, "emr/GetManagedScalingPolicy": true, "emr/ListSupportedInstanceTypes": true,
+	"s3tables/CreateTable": true, "s3tables/CreateNamespace": true, "s3tables/PutTableMaintenanceConfiguration": true}
+
 // run validates a call, then runs its override or the default behaviour, then its hooks.
 func (s *Service) run(c *Call) (map[string]any, error) {
 	if c.op.in != nil {
-		if msg := validate(c.op.in, c.In, true, nil); msg != "" {
-			return nil, c.m.modelErr(c.op, eInvalid, "", msg)
+		if msg := validate(c.op.in, c.In, !noRequired[s.meta.Name+"/"+c.Op], nil, limitRules[s.meta.Name], c.Op); msg != "" {
+			err := error(c.m.modelErr(c.op, eInvalid, "", msg))
+			if f := errorHook(s.meta.Name); f != nil {
+				err = f(c, err)
+			}
+			return nil, err
 		}
 	}
 	var out map[string]any
 	var err error
+	for _, f := range checksFor(s.meta.Name, c.Op) {
+		if err = f(c); err != nil {
+			break
+		}
+	}
+	if err != nil {
+		if f := errorHook(s.meta.Name); f != nil {
+			err = f(c, err)
+		}
+		return nil, err
+	}
 	if fn := override(s.meta.Name, c.Op); fn != nil {
 		out, err = fn(c)
 	} else {
@@ -268,6 +295,8 @@ func (s *Service) run(c *Call) (map[string]any, error) {
 		for _, h := range hooksFor(s.meta.Name, c.Op) {
 			h(c)
 		}
+	} else if f := errorHook(s.meta.Name); f != nil {
+		err = f(c, err)
 	}
 	return out, err
 }
@@ -276,8 +305,10 @@ func (s *Service) run(c *Call) (map[string]any, error) {
 
 var reg struct {
 	sync.RWMutex
-	over  map[string]func(*Call) (map[string]any, error)
-	hooks map[string][]func(*Call)
+	over   map[string]func(*Call) (map[string]any, error)
+	hooks  map[string][]func(*Call)
+	checks map[string][]func(*Call) error
+	onErr  map[string]func(*Call, error) error
 }
 
 // Override replaces the behaviour of one operation of a service (the botocore
@@ -302,6 +333,41 @@ func Hook(service, op string, fn func(*Call)) {
 		reg.hooks = map[string][]func(*Call){}
 	}
 	reg.hooks[service+"/"+op] = append(reg.hooks[service+"/"+op], fn)
+}
+
+// Check runs fn before an operation, whatever else is registered for it (an override included): an error
+// it returns refuses the call. For rules AWS enforces that the default behaviour does not know (a role
+// that must exist, a resource the call refers to).
+func Check(service, op string, fn func(*Call) error) {
+	reg.Lock()
+	defer reg.Unlock()
+	if reg.checks == nil {
+		reg.checks = map[string][]func(*Call) error{}
+	}
+	reg.checks[service+"/"+op] = append(reg.checks[service+"/"+op], fn)
+}
+
+func checksFor(service, op string) []func(*Call) error {
+	reg.RLock()
+	defer reg.RUnlock()
+	return reg.checks[service+"/"+op]
+}
+
+// OnError sets a function that sees every error a service's operation returns and may replace it (AWS's exact
+// wording for a not-found or an already-exists error differs by operation). One per service.
+func OnError(service string, fn func(c *Call, err error) error) {
+	reg.Lock()
+	defer reg.Unlock()
+	if reg.onErr == nil {
+		reg.onErr = map[string]func(*Call, error) error{}
+	}
+	reg.onErr[service] = fn
+}
+
+func errorHook(service string) func(*Call, error) error {
+	reg.RLock()
+	defer reg.RUnlock()
+	return reg.onErr[service]
 }
 
 func override(service, op string) func(*Call) (map[string]any, error) {
@@ -376,11 +442,25 @@ func (c *Call) Put(r *Resource) {
 	c.Svc.mu.Unlock()
 }
 
+// errText lets a service word its not-found and already-exists errors by operation, code and all: by service
+// name, a function of the call and whether the error is for a duplicate. A nil answer keeps the model's error.
+var errText = map[string]func(c *Call, dup bool) error{}
+
 // NotFound, Exists and Invalid are the model's errors for those cases.
 func (c *Call) NotFound(format string, a ...any) error {
+	if f := errText[c.Svc.meta.Name]; f != nil {
+		if err := f(c, false); err != nil {
+			return err
+		}
+	}
 	return c.m.modelErr(c.op, eNotFound, c.typeName(), fmt.Sprintf(format, a...))
 }
 func (c *Call) Exists(format string, a ...any) error {
+	if f := errText[c.Svc.meta.Name]; f != nil {
+		if err := f(c, true); err != nil {
+			return err
+		}
+	}
 	return c.m.modelErr(c.op, eExists, c.typeName(), fmt.Sprintf(format, a...))
 }
 func (c *Call) Invalid(format string, a ...any) error {

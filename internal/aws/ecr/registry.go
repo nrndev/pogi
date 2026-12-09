@@ -210,7 +210,7 @@ func (s *Service) registry(w http.ResponseWriter, r *http.Request) {
 	case "PUT uploads":
 		d := r.URL.Query().Get("digest")
 		if _, err = s.write(repo, ref, -1, body(r)); err == nil {
-			err = s.complete(repo, ref, d)
+			_, err = s.complete(repo, ref, false, d)
 		}
 		if err == nil {
 			created(w, "/v2/"+name+"/blobs/"+d, d)
@@ -337,8 +337,11 @@ func (s *Service) find(name string, create bool) *Repo {
 func (s *Service) put(r *Repo, body []byte, mediaType, tag, want string) (digest, mt string, same bool, err error) {
 	var m struct {
 		MediaType string
-		Config    struct{ Digest string }
-		Layers    []struct {
+		Config    struct {
+			Digest string
+			Size   int64
+		}
+		Layers []struct {
 			Digest string
 			Size   int64
 		}
@@ -353,40 +356,54 @@ func (s *Service) put(r *Repo, body []byte, mediaType, tag, want string) (digest
 	sum := sha256.Sum256(body)
 	digest = "sha256:" + hex.EncodeToString(sum[:])
 	if want != "" && want != digest {
-		return "", "", false, core.Errorf(400, "ImageDigestDoesNotMatchException", "The manifest's digest is %s, not %s", digest, want)
+		return "", "", false, core.Errorf(400, "ImageDigestDoesNotMatchException", "The image with digest '%s' in repository '%s' and registry ID '%s' does not match the image digest that Amazon ECR has calculated.", want, r.RepositoryName, r.RegistryId)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var size int64
+	var size int64 // the blobs of the layers and the config, each counted once, at the size that was uploaded
 	var missing []string
+	seen := map[string]bool{}
+	digests := []string{} // ECR lists the missing layers, then the config
 	for _, l := range m.Layers {
-		size += l.Size
-		if _, ok := r.Blobs[l.Digest]; !ok {
-			missing = append(missing, l.Digest)
+		digests = append(digests, l.Digest)
+	}
+	for _, d := range append(digests, m.Config.Digest) {
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		if n, ok := r.Blobs[d]; ok {
+			size += n
+		} else {
+			missing = append(missing, d)
 		}
 	}
-	if _, ok := r.Blobs[m.Config.Digest]; !ok && m.Config.Digest != "" {
-		missing = append(missing, m.Config.Digest)
-	}
 	if missing != nil {
-		return "", "", false, core.Errorf(400, "LayersNotFoundException", "Layers with digests '%s' required for pushing image into repository with name '%s' in the registry with id '%s' do not exist",
-			strings.Join(missing, ", "), r.RepositoryName, r.RegistryId)
+		return "", "", false, core.Errorf(400, "LayersNotFoundException", "Layers with digests '[%s]' required for pushing image into repository with name '%s' in the registry with id '%s' do not exist",
+			strings.Join(missing, ","), r.RepositoryName, r.RegistryId)
 	}
+	var children []string
 	for _, sub := range m.Manifests {
 		if img := r.Images[sub.Digest]; img != nil {
 			size = max(size, img.Size)
+		} else {
+			children = append(children, sub.Digest)
 		}
 	}
+	if children != nil {
+		return "", "", false, core.Errorf(400, "ReferencedImagesNotFoundException", "Images with digests '[%s]' required for pushing image into repository with name '%s' in the registry with id '%s' do not exist",
+			strings.Join(children, ","), r.RepositoryName, r.RegistryId)
+	}
 	old, _ := r.image(imageID{ImageTag: tag})
-	if old != "" && old != digest && r.ImageTagMutability == "IMMUTABLE" {
-		return "", "", false, core.Errorf(400, "ImageTagAlreadyExistsException", "The image tag '%s' already exists in the '%s' repository and cannot be overwritten because the repository is immutable.",
+	if old != "" && old != digest && r.immutable(tag) {
+		return "", "", false, core.Errorf(400, "ImageTagAlreadyExistsException", "The image tag '%s' already exists in the '%s' repository and cannot be overwritten because the tag is immutable.",
 			tag, r.RepositoryName)
 	}
 	img := r.Images[digest]
 	same = img != nil && (tag == "" || old == digest)
 	if img == nil {
 		img = &Image{Manifest: body, MediaType: cmp.Or(m.MediaType, mediaType, "application/vnd.oci.image.manifest.v1+json"), Size: size,
-			Pushed: core.Time(time.Now().UTC()), Scanned: r.ImageScanningConfiguration.ScanOnPush}
+			Pushed: now(), Seq: s.seq.Add(1), Scanned: s.scansOnPush(r), Unsupported: s.unsupported(m.Config.Digest)}
 		if r.Images == nil {
 			r.Images = map[string]*Image{}
 		}
@@ -447,8 +464,8 @@ func (s *Service) initiate(r *Repo) (string, error) {
 	return id, nil
 }
 
-func noUpload(id string) error {
-	return core.Errorf(400, "UploadNotFoundException", "The upload with id '%s' does not exist", id)
+func noUpload(r *Repo, id string) error {
+	return core.Errorf(400, "UploadNotFoundException", "The upload with id '%s' in the repository with name '%s' in registry with id '%s' does not exist", id, r.RepositoryName, r.RegistryId)
 }
 
 // write appends body to an upload of r, at offset first unless that is -1,
@@ -458,7 +475,7 @@ func (s *Service) write(r *Repo, id string, first int64, body io.Reader) (int64,
 	ok := s.uploads[id] == r
 	s.mu.Unlock()
 	if !ok {
-		return 0, noUpload(id)
+		return 0, noUpload(r, id)
 	}
 	f, err := os.OpenFile(s.part(id), os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
@@ -483,41 +500,58 @@ func (s *Service) claim(r *Repo, id string) bool {
 	ok := s.uploads[id] == r
 	if ok {
 		delete(s.uploads, id)
+		s.done[id] = r
 	}
 	return ok
 }
 
-// complete checks an upload of r against its digest and moves it into the
-// blob store.
-func (s *Service) complete(r *Repo, id, digest string) error {
-	if !s.claim(r, id) {
-		return noUpload(id)
+// complete (strict: as the API does) checks an upload of r against the digests the caller gives (one must match) and moves it into
+// the blob store. It returns the digest of the layer.
+func (s *Service) complete(r *Repo, id string, strict bool, digests ...string) (string, error) {
+	s.mu.Lock()
+	open, done := s.uploads[id] == r, s.done[id] == r
+	s.mu.Unlock()
+	switch {
+	case done && !open:
+		return "", core.Errorf(400, "LayerAlreadyExistsException", "Layer with upload id '%s' already exists in the repository with name '%s' in registry with id '%s'", id, r.RepositoryName, r.RegistryId)
+	case !open:
+		return "", noUpload(r, id)
 	}
 	part := s.part(id)
-	defer os.Remove(part) // gone once renamed
 	f, err := os.Open(part)
 	if err != nil {
-		return err
+		return "", err
 	}
 	h := sha256.New()
 	size, err := io.Copy(h, f)
 	f.Close()
 	if err != nil {
-		return err
+		return "", err
 	}
-	if sum := "sha256:" + hex.EncodeToString(h.Sum(nil)); digest != sum {
-		return core.Errorf(400, "InvalidLayerException", "The layer digest %q does not match the uploaded layer, %s", digest, sum)
-	}
-	if err := os.MkdirAll(filepath.Dir(s.blob(digest)), 0o755); err != nil {
-		return err
-	}
-	if err := os.Rename(part, s.blob(digest)); err != nil {
-		return err
+	sum := "sha256:" + hex.EncodeToString(h.Sum(nil))
+	if !slices.Contains(digests, sum) { // the upload stays: the caller may try again with the right digest
+		return "", core.Errorf(400, "InvalidLayerException", "None of the provided layer digests match the calculated layer digest")
 	}
 	s.mu.Lock()
-	r.link(digest, size)
+	_, have := r.Blobs[sum]
 	s.mu.Unlock()
-	return nil
+	if strict && have { // the API refuses a layer the repository already has; a registry client may push it again
+		return "", core.Errorf(400, "LayerAlreadyExistsException", "Layer with upload id '%s' already exists in the repository with name '%s' in registry with id '%s'", id, r.RepositoryName, r.RegistryId)
+	}
+	if !s.claim(r, id) {
+		return "", noUpload(r, id)
+	}
+	defer os.Remove(part) // gone once renamed
+	if err := os.MkdirAll(filepath.Dir(s.blob(sum)), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.Rename(part, s.blob(sum)); err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	r.link(sum, size)
+	s.mu.Unlock()
+	return sum, nil
 }
 
 // expose serves localhost:<ECRPort>, once and in the background so API calls
@@ -580,7 +614,7 @@ func (s *Service) open() (func(), error) {
 	if err := d.RemoveLeftover(s.ctx, name); err != nil { // another pogi's forwarder holds the port
 		return nil, err
 	}
-	id, err := d.Run(s.ctx, &docker.Container{Name: name, Image: "alpine/socat", Service: "ecr", Resource: port, Ports: map[int]int{4510: s.hub.Cfg.ECRPort},
+	id, err := d.Run(s.ctx, &docker.Container{Name: name, Image: socat, Service: "ecr", Resource: port, Ports: map[int]int{4510: s.hub.Cfg.ECRPort},
 		Cmd: []string{"tcp-listen:4510,fork,reuseaddr", "tcp-connect:" + d.HostAddr() + ":" + u.Port()}})
 	if err != nil {
 		return nil, err
@@ -603,4 +637,36 @@ func (s *Service) Close() error {
 		return os.RemoveAll(s.dir)
 	}
 	return os.RemoveAll(filepath.Join(s.dir, "uploads"))
+}
+
+var socat = docker.RegisterImage("ecr", "alpine/socat")
+
+// scansOnPush: the repository scans on push, or a registry rule says so; lock held.
+func (s *Service) scansOnPush(r *Repo) bool {
+	_, region, account, _, _ := core.ParseARN(r.RepositoryArn)
+	g := s.st.Regs[account+"/"+region]
+	if g == nil {
+		return r.ImageScanningConfiguration.ScanOnPush
+	}
+	freq, _ := g.scanFrequency(r)
+	return freq == "SCAN_ON_PUSH" || freq == "CONTINUOUS_SCAN"
+}
+
+// unsupported: the config blob is not an image config (pogi's own idea of what a scan can read).
+func (s *Service) unsupported(config string) bool {
+	if config == "" {
+		return false
+	}
+	b, err := os.ReadFile(s.blob(config))
+	var cfg map[string]any
+	return err != nil || json.Unmarshal(b, &cfg) != nil || cfg["rootfs"] == nil && cfg["architecture"] == nil && cfg["os"] == nil
+}
+
+// emptyUpload says whether the upload is open and has no bytes yet.
+func (s *Service) emptyUpload(r *Repo, id string) bool {
+	s.mu.Lock()
+	open := s.uploads[id] == r
+	s.mu.Unlock()
+	fi, err := os.Stat(s.part(id))
+	return open && err == nil && fi.Size() == 0
 }

@@ -128,3 +128,5 @@ drs
 networkmanager
 devicefarm
 license-manager
+glue
+opensearch

@@ -9,10 +9,11 @@ package redshift
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,11 +41,13 @@ type state struct {
 	Snapshots map[string]*Snapshot      `json:"snapshots"`
 	Schedules map[string]*Schedule      `json:"snapshotSchedules,omitempty"`
 	Grants    map[string]*CopyGrant     `json:"snapshotCopyGrants,omitempty"`
+	Reserved  map[string]*ReservedNode  `json:"reservedNodes,omitempty"`
+	Extra     extras                    `json:"extra"`
 }
 
 func newState() state {
 	return state{Clusters: map[string]*Cluster{}, Params: map[string]*ParamGroup{}, Subnets: map[string]*SubnetGroup{},
-		SecGroups: map[string]*SecurityGroup{}, Snapshots: map[string]*Snapshot{}, Schedules: map[string]*Schedule{}, Grants: map[string]*CopyGrant{}}
+		SecGroups: map[string]*SecurityGroup{}, Snapshots: map[string]*Snapshot{}, Schedules: map[string]*Schedule{}, Grants: map[string]*CopyGrant{}, Reserved: map[string]*ReservedNode{}, Extra: newExtras()}
 }
 
 func (st *state) containers() map[string]bool {
@@ -63,7 +66,21 @@ var items = map[string]string{
 	"Parameters": "Parameter", "ClusterSecurityGroups": "ClusterSecurityGroup", "ClusterSubnetGroups": "ClusterSubnetGroup",
 	"Subnets": "Subnet", "VpcSecurityGroups": "VpcSecurityGroup", "IamRoles": "ClusterIamRole", "Tags": "Tag",
 	"TaggedResources": "TaggedResource", "Snapshots": "Snapshot", "ScheduleDefinitions": "ScheduleDefinition",
-	"SnapshotSchedules": "SnapshotSchedule", "AssociatedClusters": "ClusterAssociatedToSchedule", "SnapshotCopyGrants": "SnapshotCopyGrant",
+	"SnapshotSchedules":       "SnapshotSchedule",
+	"OrderableClusterOptions": "OrderableClusterOption", "AvailabilityZones": "AvailabilityZone", "SupportedPlatforms": "SupportedPlatform",
+	"ClusterVersions": "ClusterVersion", "MaintenanceTracks": "MaintenanceTrack", "UpdateTargets": "UpdateTarget", "SupportedOperations": "SupportedOperation",
+	"EventCategoriesMapList": "EventCategoriesMap", "EventCategoriesMap>Events": "EventInfoMap", "Events": "Event", "EventCategories": "EventCategory",
+	"AccountAttributes": "AccountAttribute", "AttributeValues": "AttributeValueTarget", "ReservedNodeOfferings": "ReservedNodeOffering",
+	"RecurringCharges": "RecurringCharge", "ReservedNodes": "ReservedNode", "ReservedNodeExchangeStatusDetails": "ReservedNodeExchangeStatus",
+	"TableRestoreStatusDetails": "TableRestoreStatus", "VpcEndpoints": "VpcEndpoint", "NetworkInterfaces": "NetworkInterface",
+	"DeferredMaintenanceWindows": "DeferredMaintenanceWindow", "SupportedClusterIpAddressTypes": "item", "AssociatedClusters": "ClusterAssociatedToSchedule", "SnapshotCopyGrants": "SnapshotCopyGrant",
+	"HsmClientCertificates": "HsmClientCertificate", "HsmConfigurations": "HsmConfiguration", "ScheduledActions": "ScheduledAction",
+	"NextInvocations": "ScheduledActionTime", "EventSubscriptionsList": "EventSubscription", "SourceIdsList": "SourceId",
+	"EventCategoriesList": "EventCategory", "PartnerIntegrationInfoList": "PartnerIntegrationInfo", "ClusterDbRevisions": "ClusterDbRevision",
+	"RevisionTargets": "RevisionTarget", "Associations": "Association", "CertificateAssociations": "CertificateAssociation",
+	"EndpointAccessList": "member", "EndpointAuthorizationList": "member", "UsageLimits": "member", "AuthenticationProfiles": "member",
+	"DataShares": "member", "AccountsWithRestoreAccess": "AccountWithRestoreAccess", "Errors": "SnapshotErrorMessage", "Resources": "String",
+	"NodeConfigurationOptionList": "NodeConfigurationOption", "ReservedNodeConfigurationOptionList": "ReservedNodeConfigurationOption", "Integrations": "member", "InboundIntegrations": "member", "Recommendations": "member",
 }
 
 // New creates the Redshift service.
@@ -71,51 +88,113 @@ func New(hub *core.Hub) *Service {
 	s := &Service{hub: hub, st: newState()}
 	s.box = rds.NewBox(hub, "redshift", "hardware-failure", &s.mu, s.owns)
 	s.h = rds.Lists(&core.RPC{XMLNS: "http://redshift.amazonaws.com/doc/2012-12-01/", Ops: map[string]core.Handler{
-		"CreateCluster":                     core.H(s.createCluster),
-		"DescribeClusters":                  core.H(s.describeClusters),
-		"ModifyCluster":                     core.H(s.modifyCluster),
-		"DeleteCluster":                     core.H(s.deleteCluster),
-		"PauseCluster":                      core.H(s.pauseCluster),
-		"ResumeCluster":                     core.H(s.resumeCluster),
-		"RebootCluster":                     core.H(s.rebootCluster),
-		"ResizeCluster":                     core.H(s.resizeCluster),
-		"GetClusterCredentials":             core.H(s.getClusterCredentials),
-		"GetClusterCredentialsWithIAM":      core.H(s.getClusterCredentials),
-		"DescribeLoggingStatus":             core.H(s.logging),
-		"EnableLogging":                     core.H(s.logging),
-		"DisableLogging":                    core.H(s.logging),
-		"CreateClusterParameterGroup":       core.H(s.createParamGroup),
-		"DescribeClusterParameterGroups":    core.H(s.describeParamGroups),
-		"ModifyClusterParameterGroup":       core.H(s.modifyParamGroup),
-		"ResetClusterParameterGroup":        core.H(s.modifyParamGroup),
-		"DeleteClusterParameterGroup":       core.H(s.deleteParamGroup),
-		"DescribeClusterParameters":         core.H(s.describeParameters),
-		"CreateClusterSubnetGroup":          core.H(s.createSubnetGroup),
-		"DescribeClusterSubnetGroups":       core.H(s.describeSubnetGroups),
-		"ModifyClusterSubnetGroup":          core.H(s.modifySubnetGroup),
-		"DeleteClusterSubnetGroup":          core.H(s.deleteSubnetGroup),
-		"CreateClusterSecurityGroup":        core.H(s.createSecGroup),
-		"DescribeClusterSecurityGroups":     core.H(s.describeSecGroups),
-		"DeleteClusterSecurityGroup":        core.H(s.deleteSecGroup),
-		"CreateClusterSnapshot":             core.H(s.createSnapshot),
-		"DescribeClusterSnapshots":          core.H(s.describeSnapshots),
-		"DeleteClusterSnapshot":             core.H(s.deleteSnapshot),
-		"CreateTags":                        core.H(s.createTags),
-		"DeleteTags":                        core.H(s.deleteTags),
-		"DescribeTags":                      core.H(s.describeTags),
-		"EnableSnapshotCopy":                core.H(s.enableSnapshotCopy),
-		"DisableSnapshotCopy":               core.H(s.disableSnapshotCopy),
-		"ModifySnapshotCopyRetentionPeriod": core.H(s.modifyCopyRetention),
-		"CreateSnapshotCopyGrant":           core.H(s.createCopyGrant),
-		"DescribeSnapshotCopyGrants":        core.H(s.describeCopyGrants),
-		"DeleteSnapshotCopyGrant":           core.H(s.deleteCopyGrant),
-		"CreateSnapshotSchedule":            core.H(s.createSchedule),
-		"ModifySnapshotSchedule":            core.H(s.modifySchedule),
-		"DescribeSnapshotSchedules":         core.H(s.describeSchedules),
-		"DeleteSnapshotSchedule":            core.H(s.deleteSchedule),
-		"ModifyClusterSnapshotSchedule":     core.H(s.modifyClusterSchedule),
+		"CreateCluster":                      core.H(s.createCluster),
+		"DescribeClusters":                   core.H(s.describeClusters),
+		"ModifyCluster":                      core.H(s.modifyCluster),
+		"DeleteCluster":                      core.H(s.deleteCluster),
+		"PauseCluster":                       core.H(s.pauseCluster),
+		"ResumeCluster":                      core.H(s.resumeCluster),
+		"RebootCluster":                      core.H(s.rebootCluster),
+		"ResizeCluster":                      core.H(s.resizeCluster),
+		"GetClusterCredentials":              core.H(s.getClusterCredentials),
+		"GetClusterCredentialsWithIAM":       core.H(s.getClusterCredentials),
+		"DescribeLoggingStatus":              core.H(s.logging),
+		"EnableLogging":                      core.H(s.logging),
+		"DisableLogging":                     core.H(s.logging),
+		"CreateClusterParameterGroup":        core.H(s.createParamGroup),
+		"DescribeClusterParameterGroups":     core.H(s.describeParamGroups),
+		"ModifyClusterParameterGroup":        core.H(s.modifyParamGroup),
+		"ResetClusterParameterGroup":         core.H(s.modifyParamGroup),
+		"DeleteClusterParameterGroup":        core.H(s.deleteParamGroup),
+		"DescribeClusterParameters":          core.H(s.describeParameters),
+		"CreateClusterSubnetGroup":           core.H(s.createSubnetGroup),
+		"DescribeClusterSubnetGroups":        core.H(s.describeSubnetGroups),
+		"ModifyClusterSubnetGroup":           core.H(s.modifySubnetGroup),
+		"DeleteClusterSubnetGroup":           core.H(s.deleteSubnetGroup),
+		"CreateClusterSecurityGroup":         core.H(s.createSecGroup),
+		"DescribeClusterSecurityGroups":      core.H(s.describeSecGroups),
+		"DeleteClusterSecurityGroup":         core.H(s.deleteSecGroup),
+		"CreateClusterSnapshot":              core.H(s.createSnapshot),
+		"DescribeClusterSnapshots":           core.H(s.describeSnapshots),
+		"DeleteClusterSnapshot":              core.H(s.deleteSnapshot),
+		"CreateTags":                         core.H(s.createTags),
+		"DeleteTags":                         core.H(s.deleteTags),
+		"DescribeTags":                       core.H(s.describeTags),
+		"EnableSnapshotCopy":                 core.H(s.enableSnapshotCopy),
+		"DisableSnapshotCopy":                core.H(s.disableSnapshotCopy),
+		"ModifySnapshotCopyRetentionPeriod":  core.H(s.modifyCopyRetention),
+		"CreateSnapshotCopyGrant":            core.H(s.createCopyGrant),
+		"DescribeSnapshotCopyGrants":         core.H(s.describeCopyGrants),
+		"DeleteSnapshotCopyGrant":            core.H(s.deleteCopyGrant),
+		"CreateSnapshotSchedule":             core.H(s.createSchedule),
+		"ModifySnapshotSchedule":             core.H(s.modifySchedule),
+		"DescribeSnapshotSchedules":          core.H(s.describeSchedules),
+		"DeleteSnapshotSchedule":             core.H(s.deleteSchedule),
+		"ModifyClusterSnapshotSchedule":      core.H(s.modifyClusterSchedule),
+		"DescribeOrderableClusterOptions":    core.H(s.describeOrderable),
+		"DescribeClusterVersions":            core.H(s.describeClusterVersions),
+		"DescribeClusterTracks":              core.H(s.describeTracks),
+		"DescribeEventCategories":            core.H(s.describeEventCategories),
+		"DescribeAccountAttributes":          core.H(s.describeAccountAttributes),
+		"DescribeDefaultClusterParameters":   core.H(s.describeDefaultParameters),
+		"DescribeReservedNodeOfferings":      core.H(s.describeOfferings),
+		"DescribeReservedNodes":              core.H(s.describeReservedNodes),
+		"PurchaseReservedNodeOffering":       core.H(s.purchaseReserved),
+		"GetReservedNodeExchangeOfferings":   core.H(s.exchangeOfferings),
+		"AcceptReservedNodeExchange":         core.H(s.acceptExchange),
+		"DescribeReservedNodeExchangeStatus": core.H(s.exchangeStatus),
+		"DescribeTableRestoreStatus":         core.H(s.describeTableRestore),
+		"ModifyClusterSnapshot":              core.H(s.modifySnapshot), "CopyClusterSnapshot": core.H(s.copySnapshot),
+		"AuthorizeSnapshotAccess": core.H(s.snapshotAccess), "RevokeSnapshotAccess": core.H(s.snapshotAccess),
+		"BatchDeleteClusterSnapshots": core.H(s.batchDeleteSnapshots), "BatchModifyClusterSnapshots": core.H(s.batchModifySnapshots),
+		"RestoreFromClusterSnapshot": core.H(s.restoreCluster), "RestoreTableFromClusterSnapshot": core.H(s.restoreTable),
+		"DescribeNodeConfigurationOptions": core.H(s.optionsFor), "GetReservedNodeExchangeConfigurationOptions": core.H(s.optionsFor),
+		"DescribeStorage":                      core.H(s.describeStorage),
+		"AuthorizeClusterSecurityGroupIngress": core.H(s.createSecGroup), "RevokeClusterSecurityGroupIngress": core.H(s.createSecGroup),
+		"PutResourcePolicy": core.H(s.putPolicy), "GetResourcePolicy": core.H(s.getPolicy), "DeleteResourcePolicy": core.H(s.deletePolicy),
+		"CreateHsmClientCertificate": core.H(s.createHsmCert), "DescribeHsmClientCertificates": core.H(s.describeHsmCerts), "DeleteHsmClientCertificate": core.H(s.deleteHsmCert),
+		"CreateHsmConfiguration": core.H(s.createHsmConf), "DescribeHsmConfigurations": core.H(s.describeHsmConfs), "DeleteHsmConfiguration": core.H(s.deleteHsmConf),
+		"CreateAuthenticationProfile": core.H(s.createProfile), "ModifyAuthenticationProfile": core.H(s.modifyProfile),
+		"DescribeAuthenticationProfiles": core.H(s.describeProfiles), "DeleteAuthenticationProfile": core.H(s.deleteProfile),
+		"CreateUsageLimit": core.H(s.createLimit), "DescribeUsageLimits": core.H(s.describeLimits), "ModifyUsageLimit": core.H(s.modifyLimit), "DeleteUsageLimit": core.H(s.deleteLimit),
+		"CreateScheduledAction": core.H(s.createAction), "ModifyScheduledAction": core.H(s.modifyAction), "DescribeScheduledActions": core.H(s.describeActions), "DeleteScheduledAction": core.H(s.deleteAction),
+		"CreateEventSubscription": core.H(s.createSub), "ModifyEventSubscription": core.H(s.modifySub), "DescribeEventSubscriptions": core.H(s.describeSubs),
+		"DeleteEventSubscription": core.H(s.deleteSub), "DescribeEvents": core.H(s.describeEvents),
+		"CreateEndpointAccess": core.H(s.createEndpoint), "DescribeEndpointAccess": core.H(s.describeEndpoints), "ModifyEndpointAccess": core.H(s.modifyEndpoint),
+		"DeleteEndpointAccess": core.H(s.deleteEndpoint), "AuthorizeEndpointAccess": core.H(s.authorizeEndpoint), "RevokeEndpointAccess": core.H(s.authorizeEndpoint),
+		"DescribeEndpointAuthorization": core.H(s.describeEndpointAuth),
+		"AddPartner":                    core.H(s.addPartner), "UpdatePartnerStatus": core.H(s.updatePartner), "DeletePartner": core.H(s.updatePartner), "DescribePartners": core.H(s.describePartners),
+		"CreateCustomDomainAssociation": core.H(s.createDomain), "ModifyCustomDomainAssociation": core.H(s.createDomain),
+		"DeleteCustomDomainAssociation": core.H(s.deleteDomain), "DescribeCustomDomainAssociations": core.H(s.describeDomains),
+		"ModifyClusterIamRoles": core.H(s.modifyIamRoles), "RotateEncryptionKey": core.H(s.clusterOp), "FailoverPrimaryCompute": core.H(s.clusterOp),
+		"DescribeClusterDbRevisions": core.H(s.describeRevisions), "ModifyClusterDbRevision": core.H(s.modifyRevision),
+		"ModifyLakehouseConfiguration": core.H(s.modifyLakehouse), "ModifyAquaConfiguration": core.H(s.modifyAqua),
+		"DescribeResize": core.H(s.noResize), "CancelResize": core.H(s.noResize), "ModifyClusterMaintenance": core.H(s.modifyMaintenance),
+		"GetIdentityCenterAuthToken": core.H(s.getIdcToken), "RegisterNamespace": core.H(s.registerNamespace), "DeregisterNamespace": core.H(s.registerNamespace),
+		"AuthorizeDataShare": core.H(s.shareOp), "DeauthorizeDataShare": core.H(s.shareOp), "RejectDataShare": core.H(s.shareOp),
+		"AssociateDataShareConsumer": core.H(s.shareOp), "DisassociateDataShareConsumer": core.H(s.shareOp),
+		"DescribeDataShares": core.H(s.describeShares), "DescribeDataSharesForProducer": core.H(s.describeShares), "DescribeDataSharesForConsumer": core.H(s.describeShares),
+		"CreateIntegration": core.H(s.createIntegration), "ModifyIntegration": core.H(s.noIntegration), "DeleteIntegration": core.H(s.noIntegration),
+		"DescribeIntegrations": core.H(s.describeIntegrations), "DescribeInboundIntegrations": core.H(s.describeInbound),
+		"CreateRedshiftIdcApplication": core.H(s.idcDenied), "CreateQev2IdcApplication": core.H(s.idcDenied),
+		"DescribeRedshiftIdcApplications": s.describeIdc("RedshiftIdcApplications", "RedshiftIdcApplication"),
+		"DescribeQev2IdcApplications":     s.describeIdc("Qev2IdcApplications", "Qev2IdcApplication"),
+		"ModifyRedshiftIdcApplication":    idcMissingOp("RedshiftIdcApplication"), "DeleteRedshiftIdcApplication": idcMissingOp("RedshiftIdcApplication"),
+		"ModifyQev2IdcApplication": idcMissingOp("Qev2IdcApplication"), "DeleteQev2IdcApplication": idcMissingOp("Qev2IdcApplication"),
+		"ListRecommendations": core.H(s.listRecommendations),
 	}}, items)
 	return s
+}
+
+// newSecret keeps a managed master password in Secrets Manager, as RDS does. Call it unlocked.
+func (s *Service) newSecret(c *core.Ctx, id, user, pw string) *rds.MasterUserSecret {
+	val, _ := json.Marshal(map[string]string{"username": user, "password": pw})
+	var out struct{ ARN string }
+	if err := s.hub.Call(c.Account, c.Region, "secretsmanager", "CreateSecret",
+		map[string]string{"Name": "redshift!" + id + "-" + user, "SecretString": string(val)}, &out); err != nil {
+		return nil
+	}
+	return &rds.MasterUserSecret{SecretArn: out.ARN, SecretStatus: "active"} // the default key is not reported, as in AWS
 }
 
 func (s *Service) Info() core.Info {
@@ -130,43 +209,75 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.h.ServeH
 
 // Cluster is a provisioned cluster; it owns its container.
 type Cluster struct {
-	ClusterIdentifier                string
-	NodeType                         string
-	ClusterStatus                    string `json:",omitempty"` // in views only, from Pogi.State
-	ClusterAvailabilityStatus        string `json:",omitempty"` // in views only, from Pogi.State
-	MasterUsername                   string
-	DBName                           string
-	Endpoint                         *rds.Endpoint `json:",omitempty"`
-	ClusterCreateTime                time.Time
-	AutomatedSnapshotRetentionPeriod int
-	ManualSnapshotRetentionPeriod    int
-	ClusterSecurityGroups            []Membership `json:",omitempty"`
-	VpcSecurityGroups                []rds.VpcSecurityGroup
-	ClusterParameterGroups           []ParameterGroupStatus
-	ClusterSubnetGroupName           string
-	VpcId                            string
-	AvailabilityZone                 string
-	PreferredMaintenanceWindow       string
-	ClusterVersion                   string
-	AllowVersionUpgrade              bool
-	NumberOfNodes                    int
-	PubliclyAccessible               bool
-	Encrypted                        bool
-	KmsKeyId                         string `json:",omitempty"`
-	EnhancedVpcRouting               bool
-	IamRoles                         []IamRole `json:",omitempty"`
-	DefaultIamRoleArn                string    `json:",omitempty"`
-	MaintenanceTrackName             string
-	ClusterNodes                     []ClusterNode `json:",omitempty"` // in views only
-	ClusterNamespaceArn              string
-	AvailabilityZoneRelocationStatus string
-	MultiAZ                          string
-	Tags                             []rds.Tag
-	ClusterSnapshotCopyStatus        *CopyStatus `json:",omitempty"`
-	Logging                          *Logging    `json:",omitempty" query:"-"`
-	ScheduleIdentifier               string      `json:"scheduleIdentifier,omitempty" query:"-"` // snapshot schedule
-	Pogi                             rds.Server  `json:"pogi" query:"-"`
+	ClusterIdentifier                                                   string
+	NodeType                                                            string
+	ClusterStatus                                                       string `json:",omitempty"` // in views only, from Pogi.State
+	ClusterAvailabilityStatus                                           string `json:",omitempty"` // in views only, from Pogi.State
+	MasterUsername                                                      string
+	DBName                                                              string
+	Endpoint                                                            *ClusterEndpoint `json:",omitempty"`
+	ClusterCreateTime                                                   time.Time
+	AutomatedSnapshotRetentionPeriod                                    int
+	ManualSnapshotRetentionPeriod                                       int
+	ClusterSecurityGroups                                               []Membership `query:",empty"`
+	VpcSecurityGroups                                                   []rds.VpcSecurityGroup
+	ClusterParameterGroups                                              []ParameterGroupStatus
+	ClusterSubnetGroupName                                              string
+	VpcId                                                               string
+	AvailabilityZone                                                    string
+	PreferredMaintenanceWindow                                          string
+	ClusterVersion                                                      string
+	AllowVersionUpgrade                                                 bool
+	NumberOfNodes                                                       int
+	PubliclyAccessible                                                  bool
+	Encrypted                                                           bool
+	KmsKeyId                                                            string `json:",omitempty"`
+	EnhancedVpcRouting                                                  bool
+	IamRoles                                                            []IamRole `query:",empty"`
+	DefaultIamRoleArn                                                   string    `json:",omitempty"`
+	MaintenanceTrackName                                                string
+	ClusterNodes                                                        []ClusterNode `json:",omitempty"` // in views only
+	ClusterNamespaceArn                                                 string
+	AvailabilityZoneRelocationStatus                                    string
+	MultiAZ                                                             string
+	Tags                                                                []rds.Tag `query:",empty"`
+	ClusterPublicKey, ClusterRevisionNumber, AvailabilityZoneRelocation string    `json:",omitempty"` // views only, to AzDisasterRecoveryStatus
+	IsMaintenanceWindowActivated                                        bool
+	NextMaintenanceWindowStartTime                                      *time.Time `json:",omitempty"`
+	DeferredMaintenanceWindows                                          []string   `query:",empty"`
+	PendingModifiedValues                                               *PendingValues
+	AquaConfiguration                                                   *AquaConfig `json:",omitempty"`
+	AzDisasterRecoveryStatus                                            string      `json:",omitempty"`
+	MasterPasswordSecretArn                                             string      `json:",omitempty"`
+	MasterPasswordSecretKmsKeyId                                        string      `json:",omitempty"`
+	ClusterSnapshotCopyStatus                                           *CopyStatus `json:",omitempty"`
+	Logging                                                             *Logging    `json:",omitempty" query:"-"`
+	ScheduleIdentifier                                                  string      `json:"scheduleIdentifier,omitempty" query:"-"` // snapshot schedule
+	Pogi                                                                rds.Server  `json:"pogi" query:"-"`
+	Busy                                                                string      `json:"busy,omitempty" query:"-"` // "creating" or "modifying" until BusyUntil
+	BusyUntil                                                           time.Time   `json:"busyUntil,omitzero" query:"-"`
 }
+
+// ClusterEndpoint is where a cluster listens, with its VPC endpoint.
+type ClusterEndpoint struct {
+	Address      string
+	Port         int
+	VpcEndpoints []VpcEndpoint `query:",empty"`
+}
+
+// VpcEndpoint is the VPC endpoint behind a cluster's address.
+type VpcEndpoint struct {
+	VpcEndpointId, VpcId string
+	NetworkInterfaces    []struct{} `query:",empty"`
+}
+
+// PendingValues are changes waiting for a reboot; only a password change is kept.
+type PendingValues struct {
+	MasterUserPassword string `json:",omitempty"`
+}
+
+// AquaConfig is the retired AQUA setting.
+type AquaConfig struct{ AquaConfigurationStatus, AquaStatus string }
 
 // Membership is a cluster security group of a cluster.
 type Membership struct{ ClusterSecurityGroupName, Status string }
@@ -192,24 +303,27 @@ type ParamGroup struct {
 	ParameterGroupName   string
 	ParameterGroupFamily string
 	Description          string
-	Tags                 []rds.Tag
+	Tags                 []rds.Tag         `query:",empty"`
 	Params               map[string]string `json:",omitempty" query:"-"` // set by users
 }
 
 // Parameter is a parameter of a parameter group.
 type Parameter struct {
-	ParameterName, ParameterValue, Description, Source, DataType, ApplyType string
-	IsModifiable                                                            bool
+	ParameterName, Description, Source, DataType, ApplyType string
+	ParameterValue                                          string `query:",empty"`
+	AllowedValues                                           string `json:",omitempty"`
+	IsModifiable                                            bool
 }
 
 // SubnetGroup is a cluster subnet group.
 type SubnetGroup struct {
-	ClusterSubnetGroupName string
-	Description            string
-	VpcId                  string
-	SubnetGroupStatus      string
-	Subnets                []rds.Subnet
-	Tags                   []rds.Tag
+	ClusterSubnetGroupName         string
+	Description                    string
+	VpcId                          string
+	SubnetGroupStatus              string
+	Subnets                        []rds.Subnet
+	SupportedClusterIpAddressTypes []string
+	Tags                           []rds.Tag `query:",empty"`
 }
 
 // SecurityGroup is a cluster security group, without ingress rules.
@@ -242,12 +356,24 @@ type Snapshot struct {
 	OwnerAccount                  string
 	ManualSnapshotRetentionPeriod int
 	SnapshotArn                   string
-	Tags                          []rds.Tag
+	AccountsWithRestoreAccess     []RestoreAccess `query:",empty"`
+	Tags                          []rds.Tag       `query:",empty"`
 }
 
 // ---- helpers ----
 
-const defaultPG = "default.redshift-1.0"
+const defaultPG = "default.redshift-2.0" // what a new cluster uses
+
+var defaultGroups = []string{"default.redshift-1.0", "default.redshift-2.0"}
+
+func defaultGroup(name string) *ParamGroup {
+	name = strings.ToLower(name)
+	if !slices.Contains(defaultGroups, name) {
+		return nil
+	}
+	fam := strings.TrimPrefix(name, "default.")
+	return &ParamGroup{ParameterGroupName: name, ParameterGroupFamily: fam, Description: "Default parameter group for " + fam}
+}
 
 func invalid(format string, a ...any) error {
 	return core.Errorf(400, "InvalidParameterValue", format, a...)
@@ -270,6 +396,24 @@ func ctxOf(k string) *core.Ctx {
 	return &core.Ctx{Account: p[0], Region: p[1]}
 }
 
+// hash is n hex digits worked out from s: stable ids for things pogi has no real object for.
+func hash(s string, n int) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:])[:n]
+}
+
+// listed makes a list that is written as <List/> when empty, as AWS does.
+func listed[T any](l []T) core.Listed[T] { return l }
+
+func firstErr(errs ...error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
 func each[T, U any](in []T, f func(T) U) []U {
 	out := make([]U, len(in))
 	for i, v := range in {
@@ -282,32 +426,6 @@ func set[T any](dst *T, src *T) {
 	if src != nil {
 		*dst = *src
 	}
-}
-
-var nodeTypeRe = regexp.MustCompile(`^(dc2|ds2|ra3)\.[a-z0-9]+$`)
-
-func checkNodes(nodeType, clusterType string, nodes int) error {
-	switch {
-	case !nodeTypeRe.MatchString(nodeType):
-		return invalid("Invalid node type: %s", nodeType)
-	case clusterType != "" && clusterType != "single-node" && clusterType != "multi-node":
-		return invalid("Invalid cluster type. Valid values are multi-node and single-node.")
-	case clusterType == "multi-node" && nodes < 2:
-		return combo("Number of nodes for cluster type multi-node must be greater than or equal to 2")
-	case clusterType == "single-node" && nodes != 1:
-		return combo("Number of nodes for cluster type single-node must be 1")
-	case nodes < 1 || nodes > 128:
-		return invalid("Number of nodes must be between 1 and 128.")
-	}
-	return nil
-}
-
-func checkPassword(pw string) error {
-	if !ValidPassword(pw) {
-		return invalid("The parameter MasterUserPassword is not a valid password. It must be 8 to 64 printable ASCII characters " +
-			"with an uppercase letter, a lowercase letter and a number, and none of ' \" \\ / @ or space.")
-	}
-	return nil
 }
 
 func sgs(ids []string) []rds.VpcSecurityGroup {
@@ -337,6 +455,21 @@ func (s *Service) owns(srv *rds.Server) bool {
 	return false
 }
 
+// busyFor puts the cluster in a state AWS shows while it applies a change: for a second, as pogi has nothing slow to wait for.
+func (cl *Cluster) busyFor(state string) {
+	if cl.Pogi.State == "available" {
+		cl.Busy, cl.BusyUntil = state, time.Now().Add(time.Second)
+	}
+}
+
+// state is what the cluster is doing now: a change in flight, or the state of its database.
+func (cl *Cluster) state() string {
+	if time.Now().Before(cl.BusyUntil) {
+		return cl.Busy
+	}
+	return cl.Pogi.State
+}
+
 func (cl *Cluster) spec() rds.Spec {
 	return Spec(cl.MasterUsername, cl.Pogi.Password, cl.DBName, cl.Pogi.HostPort)
 }
@@ -344,13 +477,23 @@ func (cl *Cluster) spec() rds.Spec {
 // view is the API shape of a cluster.
 func view(cl *Cluster) *Cluster {
 	v := rds.Clone(cl)
-	v.ClusterStatus, v.Endpoint = status(cl.Pogi.State), cl.Pogi.Addr()
-	v.ClusterAvailabilityStatus = cmp.Or(map[string]string{"available": "Available", "hardware-failure": "Failed"}[cl.Pogi.State], "Unavailable")
-	v.ClusterNodes = []ClusterNode{{NodeRole: "SHARED", PrivateIPAddress: "10.0.0.10"}}
+	v.ClusterStatus = status(cl.state())
+	if a := cl.Pogi.Addr(); a != nil {
+		v.Endpoint = &ClusterEndpoint{a.Address, a.Port, []VpcEndpoint{{"vpce-0" + hash(cl.ClusterIdentifier, 16), cl.VpcId, nil}}}
+	}
+	next := cl.ClusterCreateTime.AddDate(0, 0, 7)
+	v.ClusterPublicKey, v.ClusterRevisionNumber, v.AvailabilityZoneRelocation = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ Amazon-Redshift", "100000", cl.AvailabilityZoneRelocationStatus
+	v.IsMaintenanceWindowActivated, v.NextMaintenanceWindowStartTime, v.PendingModifiedValues = true, &next, &PendingValues{}
+	v.AquaConfiguration, v.AzDisasterRecoveryStatus = &AquaConfig{"auto", "disabled"}, "enabled"
+	if len(v.VpcSecurityGroups) == 0 {
+		v.VpcSecurityGroups = sgs([]string{"sg-0" + hash(cl.VpcId, 16)})
+	}
+	v.ClusterAvailabilityStatus = cmp.Or(map[string]string{"available": "Available", "hardware-failure": "Failed", "creating": "Modifying", "modifying": "Modifying"}[cl.state()], "Unavailable")
+	v.ClusterNodes = []ClusterNode{{NodeRole: "SHARED", PrivateIPAddress: "10.0.0.10", PublicIPAddress: "203.0.113.10"}}
 	if cl.NumberOfNodes > 1 {
 		v.ClusterNodes[0].NodeRole = "LEADER"
 		for i := range cl.NumberOfNodes {
-			v.ClusterNodes = append(v.ClusterNodes, ClusterNode{NodeRole: "COMPUTE-" + strconv.Itoa(i), PrivateIPAddress: "10.0.0." + strconv.Itoa(11+i)})
+			v.ClusterNodes = append(v.ClusterNodes, ClusterNode{NodeRole: "COMPUTE-" + strconv.Itoa(i), PrivateIPAddress: "10.0.0." + strconv.Itoa(11+i), PublicIPAddress: "203.0.113." + strconv.Itoa(11+i)})
 		}
 	}
 	return v
@@ -359,10 +502,15 @@ func view(cl *Cluster) *Cluster {
 // ---- lookups (lock held) ----
 
 func (s *Service) cluster(c *core.Ctx, id string) (*Cluster, error) {
+	if c.Op == "DescribeClusters" || c.Op == "DescribeLoggingStatus" {
+		if err := checkClusterID(c.Op, id); err != nil {
+			return nil, err
+		}
+	}
 	if cl := s.st.Clusters[key(c, id)]; cl != nil {
 		return cl, nil
 	}
-	return nil, core.Errorf(404, "ClusterNotFound", "Cluster %s not found.", id)
+	return nil, core.Errorf(404, "ClusterNotFound", "%s", sprintfIf(msgFor(notFoundMsg, c.Op, "Cluster %s not found."), id))
 }
 
 // paramGroup finds a parameter group; default.redshift-1.0 always exists.
@@ -370,31 +518,30 @@ func (s *Service) paramGroup(c *core.Ctx, name string) (*ParamGroup, error) {
 	if g := s.st.Params[key(c, name)]; g != nil {
 		return g, nil
 	}
-	if strings.ToLower(name) == defaultPG {
-		return &ParamGroup{ParameterGroupName: defaultPG, ParameterGroupFamily: "redshift-1.0", Description: "Default parameter group for redshift-1.0"}, nil
+	if g := defaultGroup(name); g != nil {
+		return g, nil
 	}
-	return nil, core.Errorf(404, "ClusterParameterGroupNotFound", "Parameter group %s not found.", name)
+	return nil, core.Errorf(404, "ClusterParameterGroupNotFound", "%s", sprintfIf(msgFor(paramGroupMsg, c.Op, "ClusterParameterGroup not found: %s"), name))
 }
 
 func (s *Service) subnetGroup(c *core.Ctx, name string) (*SubnetGroup, error) {
+	if strings.EqualFold(name, "default") {
+		return s.defaultSubnetGroup(c), nil
+	}
 	if g := s.st.Subnets[key(c, name)]; g != nil {
 		return g, nil
 	}
-	return nil, core.Errorf(400, "ClusterSubnetGroupNotFoundFault", "ClusterSubnetGroup %s not found.", name)
-}
-
-func (s *Service) secGroup(c *core.Ctx, name string) (*SecurityGroup, error) {
-	if g := s.st.SecGroups[key(c, name)]; g != nil {
-		return g, nil
+	if c.Op == "DescribeClusterSubnetGroups" {
+		return nil, core.Errorf(400, "ClusterSubnetGroupNotFoundFault", "Cluster Subnet group '%s' not found.", strings.ToLower(name))
 	}
-	return nil, core.Errorf(404, "ClusterSecurityGroupNotFound", "Cluster security group %s not found.", name)
+	return nil, core.Errorf(400, "ClusterSubnetGroupNotFoundFault", "Cluster subnet group '%s' does not exist.", strings.ToLower(name))
 }
 
 func (s *Service) snapshot(c *core.Ctx, id string) (*Snapshot, error) {
 	if sn := s.st.Snapshots[key(c, id)]; sn != nil {
 		return sn, nil
 	}
-	return nil, core.Errorf(404, "ClusterSnapshotNotFound", "Snapshot %s not found.", id)
+	return nil, core.Errorf(404, "ClusterSnapshotNotFound", "%s", sprintfIf(msgFor(snapshotMsg, c.Op, "Snapshot not found: %s"), id))
 }
 
 // ---- clusters ----
@@ -406,30 +553,56 @@ type createClusterInput struct {
 	NumberOfNodes, Port                                                                             int
 	AutomatedSnapshotRetentionPeriod, ManualSnapshotRetentionPeriod                                 *int
 	AllowVersionUpgrade                                                                             *bool
-	PubliclyAccessible, Encrypted, EnhancedVpcRouting, AvailabilityZoneRelocation, MultiAZ          bool
+	PubliclyAccessible, EnhancedVpcRouting, MultiAZ                                                 bool
+	AvailabilityZoneRelocation                                                                      *bool
+	Encrypted                                                                                       *bool
 	ManageMasterPassword                                                                            bool
 	ClusterSecurityGroups, VpcSecurityGroupIds, IamRoles                                            []string
 	Tags                                                                                            []rds.Tag
 }
 
 func (s *Service) createCluster(c *core.Ctx, in *createClusterInput) (any, error) {
-	id, nodes, db := strings.ToLower(in.ClusterIdentifier), cmp.Or(in.NumberOfNodes, 1), cmp.Or(in.DBName, "dev")
+	id, nodes, db := in.ClusterIdentifier, in.NumberOfNodes, cmp.Or(in.DBName, "dev")
+	if id != strings.ToLower(id) {
+		return nil, invalid("Cannot create cluster with identifier containing uppercase letter")
+	}
 	if err := rds.ValidID("ClusterIdentifier", id, 63); err != nil {
 		return nil, err
 	}
 	if err := checkNodes(in.NodeType, in.ClusterType, nodes); err != nil {
 		return nil, err
 	}
+	if in.ClusterType == "" && nodes == 1 || in.ClusterType == "single-node" {
+		nodes = 1
+	}
+	if in.ClusterType == "" && nodes == 0 {
+		nodes = 1
+	}
+	if err := checkUser(in.MasterUsername); err != nil {
+		return nil, err
+	}
 	switch {
-	case in.ManageMasterPassword: // ponytail: no Secrets Manager secret yet; add it as RDS does when asked
-		return nil, core.Errorf(400, "UnsupportedOperation", "pogi does not manage master passwords yet; pass MasterUserPassword.")
-	case !ValidUser(in.MasterUsername):
-		return nil, invalid("MasterUsername must be 1 to 128 lowercase letters, digits or _+.@- starting with a letter, and not PUBLIC.")
 	case !ValidDB(db):
 		return nil, invalid("DBName must be 1 to 64 lowercase letters, digits or underscores.")
+	case in.ManageMasterPassword && in.MasterUserPassword != "":
+		return nil, combo("You can't specify MasterUserPassword when ManageMasterPassword is turned on.")
+	case !in.ManageMasterPassword && in.MasterUserPassword == "":
+		return nil, invalid("You're trying to opt out of having Amazon Redshift manage your admin credentials with AWS Secrets Manager without setting your own admin password. Set an admin password, then try again.")
 	}
-	if err := checkPassword(in.MasterUserPassword); err != nil {
+	pw := in.MasterUserPassword
+	if in.ManageMasterPassword {
+		pw = core.RandString(28, core.AlphaNum)
+	} else if err := checkPassword(pw); err != nil {
 		return nil, err
+	}
+	if err := checkWindow(cmp.Or(in.PreferredMaintenanceWindow, "sun:05:00-sun:05:30")); err != nil {
+		return nil, err
+	}
+	if err := firstErr(checkTrack(in.MaintenanceTrackName), checkRetention(in.AutomatedSnapshotRetentionPeriod, in.ManualSnapshotRetentionPeriod), checkPort(in.Port)); err != nil {
+		return nil, err
+	}
+	if len(in.ClusterSecurityGroups) > 0 {
+		return nil, invalid(secGroupsGone)
 	}
 	docker := s.box.Available()
 	s.mu.Lock()
@@ -441,47 +614,68 @@ func (s *Service) createCluster(c *core.Ctx, in *createClusterInput) (any, error
 	if err != nil {
 		return nil, err
 	}
-	if in.ClusterSubnetGroupName != "" {
-		if _, err := s.subnetGroup(c, in.ClusterSubnetGroupName); err != nil {
-			return nil, err
-		}
+	sg, err := s.subnetGroup(c, cmp.Or(in.ClusterSubnetGroupName, "default"))
+	if err != nil {
+		return nil, err
 	}
-	var csgs []Membership
-	for _, name := range in.ClusterSecurityGroups {
-		g, err := s.secGroup(c, name)
-		if err != nil {
-			return nil, err
-		}
-		csgs = append(csgs, Membership{g.ClusterSecurityGroupName, "active"})
-	}
+	vpc := sg.VpcId
 	cl := &Cluster{
 		ClusterIdentifier: id, NodeType: in.NodeType, MasterUsername: in.MasterUsername, DBName: db, ClusterCreateTime: time.Now().UTC(),
-		AutomatedSnapshotRetentionPeriod: 1, ManualSnapshotRetentionPeriod: -1, ClusterSecurityGroups: csgs, VpcSecurityGroups: sgs(in.VpcSecurityGroupIds),
+		AutomatedSnapshotRetentionPeriod: 1, ManualSnapshotRetentionPeriod: -1, VpcSecurityGroups: sgs(in.VpcSecurityGroupIds),
 		ClusterParameterGroups: []ParameterGroupStatus{{pg.ParameterGroupName, "in-sync"}}, ClusterSubnetGroupName: cmp.Or(strings.ToLower(in.ClusterSubnetGroupName), "default"),
-		VpcId: rds.DefaultVPC, AvailabilityZone: cmp.Or(in.AvailabilityZone, c.Region+"a"),
+		VpcId: vpc, AvailabilityZone: cmp.Or(in.AvailabilityZone, c.Region+"a"),
 		PreferredMaintenanceWindow: strings.ToLower(cmp.Or(in.PreferredMaintenanceWindow, "sun:05:00-sun:05:30")),
 		ClusterVersion:             cmp.Or(in.ClusterVersion, "1.0"), AllowVersionUpgrade: in.AllowVersionUpgrade == nil || *in.AllowVersionUpgrade,
-		NumberOfNodes: nodes, PubliclyAccessible: in.PubliclyAccessible, Encrypted: in.Encrypted, EnhancedVpcRouting: in.EnhancedVpcRouting,
+		NumberOfNodes: nodes, PubliclyAccessible: in.PubliclyAccessible, Encrypted: in.Encrypted == nil || *in.Encrypted, EnhancedVpcRouting: in.EnhancedVpcRouting,
 		IamRoles: roles(in.IamRoles), DefaultIamRoleArn: in.DefaultIamRoleArn, MaintenanceTrackName: cmp.Or(in.MaintenanceTrackName, "current"),
 		ClusterNamespaceArn:              c.ARN("redshift", "namespace:"+core.UUID()),
-		AvailabilityZoneRelocationStatus: onOff(in.AvailabilityZoneRelocation, "enabled", "disabled"), MultiAZ: onOff(in.MultiAZ, "Enabled", "Disabled"),
+		AvailabilityZoneRelocationStatus: onOff(in.AvailabilityZoneRelocation == nil || *in.AvailabilityZoneRelocation, "enabled", "disabled"), MultiAZ: onOff(in.MultiAZ, "Enabled", "Disabled"),
 		Tags: rds.AddTags(nil, in.Tags),
 	}
 	set(&cl.AutomatedSnapshotRetentionPeriod, in.AutomatedSnapshotRetentionPeriod)
 	set(&cl.ManualSnapshotRetentionPeriod, in.ManualSnapshotRetentionPeriod)
 	if cl.Encrypted {
-		cl.KmsKeyId = in.KmsKeyId
+		cl.KmsKeyId = cmp.Or(in.KmsKeyId, "AWS_OWNED_KMS_KEY")
 	}
-	cl.Pogi.Password = in.MasterUserPassword
+	cl.Pogi.Password = pw
 	s.st.Clusters[key(c, id)] = cl
 	s.box.Serve(&cl.Pogi, c.Account, c.Region, id, cmp.Or(in.Port, Port), Port, cl.spec, docker)
-	return map[string]any{"Cluster": view(cl)}, nil
+	if !docker {
+		cl.busyFor("creating")
+	}
+	created := func() any { // AWS answers a create with the cluster still being created
+		v := view(cl)
+		v.ClusterStatus, v.ClusterAvailabilityStatus, v.Endpoint, v.PendingModifiedValues = "creating", "Modifying", nil, &PendingValues{"****"}
+		return map[string]any{"Cluster": v}
+	}
+	if !in.ManageMasterPassword {
+		return created(), nil
+	}
+	s.mu.Unlock()
+	secret := s.newSecret(c, id, in.MasterUsername, pw)
+	s.mu.Lock()
+	if secret != nil && s.st.Clusters[key(c, id)] == cl {
+		cl.MasterPasswordSecretArn, cl.MasterPasswordSecretKmsKeyId = secret.SecretArn, secret.KmsKeyId
+	}
+	return created(), nil
 }
 
 type describeInput struct {
 	ClusterIdentifier, ParameterGroupName, ClusterSubnetGroupName, ClusterSecurityGroupName string
 	SnapshotIdentifier, SnapshotType, Source, Marker                                        string
+	HsmClientCertificateIdentifier, HsmConfigurationIdentifier                              string
 	MaxRecords                                                                              int
+	TagKeys, TagValues                                                                      []string
+}
+
+// tagged reports whether tags hold one of the keys and one of the values asked for (none asked: all).
+func hasTags(tags []rds.Tag, keys, values []string) bool {
+	if len(keys)+len(values) == 0 {
+		return true
+	}
+	return slices.ContainsFunc(tags, func(t rds.Tag) bool {
+		return (len(keys) == 0 || slices.Contains(keys, t.Key)) && (len(values) == 0 || slices.Contains(values, t.Value))
+	})
 }
 
 func (s *Service) describeClusters(c *core.Ctx, in *describeInput) (any, error) {
@@ -496,15 +690,18 @@ func (s *Service) describeClusters(c *core.Ctx, in *describeInput) (any, error) 
 		list = append(list, cl)
 	}
 	for k, cl := range s.st.Clusters {
-		if in.ClusterIdentifier == "" && mine(c, k) {
+		if in.ClusterIdentifier == "" && mine(c, k) && hasTags(cl.Tags, in.TagKeys, in.TagValues) {
 			list = append(list, cl)
 		}
 	}
-	list, marker, err := page(list, func(cl *Cluster) string { return cl.ClusterIdentifier }, in.Marker, in.MaxRecords)
-	if err != nil {
+	if err := checkMax(in.MaxRecords); err != nil {
 		return nil, err
 	}
-	return map[string]any{"Clusters": each(list, view), "Marker": marker}, nil
+	list, marker, err := page(list, func(cl *Cluster) string { return cl.ClusterIdentifier }, in.Marker, in.MaxRecords)
+	if err != nil { // AWS answers a made-up marker with an empty page
+		list, marker = nil, ""
+	}
+	return map[string]any{"Clusters": listed(each(list, view)), "Marker": marker}, nil
 }
 
 type modifyClusterInput struct {
@@ -530,6 +727,17 @@ func (s *Service) modifyCluster(c *core.Ctx, in *modifyClusterInput) (any, error
 	if err != nil {
 		return nil, err
 	}
+	if in.PreferredMaintenanceWindow != "" {
+		if err := checkWindow(in.PreferredMaintenanceWindow); err != nil {
+			return nil, err
+		}
+	}
+	if err := firstErr(checkTrack(in.MaintenanceTrackName), checkRetention(in.AutomatedSnapshotRetentionPeriod, in.ManualSnapshotRetentionPeriod), checkPort(in.Port)); err != nil {
+		return nil, err
+	}
+	if len(in.ClusterSecurityGroups) > 0 {
+		return nil, invalid(secGroupsGone)
+	}
 	nid := strings.ToLower(in.NewClusterIdentifier)
 	if nid != "" && nid != cl.ClusterIdentifier {
 		if err := rds.ValidID("NewClusterIdentifier", nid, 63); err != nil {
@@ -544,21 +752,13 @@ func (s *Service) modifyCluster(c *core.Ctx, in *modifyClusterInput) (any, error
 			return nil, err
 		}
 	}
-	if in.MasterUserPassword != "" && cl.Pogi.Container != "" && cl.Pogi.State != "available" {
-		return nil, badState("The cluster %s is %s; its master password can only change while it is available.", cl.ClusterIdentifier, status(cl.Pogi.State))
+	if in.MasterUserPassword != "" && cl.Pogi.Container != "" && cl.state() != "available" {
+		return nil, badState("The cluster %s is %s; its master password can only change while it is available.", cl.ClusterIdentifier, status(cl.state()))
 	}
 	if in.ClusterParameterGroupName != "" {
 		if _, err := s.paramGroup(c, in.ClusterParameterGroupName); err != nil {
 			return nil, err
 		}
-	}
-	var csgs []Membership
-	for _, name := range in.ClusterSecurityGroups {
-		g, err := s.secGroup(c, name)
-		if err != nil {
-			return nil, err
-		}
-		csgs = append(csgs, Membership{g.ClusterSecurityGroupName, "active"})
 	}
 	if nid != "" && nid != cl.ClusterIdentifier { // the container keeps its name
 		delete(s.st.Clusters, key(c, cl.ClusterIdentifier))
@@ -572,9 +772,6 @@ func (s *Service) modifyCluster(c *core.Ctx, in *modifyClusterInput) (any, error
 	}
 	if in.ClusterParameterGroupName != "" {
 		cl.ClusterParameterGroups = []ParameterGroupStatus{{strings.ToLower(in.ClusterParameterGroupName), "in-sync"}}
-	}
-	if in.ClusterSecurityGroups != nil {
-		cl.ClusterSecurityGroups = csgs
 	}
 	if in.VpcSecurityGroupIds != nil {
 		cl.VpcSecurityGroups = sgs(in.VpcSecurityGroupIds)
@@ -603,6 +800,7 @@ func (s *Service) modifyCluster(c *core.Ctx, in *modifyClusterInput) (any, error
 			s.box.Exec(&cl.Pogi, Alter(cl.MasterUsername, in.MasterUserPassword)...)
 		}
 	}
+	cl.busyFor("modifying")
 	return map[string]any{"Cluster": view(cl)}, nil
 }
 
@@ -649,8 +847,8 @@ func (s *Service) pauseCluster(c *core.Ctx, in *clusterInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cl.Pogi.State != "available" {
-		return nil, badState("You cannot pause cluster %s while it is %s.", cl.ClusterIdentifier, status(cl.Pogi.State))
+	if cl.state() != "available" {
+		return nil, badState("You can only pause an ACTIVE Cluster")
 	}
 	cl.Pogi.State = "stopped"
 	if cl.Pogi.Container != "" {
@@ -667,8 +865,8 @@ func (s *Service) resumeCluster(c *core.Ctx, in *clusterInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cl.Pogi.State != "stopped" {
-		return nil, badState("You cannot resume cluster %s: it is %s, not paused.", cl.ClusterIdentifier, status(cl.Pogi.State))
+	if cl.state() != "stopped" {
+		return nil, badState("You can only resume a PAUSED Cluster")
 	}
 	cl.Pogi.State = "available"
 	if cl.Pogi.Container != "" {
@@ -685,8 +883,8 @@ func (s *Service) rebootCluster(c *core.Ctx, in *clusterInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cl.Pogi.State != "available" {
-		return nil, badState("You cannot reboot cluster %s while it is %s.", cl.ClusterIdentifier, status(cl.Pogi.State))
+	if cl.state() != "available" {
+		return nil, badState("Cluster %s is not in available state to reboot.", cl.ClusterIdentifier)
 	}
 	if cl.Pogi.Container != "" {
 		cl.Pogi.State = "rebooting"
@@ -707,8 +905,8 @@ func (s *Service) resizeCluster(c *core.Ctx, in *clusterInput) (any, error) {
 	if err := checkNodes(cmp.Or(in.NodeType, cl.NodeType), in.ClusterType, nodes); err != nil {
 		return nil, err
 	}
-	if cl.Pogi.State != "available" {
-		return nil, badState("You cannot resize cluster %s while it is %s.", cl.ClusterIdentifier, status(cl.Pogi.State))
+	if cl.state() != "available" {
+		return nil, badState("You cannot resize cluster %s while it is %s.", cl.ClusterIdentifier, status(cl.state()))
 	}
 	cl.NodeType, cl.NumberOfNodes = cmp.Or(in.NodeType, cl.NodeType), nodes
 	return map[string]any{"Cluster": view(cl)}, nil
@@ -744,7 +942,7 @@ func (s *Service) getClusterCredentials(c *core.Ctx, in *credentialsInput) (any,
 	}
 	dur := cmp.Or(in.DurationSeconds, 900)
 	if dur < 900 || dur > 3600 {
-		return nil, invalid("The parameter DurationSeconds must be between 900 and 3600.")
+		return nil, invalid("Token duration must be between 900 and 3600 seconds")
 	}
 	s.mu.Lock()
 	cl, err := s.cluster(c, in.ClusterIdentifier)
@@ -752,7 +950,7 @@ func (s *Service) getClusterCredentials(c *core.Ctx, in *credentialsInput) (any,
 	if err == nil {
 		db = s.db(cl)
 		if cl.Pogi.Container != "" && db.Addr == "" {
-			err = badState("Cluster %s is %s.", cl.ClusterIdentifier, status(cl.Pogi.State))
+			err = badState("Cluster %s is %s.", cl.ClusterIdentifier, status(cl.state()))
 		}
 	}
 	s.mu.Unlock()
@@ -811,6 +1009,14 @@ func (s *Service) logging(c *core.Ctx, in *loggingInput) (any, error) {
 		if dest == "s3" && in.BucketName == "" {
 			return nil, invalid("BucketName is required when the log destination is s3.")
 		}
+		if dest == "s3" {
+			s.mu.Unlock()
+			err := s.checkLogBucket(c, in.BucketName)
+			s.mu.Lock()
+			if err != nil {
+				return nil, err
+			}
+		}
 		cl.Logging = &Logging{true, in.BucketName, in.S3KeyPrefix, dest, in.LogExports}
 	case "DisableLogging":
 		cl.Logging = nil
@@ -833,19 +1039,19 @@ type paramGroupInput struct {
 
 func (s *Service) createParamGroup(c *core.Ctx, in *paramGroupInput) (any, error) {
 	name := strings.ToLower(in.ParameterGroupName)
-	if err := rds.ValidID("ParameterGroupName", name, 255); err != nil {
+	if in.Description == "" {
+		return nil, core.Errorf(400, "ValidationError", "1 validation error detected: Value null at 'description' failed to satisfy constraint: Member must not be null")
+	}
+	if err := rds.ValidID("DBParameterGroupName", name, 255); err != nil {
 		return nil, err
 	}
-	switch {
-	case in.ParameterGroupFamily != "redshift-1.0":
+	if !validFamily(in.ParameterGroupFamily) {
 		return nil, invalid("Could not find parameter group family %s.", in.ParameterGroupFamily)
-	case in.Description == "":
-		return nil, invalid("The parameter Description must be provided and must not be blank.")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.st.Params[key(c, name)] != nil || name == defaultPG {
-		return nil, core.Errorf(400, "ClusterParameterGroupAlreadyExists", "Parameter group %s already exists.", name)
+	if s.st.Params[key(c, name)] != nil || defaultGroup(name) != nil {
+		return nil, core.Errorf(400, "ClusterParameterGroupAlreadyExists", "Parameter group %s already exists", name)
 	}
 	g := &ParamGroup{ParameterGroupName: name, ParameterGroupFamily: in.ParameterGroupFamily, Description: in.Description, Tags: rds.AddTags(nil, in.Tags)}
 	s.st.Params[key(c, name)] = g
@@ -863,8 +1069,9 @@ func (s *Service) describeParamGroups(c *core.Ctx, in *paramGroupInput) (any, er
 		}
 		list = append(list, g)
 	} else {
-		def, _ := s.paramGroup(c, defaultPG)
-		list = append(list, def)
+		for _, n := range defaultGroups {
+			list = append(list, defaultGroup(n))
+		}
 		for k, g := range s.st.Params {
 			if mine(c, k) {
 				list = append(list, g)
@@ -875,20 +1082,32 @@ func (s *Service) describeParamGroups(c *core.Ctx, in *paramGroupInput) (any, er
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ParameterGroups": each(list, rds.Clone[ParamGroup]), "Marker": marker}, nil
+	return map[string]any{"ParameterGroups": listed(each(list, rds.Clone[ParamGroup])), "Marker": marker}, nil
 }
 
 // modifyParamGroup sets parameters, or (Reset) drops them back to their defaults.
 // ponytail: values are kept, not applied to the container's PostgreSQL.
 func (s *Service) modifyParamGroup(c *core.Ctx, in *paramGroupInput) (any, error) {
+	if len(in.Parameters) == 0 && !in.ResetAllParameters {
+		return nil, core.Errorf(400, "ValidationError", "1 validation error detected: Value null at 'parameters' failed to satisfy constraint: Member must not be null")
+	}
+	if c.Op == "ModifyClusterParameterGroup" {
+		for i, p := range in.Parameters {
+			v, err := checkParameter(p)
+			if err != nil {
+				return nil, err
+			}
+			in.Parameters[i].ParameterValue = v
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g, err := s.paramGroup(c, in.ParameterGroupName)
 	if err != nil {
 		return nil, err
 	}
-	if g.ParameterGroupName == defaultPG {
-		return nil, core.Errorf(400, "InvalidClusterParameterGroupState", "The default parameter group %s cannot be modified.", defaultPG)
+	if defaultGroup(g.ParameterGroupName) != nil {
+		return nil, core.Errorf(400, "InvalidClusterParameterGroupState", "The default parameter group %s cannot be modified.", g.ParameterGroupName)
 	}
 	if g.Params == nil || in.ResetAllParameters {
 		g.Params = map[string]string{}
@@ -912,21 +1131,23 @@ func (s *Service) deleteParamGroup(c *core.Ctx, in *paramGroupInput) (any, error
 	if err != nil {
 		return nil, err
 	}
-	if g.ParameterGroupName == defaultPG {
-		return nil, core.Errorf(400, "InvalidClusterParameterGroupState", "The default parameter group %s cannot be deleted.", defaultPG)
+	if defaultGroup(g.ParameterGroupName) != nil {
+		return nil, invalid("The Cluster Parameter Group cannot be deleted: %s", g.ParameterGroupName)
 	}
 	for k, cl := range s.st.Clusters {
 		if mine(c, k) && cl.ClusterParameterGroups[0].ParameterGroupName == g.ParameterGroupName {
-			return nil, core.Errorf(400, "InvalidClusterParameterGroupState", "The parameter group %s is in use by cluster %s.", g.ParameterGroupName, cl.ClusterIdentifier)
+			return nil, core.Errorf(400, "InvalidClusterParameterGroupState", "One or more Clusters are still members of this parameter group %s, so the group cannot be deleted", g.ParameterGroupName)
 		}
 	}
 	delete(s.st.Params, key(c, g.ParameterGroupName))
 	return nil, nil
 }
 
-// describeParameters lists the parameters set by users.
-// ponytail: engine defaults are not listed.
+// describeParameters lists the engine defaults, with the values users set.
 func (s *Service) describeParameters(c *core.Ctx, in *paramGroupInput) (any, error) {
+	if in.Source != "" && !slices.Contains([]string{"engine-default", "system", "user"}, in.Source) {
+		return nil, invalid("Invalid Source: %s. Allowed values are: engine-default, system, user", in.Source)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g, err := s.paramGroup(c, in.ParameterGroupName)
@@ -934,16 +1155,19 @@ func (s *Service) describeParameters(c *core.Ctx, in *paramGroupInput) (any, err
 		return nil, err
 	}
 	var list []Parameter
-	if in.Source == "" || in.Source == "user" {
-		for n, v := range g.Params {
-			list = append(list, Parameter{n, v, n, "user", "string", "dynamic", true})
+	for _, p := range defaultsFor(g.ParameterGroupFamily) {
+		if v, ok := g.Params[p.ParameterName]; ok {
+			p.ParameterValue, p.Source = v, "user"
+		}
+		if in.Source == "" || in.Source == p.Source {
+			list = append(list, p)
 		}
 	}
 	list, marker, err := page(list, func(p Parameter) string { return p.ParameterName }, in.Marker, in.MaxRecords)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"Parameters": list, "Marker": marker}, nil
+	return map[string]any{"Parameters": listed(list), "Marker": marker}, nil
 }
 
 // ---- subnet and security groups ----
@@ -965,13 +1189,17 @@ func (s *Service) createSubnetGroup(c *core.Ctx, in *groupInput) (any, error) {
 	case len(in.SubnetIds) == 0:
 		return nil, invalid("The parameter SubnetIds must be provided.")
 	}
+	subnets, vpc, err := s.subnetsOf(c, in.SubnetIds)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.st.Subnets[key(c, name)] != nil {
-		return nil, core.Errorf(400, "ClusterSubnetGroupAlreadyExists", "The cluster subnet group %s already exists.", name)
+		return nil, core.Errorf(400, "ClusterSubnetGroupAlreadyExists", "The Cluster subnet group '%s' already exists.", name)
 	}
-	g := &SubnetGroup{ClusterSubnetGroupName: name, Description: in.Description, VpcId: rds.DefaultVPC, SubnetGroupStatus: "Complete",
-		Subnets: rds.Subnets(c.Region, in.SubnetIds), Tags: rds.AddTags(nil, in.Tags)}
+	g := &SubnetGroup{ClusterSubnetGroupName: name, Description: in.Description, VpcId: cmp.Or(vpc, rds.DefaultVPC), SubnetGroupStatus: "Complete",
+		SupportedClusterIpAddressTypes: []string{"ipv4"}, Subnets: subnets, Tags: rds.AddTags(nil, in.Tags)}
 	s.st.Subnets[key(c, name)] = g
 	return map[string]any{"ClusterSubnetGroup": rds.Clone(g)}, nil
 }
@@ -987,6 +1215,9 @@ func (s *Service) describeSubnetGroups(c *core.Ctx, in *describeInput) (any, err
 		}
 		list = append(list, g)
 	}
+	if in.ClusterSubnetGroupName == "" {
+		list = append(list, s.defaultSubnetGroup(c))
+	}
 	for k, g := range s.st.Subnets {
 		if in.ClusterSubnetGroupName == "" && mine(c, k) {
 			list = append(list, g)
@@ -996,12 +1227,16 @@ func (s *Service) describeSubnetGroups(c *core.Ctx, in *describeInput) (any, err
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ClusterSubnetGroups": each(list, rds.Clone[SubnetGroup]), "Marker": marker}, nil
+	return map[string]any{"ClusterSubnetGroups": listed(each(list, rds.Clone[SubnetGroup])), "Marker": marker}, nil
 }
 
 func (s *Service) modifySubnetGroup(c *core.Ctx, in *groupInput) (any, error) {
 	if len(in.SubnetIds) == 0 {
 		return nil, invalid("The parameter SubnetIds must be provided.")
+	}
+	subnets, vpc, err := s.subnetsOf(c, in.SubnetIds)
+	if err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1009,7 +1244,7 @@ func (s *Service) modifySubnetGroup(c *core.Ctx, in *groupInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	g.Description, g.Subnets = cmp.Or(in.Description, g.Description), rds.Subnets(c.Region, in.SubnetIds)
+	g.Description, g.Subnets, g.VpcId = cmp.Or(in.Description, g.Description), subnets, cmp.Or(vpc, g.VpcId)
 	return map[string]any{"ClusterSubnetGroup": rds.Clone(g)}, nil
 }
 
@@ -1030,60 +1265,15 @@ func (s *Service) deleteSubnetGroup(c *core.Ctx, in *groupInput) (any, error) {
 }
 
 func (s *Service) createSecGroup(c *core.Ctx, in *groupInput) (any, error) {
-	name := strings.ToLower(in.ClusterSecurityGroupName)
-	if err := rds.ValidID("ClusterSecurityGroupName", name, 255); err != nil || name == "default" {
-		return nil, invalid("ClusterSecurityGroupName must be a valid name other than default.")
-	}
-	if in.Description == "" {
-		return nil, invalid("The parameter Description must be provided and must not be blank.")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.st.SecGroups[key(c, name)] != nil {
-		return nil, core.Errorf(400, "ClusterSecurityGroupAlreadyExists", "The cluster security group %s already exists.", name)
-	}
-	g := &SecurityGroup{ClusterSecurityGroupName: name, Description: in.Description, Tags: rds.AddTags(nil, in.Tags)}
-	s.st.SecGroups[key(c, name)] = g
-	return map[string]any{"ClusterSecurityGroup": rds.Clone(g)}, nil
+	return nil, invalid(secGroupsGone)
 }
 
 func (s *Service) describeSecGroups(c *core.Ctx, in *describeInput) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var list []*SecurityGroup
-	if in.ClusterSecurityGroupName != "" {
-		g, err := s.secGroup(c, in.ClusterSecurityGroupName)
-		if err != nil {
-			return nil, err
-		}
-		list = append(list, g)
-	}
-	for k, g := range s.st.SecGroups {
-		if in.ClusterSecurityGroupName == "" && mine(c, k) {
-			list = append(list, g)
-		}
-	}
-	list, marker, err := page(list, func(g *SecurityGroup) string { return g.ClusterSecurityGroupName }, in.Marker, in.MaxRecords)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"ClusterSecurityGroups": each(list, rds.Clone[SecurityGroup]), "Marker": marker}, nil
+	return nil, invalid(secGroupsGone)
 }
 
 func (s *Service) deleteSecGroup(c *core.Ctx, in *groupInput) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	g, err := s.secGroup(c, in.ClusterSecurityGroupName)
-	if err != nil {
-		return nil, err
-	}
-	for k, cl := range s.st.Clusters {
-		if mine(c, k) && slices.Contains(cl.ClusterSecurityGroups, Membership{g.ClusterSecurityGroupName, "active"}) {
-			return nil, core.Errorf(400, "InvalidClusterSecurityGroupState", "The cluster security group %s is in use by cluster %s.", g.ClusterSecurityGroupName, cl.ClusterIdentifier)
-		}
-	}
-	delete(s.st.SecGroups, key(c, g.ClusterSecurityGroupName))
-	return nil, nil
+	return nil, invalid(secGroupsGone)
 }
 
 // ---- snapshots ----
@@ -1101,14 +1291,16 @@ func (s *Service) createSnapshot(c *core.Ctx, in *snapshotInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cl.Pogi.State != "available" {
-		return nil, badState("You cannot snapshot cluster %s while it is %s.", cl.ClusterIdentifier, status(cl.Pogi.State))
+	if cl.state() != "available" {
+		return nil, badState("You cannot snapshot cluster %s while it is %s.", cl.ClusterIdentifier, status(cl.state()))
 	}
 	sn, err := s.addSnapshot(c, in.SnapshotIdentifier, cl, in.Tags, in.ManualSnapshotRetentionPeriod)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"Snapshot": rds.Clone(sn)}, nil
+	v := rds.Clone(sn)
+	v.Status = "creating" // AWS answers a create with the snapshot still being taken
+	return map[string]any{"Snapshot": v}, nil
 }
 
 // addSnapshot records a manual snapshot of a cluster; lock held.
@@ -1132,6 +1324,9 @@ func (s *Service) addSnapshot(c *core.Ctx, id string, cl *Cluster, tags []rds.Ta
 }
 
 func (s *Service) describeSnapshots(c *core.Ctx, in *describeInput) (any, error) {
+	if t := in.SnapshotType; t != "" && t != "manual" && t != "automated" {
+		return nil, invalid("Invalid snapshot type '%s'.  Must be blank or one of: manual, automated.", t)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if in.SnapshotIdentifier != "" {
@@ -1142,7 +1337,7 @@ func (s *Service) describeSnapshots(c *core.Ctx, in *describeInput) (any, error)
 	var list []*Snapshot
 	for k, sn := range s.st.Snapshots {
 		switch {
-		case !mine(c, k),
+		case !mine(c, k), !hasTags(sn.Tags, in.TagKeys, in.TagValues),
 			in.SnapshotIdentifier != "" && sn.SnapshotIdentifier != strings.ToLower(in.SnapshotIdentifier),
 			in.ClusterIdentifier != "" && sn.ClusterIdentifier != strings.ToLower(in.ClusterIdentifier),
 			in.SnapshotType != "" && sn.SnapshotType != in.SnapshotType:
@@ -1154,7 +1349,7 @@ func (s *Service) describeSnapshots(c *core.Ctx, in *describeInput) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"Snapshots": each(list, rds.Clone[Snapshot]), "Marker": marker}, nil
+	return map[string]any{"Snapshots": listed(each(list, rds.Clone[Snapshot])), "Marker": marker}, nil
 }
 
 func (s *Service) deleteSnapshot(c *core.Ctx, in *snapshotInput) (any, error) {
@@ -1190,27 +1385,27 @@ func (s *Service) tagged(c *core.Ctx) []tagged {
 	var out []tagged
 	for k, cl := range s.st.Clusters {
 		if mine(c, k) {
-			out = append(out, tagged{c.ARN("redshift", "cluster:"+cl.ClusterIdentifier), "Cluster", &cl.Tags})
+			out = append(out, tagged{c.ARN("redshift", "cluster:"+cl.ClusterIdentifier), "cluster", &cl.Tags})
 		}
 	}
 	for k, g := range s.st.Params {
 		if mine(c, k) {
-			out = append(out, tagged{c.ARN("redshift", "parametergroup:"+g.ParameterGroupName), "Parameter group", &g.Tags})
+			out = append(out, tagged{c.ARN("redshift", "parametergroup:"+g.ParameterGroupName), "parametergroup", &g.Tags})
 		}
 	}
 	for k, g := range s.st.Subnets {
 		if mine(c, k) {
-			out = append(out, tagged{c.ARN("redshift", "subnetgroup:"+g.ClusterSubnetGroupName), "Subnet group", &g.Tags})
+			out = append(out, tagged{c.ARN("redshift", "subnetgroup:"+g.ClusterSubnetGroupName), "subnetgroup", &g.Tags})
 		}
 	}
 	for k, g := range s.st.SecGroups {
 		if mine(c, k) {
-			out = append(out, tagged{c.ARN("redshift", "securitygroup:"+g.ClusterSecurityGroupName), "Cluster security group", &g.Tags})
+			out = append(out, tagged{c.ARN("redshift", "securitygroup:"+g.ClusterSecurityGroupName), "securitygroup", &g.Tags})
 		}
 	}
 	for k, sn := range s.st.Snapshots {
 		if mine(c, k) {
-			out = append(out, tagged{sn.SnapshotArn, "Snapshot", &sn.Tags})
+			out = append(out, tagged{sn.SnapshotArn, "snapshot", &sn.Tags})
 		}
 	}
 	return out
@@ -1218,7 +1413,7 @@ func (s *Service) tagged(c *core.Ctx) []tagged {
 
 // tags finds the tag list of the resource an ARN names; lock held.
 func (s *Service) tags(arn string) (*[]rds.Tag, error) {
-	_, region, account, _, ok := core.ParseARN(arn)
+	_, region, account, resource, ok := core.ParseARN(arn)
 	if ok {
 		for _, t := range s.tagged(&core.Ctx{Account: account, Region: region}) {
 			if t.arn == arn {
@@ -1226,10 +1421,22 @@ func (s *Service) tags(arn string) (*[]rds.Tag, error) {
 			}
 		}
 	}
-	return nil, core.Errorf(404, "ResourceNotFoundFault", "The resource with ARN %s was not found.", arn)
+	if ok {
+		kind, name, _ := strings.Cut(resource, ":")
+		if slices.Contains([]string{"cluster", "parametergroup", "subnetgroup", "securitygroup", "snapshot"}, kind) {
+			return nil, core.Errorf(404, "ResourceNotFoundFault", "%s (%s) was not found.", kind, name)
+		}
+		return nil, invalid("Tagging is not supported for this type of resource: '%s' (the ARN is potentially malformed, please check the ARN documentation for more information)", kind)
+	}
+	return nil, invalid("The ARN %s is not valid.", arn)
 }
 
 func (s *Service) createTags(c *core.Ctx, in *tagsInput) (any, error) {
+	for _, t := range in.Tags {
+		if strings.HasPrefix(strings.ToLower(t.Key), "aws:") {
+			return nil, invalid("Caller is an end user and not allowed to mutate system tags")
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, err := s.tags(in.ResourceName)
@@ -1280,7 +1487,7 @@ func (s *Service) describeTags(c *core.Ctx, in *tagsInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"TaggedResources": list, "Marker": marker}, nil
+	return map[string]any{"TaggedResources": listed(list), "Marker": marker}, nil
 }
 
 // ---- persistence, console, shutdown ----

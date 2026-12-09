@@ -179,3 +179,35 @@ func TestTasksLimit(t *testing.T) {
 	}
 	first.End(nil)
 }
+
+// Commit sends its label overrides: the DuckDB image must not carry pogi.managed=true
+// from its build container, or the next pogi's startup sweep deletes it mid-use.
+func TestCommitLabels(t *testing.T) {
+	var got string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/_ping", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "OK") })
+	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"Version":"29.0.0","ApiVersion":"1.54","Arch":"amd64"}`)
+	})
+	mux.HandleFunc("/{v}/commit", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = r.URL.Query().Get("repo") + " " + string(b)
+		io.WriteString(w, `{"Id":"sha256:x"}`)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := New(Options{Host: "tcp://" + srv.Listener.Addr().String()})
+	if err := c.Commit(context.Background(), "cid", "pogi/x", "1", Kept); err != nil {
+		t.Fatal(err)
+	}
+	if want := `pogi/x {"Labels":{"pogi.managed":""}}`; strings.TrimSpace(got) != want {
+		t.Fatalf("commit sent %q, want %q", got, want)
+	}
+	labels := map[string]string{LabelManaged: "true", LabelOwner: "nohost/1/x"}
+	for k, v := range Kept {
+		labels[k] = v
+	}
+	if Orphan(labels) {
+		t.Fatal("a kept image is swept as an orphan")
+	}
+}

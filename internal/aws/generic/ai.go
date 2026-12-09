@@ -3,9 +3,7 @@ package generic
 import (
 	"context"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
-	"hash/crc32"
 	"net/http"
 	"net/url"
 	"strings"
@@ -91,24 +89,6 @@ func aiPieces(s string) []string {
 	return out
 }
 
-// aiEventFrame is one message of the AWS aiEvent stream encoding: prelude, headers, payload, CRCs.
-func aiEventFrame(kind string, payload []byte) []byte {
-	var hdr []byte
-	for _, h := range [][2]string{{":event-type", kind}, {":content-type", "application/json"}, {":message-type", "event"}} {
-		hdr = append(hdr, byte(len(h[0])))
-		hdr = append(hdr, h[0]...)
-		hdr = append(hdr, 7)
-		hdr = binary.BigEndian.AppendUint16(hdr, uint16(len(h[1])))
-		hdr = append(hdr, h[1]...)
-	}
-	b := binary.BigEndian.AppendUint32(nil, uint32(12+len(hdr)+len(payload)+4))
-	b = binary.BigEndian.AppendUint32(b, uint32(len(hdr)))
-	b = binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
-	b = append(b, hdr...)
-	b = append(b, payload...)
-	return binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
-}
-
 // aiEvent is one named aiEvent of a stream; its payload is the JSON of Body.
 type aiEvent struct {
 	Kind string
@@ -124,7 +104,11 @@ func aiWriteEvents(w http.ResponseWriter, header map[string]string, evs []aiEven
 	w.WriteHeader(http.StatusOK)
 	for _, e := range evs {
 		b, _ := json.Marshal(e.Body)
-		w.Write(aiEventFrame(e.Kind, b))
+		if strings.HasPrefix(e.Kind, "!") { // an error of the stream, as an exception message
+			w.Write(core.ExceptionFrame(e.Kind[1:], b))
+		} else {
+			w.Write(core.EventFrame(e.Kind, "application/json", b))
+		}
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}

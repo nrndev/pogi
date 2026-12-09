@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -83,4 +84,25 @@ func TestFlushAfterTheRuntimeExited(t *testing.T) {
 	in.out = w
 	close(in.dead)
 	in.flush()
+}
+
+// A bootstrap for another CPU fails with "exec format error"; the error then names both CPUs and the ways out.
+func TestStartHintForeignArch(t *testing.T) {
+	other := "arm64"
+	if hostArch() == "arm64" {
+		other = "x86_64"
+	}
+	cause := &os.PathError{Op: "fork/exec", Path: "/x/bootstrap", Err: syscall.ENOEXEC}
+	got := startHint(&spec{arch: other}, cause).Error()
+	for _, want := range []string{"built for " + other, "this machine is " + hostArch(), "qemu binfmt", "build the function for " + hostArch(), "exec format error"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("hint %q lacks %q", got, want)
+		}
+	}
+	if err := startHint(&spec{arch: hostArch()}, cause); err != error(cause) {
+		t.Errorf("same CPU: error changed to %v", err)
+	}
+	if err := startHint(&spec{arch: other}, &os.PathError{Op: "fork/exec", Err: syscall.ENOENT}); err.Error() != (&os.PathError{Op: "fork/exec", Err: syscall.ENOENT}).Error() {
+		t.Errorf("another failure got a CPU hint: %v", err)
+	}
 }

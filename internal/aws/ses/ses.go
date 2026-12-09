@@ -2,15 +2,14 @@
 // /v2/email/) in one service. Every sent message lands in an outbox, served
 // LocalStack-style at /_aws/ses.
 //
-// Like LocalStack (and unlike the SES sandbox), pogi does not require verified
-// identities: any sender and recipient is accepted, and identities verify at once.
+// As on AWS, a new identity is Pending and the account starts in the sandbox: API
+// sends need verified senders and recipients until production access is on
+// (sendgate.go). SMTP sends are not checked.
 package ses
 
 import (
 	"bytes"
 	"cmp"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -40,22 +39,34 @@ type Service struct {
 }
 
 type state struct {
-	Identities    map[string]*Identity  `json:"identities"`              // account/region/identity
-	Templates     map[string]*Template  `json:"templates"`               // account/region/name
-	ConfigSets    map[string]time.Time  `json:"configSets"`              // account/region/name → created
-	ConfigDetails map[string]*ConfigSet `json:"configDetails,omitempty"` // account/region/name → destinations and options
-	Outbox        []Email               `json:"outbox"`                  // the last maxOutbox messages
+	Identities    map[string]*Identity       `json:"identities"`              // account/region/identity
+	Templates     map[string]*Template       `json:"templates"`               // account/region/name
+	ConfigSets    map[string]time.Time       `json:"configSets"`              // account/region/name → created
+	ConfigDetails map[string]*ConfigSet      `json:"configDetails,omitempty"` // account/region/name → destinations and options
+	Outbox        []Email                    `json:"outbox"`                  // the last maxOutbox messages
+	RuleSets      map[string]*RuleSet        `json:"ruleSets,omitempty"`      // account/region/name
+	ActiveRules   map[string]string          `json:"activeRules,omitempty"`   // account/region/ → active rule set
+	Filters       map[string]*Filter         `json:"filters,omitempty"`       // account/region/name
+	Accounts      map[string]*Account        `json:"accounts,omitempty"`      // account/region/ → settings
+	Custom        map[string]*CustomTemplate `json:"custom,omitempty"`        // custom verification email templates
 }
 
 // Identity is an email address or domain; pogi verifies it at once.
 type Identity struct {
-	Name       string            `json:"name"`
-	Domain     bool              `json:"domain"`
-	Token      string            `json:"token,omitempty"` // domain verification TXT record
-	DkimTokens []string          `json:"dkimTokens,omitempty"`
-	Topics     map[string]string `json:"topics,omitempty"` // Bounce|Complaint|Delivery → SNS topic
-	Tags       map[string]string `json:"tags,omitempty"`
-	Created    time.Time         `json:"created"`
+	Name             string            `json:"name"`
+	Domain           bool              `json:"domain"`
+	Token            string            `json:"token,omitempty"` // domain verification TXT record
+	DkimTokens       []string          `json:"dkimTokens,omitempty"`
+	Topics           map[string]string `json:"topics,omitempty"` // Bounce|Complaint|Delivery → SNS topic
+	Tags             map[string]string `json:"tags,omitempty"`
+	Created          time.Time         `json:"created"`
+	Pending          bool              `json:"pending,omitempty"` // not verified yet (state saved before this field existed reads as verified)
+	DkimOff          bool              `json:"dkimOff,omitempty"`
+	MailFrom         string            `json:"mailFrom,omitempty"`
+	MailFromBehavior string            `json:"mailFromBehavior,omitempty"` // RejectMessage; empty is UseDefaultValue
+	NoForwarding     bool              `json:"noForwarding,omitempty"`     // feedback forwarding is on unless set
+	Headers          map[string]bool   `json:"headers,omitempty"`          // Bounce|Complaint|Delivery → original headers in notifications
+	Policies         map[string]string `json:"policies,omitempty"`         // sending authorization policies
 }
 
 // Template is an email template, shared by SES v1 and v2.
@@ -79,6 +90,7 @@ type Email struct {
 	RawData      string       `json:",omitempty"`
 	Template     string       `json:",omitempty"`
 	TemplateData string       `json:",omitempty"`
+	Verification bool         `json:",omitempty"` // the verification message of an identity: not a send, not counted
 	Timestamp    time.Time
 }
 
@@ -100,41 +112,81 @@ func New(hub *core.Hub) *Service {
 	s := &Service{hub: hub, mux: http.NewServeMux()}
 	s.Reset()
 	s.rpc = &core.RPC{XMLNS: "http://ses.amazonaws.com/doc/2010-12-01/", Ops: map[string]core.Handler{
-		"SendEmail":                              core.H(s.sendEmail),
-		"SendRawEmail":                           core.H(s.sendRawEmail),
-		"SendTemplatedEmail":                     core.H(s.sendTemplatedEmail),
-		"SendBulkTemplatedEmail":                 core.H(s.sendBulkTemplatedEmail),
-		"VerifyEmailIdentity":                    core.H(s.verifyEmail),
-		"VerifyEmailAddress":                     core.H(s.verifyEmail),
-		"VerifyDomainIdentity":                   core.H(s.verifyDomain),
-		"VerifyDomainDkim":                       core.H(s.verifyDomainDkim),
-		"ListIdentities":                         core.H(s.listIdentities),
-		"ListVerifiedEmailAddresses":             core.H(s.listVerifiedEmailAddresses),
-		"GetIdentityVerificationAttributes":      core.H(s.getVerificationAttributes),
-		"GetIdentityDkimAttributes":              core.H(s.getDkimAttributes),
-		"DeleteIdentity":                         core.H(s.deleteIdentity),
-		"DeleteVerifiedEmailAddress":             core.H(s.deleteIdentity),
-		"GetSendQuota":                           core.H(s.getSendQuota),
-		"GetSendStatistics":                      core.H(s.getSendStatistics),
-		"GetAccountSendingEnabled":               core.H(s.getAccountSendingEnabled),
-		"CreateTemplate":                         core.H(s.createTemplate),
-		"UpdateTemplate":                         core.H(s.updateTemplate),
-		"GetTemplate":                            core.H(s.getTemplate),
-		"DeleteTemplate":                         core.H(s.deleteTemplate),
-		"ListTemplates":                          core.H(s.listTemplates),
-		"CreateConfigurationSet":                 core.H(s.createConfigurationSet),
-		"DeleteConfigurationSet":                 core.H(s.deleteConfigurationSet),
-		"DescribeConfigurationSet":               core.H(s.describeConfigurationSet),
-		"ListConfigurationSets":                  core.H(s.listConfigurationSets),
-		"CreateConfigurationSetEventDestination": core.H(s.createEventDestination),
-		"UpdateConfigurationSetEventDestination": core.H(s.updateEventDestination),
-		"DeleteConfigurationSetEventDestination": core.H(s.deleteEventDestination),
-		"PutConfigurationSetDeliveryOptions":     core.H(s.putDeliveryOptionsV1),
-		"SetIdentityNotificationTopic":           core.H(s.setNotificationTopic),
-		"GetIdentityNotificationAttributes":      core.H(s.getNotificationAttributes),
+		"SendEmail":                                      core.H(s.sendEmail),
+		"SendRawEmail":                                   core.H(s.sendRawEmail),
+		"SendTemplatedEmail":                             core.H(s.sendTemplatedEmail),
+		"SendBulkTemplatedEmail":                         core.H(s.sendBulkTemplatedEmail),
+		"VerifyEmailIdentity":                            core.H(s.verifyEmail),
+		"VerifyEmailAddress":                             core.H(s.verifyEmail),
+		"VerifyDomainIdentity":                           core.H(s.verifyDomain),
+		"VerifyDomainDkim":                               core.H(s.verifyDomainDkim),
+		"ListIdentities":                                 core.H(s.listIdentities),
+		"ListVerifiedEmailAddresses":                     core.H(s.listVerifiedEmailAddresses),
+		"GetIdentityVerificationAttributes":              core.H(s.getVerificationAttributes),
+		"GetIdentityDkimAttributes":                      core.H(s.getDkimAttributes),
+		"DeleteIdentity":                                 core.H(s.deleteIdentity),
+		"DeleteVerifiedEmailAddress":                     core.H(s.deleteIdentity),
+		"GetSendQuota":                                   core.H(s.getSendQuota),
+		"GetSendStatistics":                              core.H(s.getSendStatistics),
+		"GetAccountSendingEnabled":                       core.H(s.getAccountSendingEnabled),
+		"UpdateAccountSendingEnabled":                    core.H(s.updateAccountSendingEnabled),
+		"UpdateConfigurationSetSendingEnabled":           core.H(s.updateConfigSetSending),
+		"UpdateConfigurationSetReputationMetricsEnabled": core.H(s.updateConfigSetReputation),
+		"CreateConfigurationSetTrackingOptions":          core.H(s.putTracking(true)),
+		"UpdateConfigurationSetTrackingOptions":          core.H(s.putTracking(false)),
+		"DeleteConfigurationSetTrackingOptions":          core.H(s.deleteTracking),
+		"TestRenderTemplate":                             core.H(s.testRenderTemplate),
+		"CreateCustomVerificationEmailTemplate":          core.H(s.createCustomTemplate),
+		"UpdateCustomVerificationEmailTemplate":          core.H(s.updateCustomTemplate),
+		"GetCustomVerificationEmailTemplate":             core.H(s.getCustomTemplate),
+		"DeleteCustomVerificationEmailTemplate":          core.H(s.deleteCustomTemplate),
+		"ListCustomVerificationEmailTemplates":           core.H(s.listCustomTemplates),
+		"SendCustomVerificationEmail":                    core.H(s.sendCustomVerification),
+		"SendBounce":                                     core.H(s.sendBounce),
+		"CreateTemplate":                                 core.H(s.createTemplate),
+		"UpdateTemplate":                                 core.H(s.updateTemplate),
+		"GetTemplate":                                    core.H(s.getTemplate),
+		"DeleteTemplate":                                 core.H(s.deleteTemplate),
+		"ListTemplates":                                  core.H(s.listTemplates),
+		"CreateConfigurationSet":                         core.H(s.createConfigurationSet),
+		"DeleteConfigurationSet":                         core.H(s.deleteConfigurationSet),
+		"DescribeConfigurationSet":                       core.H(s.describeConfigurationSet),
+		"ListConfigurationSets":                          core.H(s.listConfigurationSets),
+		"CreateConfigurationSetEventDestination":         core.H(s.createEventDestination),
+		"UpdateConfigurationSetEventDestination":         core.H(s.updateEventDestination),
+		"DeleteConfigurationSetEventDestination":         core.H(s.deleteEventDestination),
+		"PutConfigurationSetDeliveryOptions":             core.H(s.putDeliveryOptionsV1),
+		"SetIdentityNotificationTopic":                   core.H(s.setNotificationTopic),
+		"GetIdentityNotificationAttributes":              core.H(s.getNotificationAttributes),
+		"SetIdentityDkimEnabled":                         core.H(s.setDkimEnabled),
+		"SetIdentityMailFromDomain":                      core.H(s.setMailFromDomain),
+		"GetIdentityMailFromDomainAttributes":            core.H(s.getMailFromAttributes),
+		"SetIdentityFeedbackForwardingEnabled":           core.H(s.setFeedbackForwarding),
+		"SetIdentityHeadersInNotificationsEnabled":       core.H(s.setHeadersInNotifications),
+		"PutIdentityPolicy":                              core.H(s.putIdentityPolicy),
+		"GetIdentityPolicies":                            core.H(s.getIdentityPolicies),
+		"ListIdentityPolicies":                           core.H(s.listIdentityPolicies),
+		"DeleteIdentityPolicy":                           core.H(s.deleteIdentityPolicy),
+		"CreateReceiptRuleSet":                           core.H(s.createReceiptRuleSet),
+		"CloneReceiptRuleSet":                            core.H(s.cloneReceiptRuleSet),
+		"DeleteReceiptRuleSet":                           core.H(s.deleteReceiptRuleSet),
+		"DescribeReceiptRuleSet":                         core.H(s.describeReceiptRuleSet),
+		"DescribeActiveReceiptRuleSet":                   core.H(s.describeActiveReceiptRuleSet),
+		"SetActiveReceiptRuleSet":                        core.H(s.setActiveReceiptRuleSet),
+		"ListReceiptRuleSets":                            core.H(s.listReceiptRuleSets),
+		"CreateReceiptRule":                              core.H(s.createReceiptRule),
+		"UpdateReceiptRule":                              core.H(s.updateReceiptRule),
+		"DescribeReceiptRule":                            core.H(s.describeReceiptRule),
+		"DeleteReceiptRule":                              core.H(s.deleteReceiptRule),
+		"SetReceiptRulePosition":                         core.H(s.setReceiptRulePosition),
+		"ReorderReceiptRuleSet":                          core.H(s.reorderReceiptRuleSet),
+		"CreateReceiptFilter":                            core.H(s.createReceiptFilter),
+		"DeleteReceiptFilter":                            core.H(s.deleteReceiptFilter),
+		"ListReceiptFilters":                             core.H(s.listReceiptFilters),
 	}}
 	s.routesV2()
 	if hub != nil {
+		hub.Mount("/_aws/ses/verify", http.HandlerFunc(s.verifyHandler))
 		hub.Mount("/_aws/ses", http.HandlerFunc(s.outboxHandler))
 	}
 	return s
@@ -329,7 +381,7 @@ func (s *Service) sentLast24h(c *core.Ctx) float64 {
 	defer s.mu.Unlock()
 	n := 0
 	for _, e := range s.st.Outbox {
-		if e.Account == c.Account && e.Region == c.Region && time.Since(e.Timestamp) < 24*time.Hour {
+		if e.Account == c.Account && e.Region == c.Region && !e.Verification && time.Since(e.Timestamp) < 24*time.Hour {
 			n++
 		}
 	}
@@ -364,18 +416,47 @@ func noTemplate(name string) error {
 	return core.Errorf(400, "TemplateDoesNotExist", "Template %s does not exist.", name)
 }
 
+type tagIn struct{ Name, Value string }
+
+func tagPairs(ts []tagIn) (out [][2]string) {
+	for _, t := range ts {
+		out = append(out, [2]string{t.Name, t.Value})
+	}
+	return out
+}
+
+func (d *Destination) lists() (to, cc, bcc []string) {
+	if d == nil {
+		return nil, nil, nil
+	}
+	return d.ToAddresses, d.CcAddresses, d.BccAddresses
+}
+
+// req1 is the sendReq of a v1 call with a Destination.
+func req1(source string, d *Destination, set string) sendReq {
+	r := sendReq{Source: source, ConfigSet: set, ArnKind: "From"}
+	r.To, r.Cc, r.Bcc = d.lists()
+	r.NoDestination = len(r.To)+len(r.Cc)+len(r.Bcc) == 0
+	return r
+}
+
 func (s *Service) sendEmail(c *core.Ctx, in *struct {
 	Source               string
-	Destination          Destination
+	Destination          *Destination
 	Message              message
 	ReplyToAddresses     []string
 	ReturnPath           string
+	SourceArn            string
+	ReturnPathArn        string
+	Tags                 []tagIn
 	ConfigurationSetName string
 }) (any, error) {
-	if !s.hasConfigSet(c, in.ConfigurationSetName) {
-		return nil, noConfigSet(in.ConfigurationSetName)
+	r := req1(in.Source, in.Destination, in.ConfigurationSetName)
+	r.ReplyTo, r.ReturnPath, r.SourceArn, r.ReturnPathArn, r.Tags = in.ReplyToAddresses, in.ReturnPath, in.SourceArn, in.ReturnPathArn, tagPairs(in.Tags)
+	if err := s.gate(c, r, false, nil); err != nil {
+		return nil, err
 	}
-	id, err := s.send(c, Email{Source: in.Source, Destination: &in.Destination, Subject: in.Message.Subject.Data, Body: in.Message.body()}, in.ConfigurationSetName)
+	id, err := s.send(c, Email{Source: in.Source, Destination: in.Destination, Subject: in.Message.Subject.Data, Body: in.Message.body()}, in.ConfigurationSetName)
 	if err != nil {
 		return nil, err
 	}
@@ -386,17 +467,35 @@ func (s *Service) sendRawEmail(c *core.Ctx, in *struct {
 	Source               string
 	Destinations         []string
 	RawMessage           struct{ Data []byte }
+	FromArn              string
+	SourceArn            string
+	ReturnPathArn        string
+	Tags                 []tagIn
 	ConfigurationSetName string
 }) (any, error) {
-	if !s.hasConfigSet(c, in.ConfigurationSetName) {
-		return nil, noConfigSet(in.ConfigurationSetName)
-	}
 	e := Email{Source: in.Source}
 	if len(in.Destinations) > 0 {
 		e.Destination = &Destination{ToAddresses: in.Destinations}
 	}
 	if !parseRaw(in.RawMessage.Data, &e) {
 		return nil, invalid("Missing required header 'From'.")
+	}
+	if in.ConfigurationSetName == "" { // the header names a set when the call does not
+		if m, err := mail.ReadMessage(bytes.NewReader(in.RawMessage.Data)); err == nil {
+			in.ConfigurationSetName = m.Header.Get("X-SES-CONFIGURATION-SET")
+		}
+	}
+	to, cc, bcc := e.Destination.lists()
+	if len(to)+len(cc)+len(bcc) == 0 {
+		return nil, invalid("Missing required header 'To'.")
+	}
+	r := sendReq{Source: e.Source, ConfigSet: in.ConfigurationSetName, To: to, Cc: cc, Bcc: bcc, Tags: tagPairs(in.Tags), ReturnPathArn: in.ReturnPathArn}
+	r.SourceArn, r.ArnKind = in.SourceArn, "Source"
+	if in.FromArn != "" {
+		r.SourceArn, r.ArnKind = in.FromArn, "From"
+	}
+	if err := s.gate(c, r, false, nil); err != nil {
+		return nil, err
 	}
 	id, err := s.send(c, e, in.ConfigurationSetName)
 	if err != nil {
@@ -407,21 +506,29 @@ func (s *Service) sendRawEmail(c *core.Ctx, in *struct {
 
 func (s *Service) sendTemplatedEmail(c *core.Ctx, in *struct {
 	Source               string
-	Destination          Destination
+	Destination          *Destination
+	ReplyToAddresses     []string
+	ReturnPath           string
+	SourceArn            string
+	ReturnPathArn        string
+	Tags                 []tagIn
 	Template             string
+	TemplateArn          string
 	TemplateData         string
 	ConfigurationSetName string
 }) (any, error) {
-	if !s.hasConfigSet(c, in.ConfigurationSetName) {
-		return nil, noConfigSet(in.ConfigurationSetName)
+	r := req1(in.Source, in.Destination, in.ConfigurationSetName)
+	r.ReplyTo, r.ReturnPath, r.SourceArn, r.ReturnPathArn, r.Tags = in.ReplyToAddresses, in.ReturnPath, in.SourceArn, in.ReturnPathArn, tagPairs(in.Tags)
+	if err := s.gate(c, r, false, nil); err != nil {
+		return nil, err
 	}
 	t, ok := s.template(c, in.Template)
 	if !ok {
 		return nil, noTemplate(in.Template)
 	}
-	e := Email{Source: in.Source, Destination: &in.Destination}
+	e := Email{Source: in.Source, Destination: in.Destination}
 	if !fill(&e, t, in.TemplateData) {
-		return nil, invalid("TemplateData must be a JSON object.")
+		return nil, core.Errorf(400, "InvalidTemplate", "Template rendering failed: TemplateData must be valid JSON.")
 	}
 	id, err := s.send(c, e, in.ConfigurationSetName)
 	if err != nil {
@@ -440,14 +547,25 @@ func (s *Service) sendBulkTemplatedEmail(c *core.Ctx, in *struct {
 	Source               string
 	Template             string
 	DefaultTemplateData  string
+	ReplyToAddresses     []string
+	ReturnPath           string
+	SourceArn            string
+	ReturnPathArn        string
+	Tags                 []tagIn
 	ConfigurationSetName string
 	Destinations         []struct {
 		Destination             Destination
 		ReplacementTemplateData string
 	}
 }) (any, error) {
-	if !s.hasConfigSet(c, in.ConfigurationSetName) {
-		return nil, noConfigSet(in.ConfigurationSetName)
+	r := req1(in.Source, &Destination{}, in.ConfigurationSetName)
+	r.NoDestination = len(in.Destinations) == 0
+	r.ReplyTo, r.ReturnPath, r.SourceArn, r.ReturnPathArn, r.Tags = in.ReplyToAddresses, in.ReturnPath, in.SourceArn, in.ReturnPathArn, tagPairs(in.Tags)
+	for _, d := range in.Destinations {
+		r.To, r.Cc, r.Bcc = append(r.To, d.Destination.ToAddresses...), append(r.Cc, d.Destination.CcAddresses...), append(r.Bcc, d.Destination.BccAddresses...)
+	}
+	if err := s.gate(c, r, false, nil); err != nil {
+		return nil, err
 	}
 	t, ok := s.template(c, in.Template)
 	if !ok {
@@ -476,145 +594,11 @@ func (s *Service) sendBulkTemplatedEmail(c *core.Ctx, in *struct {
 	return out, nil
 }
 
-// verify registers (or returns) an identity; lock held.
-func (s *Service) verify(c *core.Ctx, name string) *Identity {
-	k := scope(c) + name
-	if i := s.st.Identities[k]; i != nil {
-		return i
-	}
-	i := &Identity{Name: name, Domain: !strings.Contains(name, "@"), Created: time.Now().UTC()}
-	if i.Domain {
-		b := make([]byte, 32)
-		rand.Read(b)
-		i.Token = base64.StdEncoding.EncodeToString(b)
-	}
-	s.st.Identities[k] = i
-	return i
-}
-
-func dkimTokens() []string {
-	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
-	return []string{core.RandString(32, alphabet), core.RandString(32, alphabet), core.RandString(32, alphabet)}
-}
-
-func (s *Service) verifyEmail(c *core.Ctx, in *struct{ EmailAddress string }) (any, error) {
-	if !strings.Contains(in.EmailAddress, "@") {
-		return nil, invalid("Invalid email address <%s>.", in.EmailAddress)
-	}
-	s.mu.Lock()
-	s.verify(c, in.EmailAddress)
-	s.mu.Unlock()
-	return empty, nil
-}
-
-func (s *Service) verifyDomain(c *core.Ctx, in *struct{ Domain string }) (any, error) {
-	if in.Domain == "" || strings.Contains(in.Domain, "@") {
-		return nil, invalid("Invalid domain name <%s>.", in.Domain)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return map[string]string{"VerificationToken": s.verify(c, in.Domain).Token}, nil
-}
-
-func (s *Service) verifyDomainDkim(c *core.Ctx, in *struct{ Domain string }) (any, error) {
-	if in.Domain == "" || strings.Contains(in.Domain, "@") {
-		return nil, invalid("Invalid domain name <%s>.", in.Domain)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	i := s.verify(c, in.Domain)
-	if i.DkimTokens == nil {
-		i.DkimTokens = dkimTokens()
-	}
-	return map[string][]string{"DkimTokens": i.DkimTokens}, nil
-}
-
-// identities returns the caller's identities, sorted; lock held.
-func (s *Service) identities(c *core.Ctx) []*Identity {
-	var out []*Identity
-	for _, k := range core.SortedKeys(s.st.Identities) {
-		if strings.HasPrefix(k, scope(c)) {
-			out = append(out, s.st.Identities[k])
-		}
-	}
-	return out
-}
-
-func (s *Service) listIdentities(c *core.Ctx, in *struct {
-	IdentityType string
-}) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := &struct{ Identities []string }{[]string{}}
-	for _, i := range s.identities(c) {
-		if in.IdentityType == "" || in.IdentityType == "Domain" == i.Domain {
-			out.Identities = append(out.Identities, i.Name)
-		}
-	}
-	return out, nil
-}
-
-func (s *Service) listVerifiedEmailAddresses(c *core.Ctx, _ *struct{}) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := &struct{ VerifiedEmailAddresses []string }{[]string{}}
-	for _, i := range s.identities(c) {
-		if !i.Domain {
-			out.VerifiedEmailAddresses = append(out.VerifiedEmailAddresses, i.Name)
-		}
-	}
-	return out, nil
-}
-
-type verification struct {
-	VerificationStatus string
-	VerificationToken  string `json:",omitempty"`
-}
-
-// getVerificationAttributes omits unknown identities, as SES does.
-func (s *Service) getVerificationAttributes(c *core.Ctx, in *struct{ Identities []string }) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := map[string]verification{}
-	for _, n := range in.Identities {
-		if i := s.st.Identities[scope(c)+n]; i != nil {
-			out[n] = verification{"Success", i.Token}
-		}
-	}
-	return map[string]any{"VerificationAttributes": out}, nil
-}
-
-type dkimAttributes struct {
-	DkimEnabled            bool
-	DkimVerificationStatus string
-	DkimTokens             []string `json:",omitempty"`
-}
-
-func (s *Service) getDkimAttributes(c *core.Ctx, in *struct{ Identities []string }) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := map[string]dkimAttributes{}
-	for _, n := range in.Identities {
-		if i := s.st.Identities[scope(c)+n]; i != nil {
-			a := dkimAttributes{DkimVerificationStatus: "NotStarted"}
-			if i.DkimTokens != nil {
-				a = dkimAttributes{true, "Success", i.DkimTokens}
-			}
-			out[n] = a
-		}
-	}
-	return map[string]any{"DkimAttributes": out}, nil
-}
-
-func (s *Service) deleteIdentity(c *core.Ctx, in *struct{ Identity, EmailAddress string }) (any, error) {
-	s.mu.Lock()
-	delete(s.st.Identities, scope(c)+in.Identity+in.EmailAddress)
-	s.mu.Unlock()
-	return empty, nil
-}
-
 func (s *Service) getSendQuota(c *core.Ctx, _ *struct{}) (any, error) {
-	return map[string]float64{"Max24HourSend": 200, "MaxSendRate": 1, "SentLast24Hours": s.sentLast24h(c)}, nil
+	s.mu.Lock()
+	a := s.account(c)
+	s.mu.Unlock()
+	return map[string]float64{"Max24HourSend": a.maxSend(), "MaxSendRate": a.maxRate(), "SentLast24Hours": s.sentLast24h(c)}, nil
 }
 
 type sendDataPoint struct {
@@ -627,12 +611,14 @@ func (s *Service) getSendStatistics(c *core.Ctx, _ *struct{}) (any, error) {
 	counts := map[int64]int{}
 	s.mu.Lock()
 	for _, e := range s.st.Outbox {
-		if e.Account == c.Account && e.Region == c.Region && time.Since(e.Timestamp) < 14*24*time.Hour {
+		if e.Account == c.Account && e.Region == c.Region && !e.Verification && time.Since(e.Timestamp) < 14*24*time.Hour {
 			counts[e.Timestamp.Unix()/900*900]++
 		}
 	}
 	s.mu.Unlock()
-	out := &struct{ SendDataPoints []sendDataPoint }{[]sendDataPoint{}}
+	out := &struct {
+		SendDataPoints []sendDataPoint `query:",empty"`
+	}{[]sendDataPoint{}}
 	for _, t := range slices.Sorted(maps.Keys(counts)) {
 		out.SendDataPoints = append(out.SendDataPoints, sendDataPoint{Timestamp: core.Time(time.Unix(t, 0).UTC()), DeliveryAttempts: counts[t]})
 	}
@@ -640,7 +626,16 @@ func (s *Service) getSendStatistics(c *core.Ctx, _ *struct{}) (any, error) {
 }
 
 func (s *Service) getAccountSendingEnabled(c *core.Ctx, _ *struct{}) (any, error) {
-	return map[string]bool{"Enabled": true}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return map[string]bool{"Enabled": !s.account(c).SendingOff}, nil
+}
+
+func (s *Service) updateAccountSendingEnabled(c *core.Ctx, in *struct{ Enabled bool }) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setAccount(c, func(a *Account) { a.SendingOff = !in.Enabled })
+	return nil, nil
 }
 
 type templateV1 struct {
@@ -654,6 +649,9 @@ func (s *Service) createTemplate(c *core.Ctx, in *struct{ Template templateV1 })
 	t := in.Template
 	if t.TemplateName == "" {
 		return nil, core.Errorf(400, "InvalidTemplate", "Template name is required.")
+	}
+	if t.SubjectPart == "" {
+		return nil, invalid("The subject must be specified.")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -696,14 +694,28 @@ type templateMeta struct {
 	CreatedTimestamp core.Time
 }
 
-func (s *Service) listTemplates(c *core.Ctx, _ *struct{}) (any, error) {
+func (s *Service) listTemplates(c *core.Ctx, in *struct {
+	NextToken string
+	MaxItems  int
+}) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := &struct{ TemplatesMetadata []templateMeta }{[]templateMeta{}}
+	var all []*Template
 	for _, k := range core.SortedKeys(s.st.Templates) {
-		if t := s.st.Templates[k]; strings.HasPrefix(k, scope(c)) {
-			out.TemplatesMetadata = append(out.TemplatesMetadata, templateMeta{t.Name, core.Time(t.Created)})
+		if strings.HasPrefix(k, scope(c)) {
+			all = append(all, s.st.Templates[k])
 		}
+	}
+	page, next, ok := paginate(all, func(t *Template) string { return t.Name }, in.NextToken, cmpMax(in.MaxItems))
+	if !ok {
+		return nil, invalid("Invalid PageToken <%s>.", in.NextToken)
+	}
+	out := &struct {
+		TemplatesMetadata []templateMeta `query:",empty"`
+		NextToken         string
+	}{[]templateMeta{}, next}
+	for _, t := range page {
+		out.TemplatesMetadata = append(out.TemplatesMetadata, templateMeta{t.Name, core.Time(t.Created)})
 	}
 	return out, nil
 }
@@ -712,6 +724,9 @@ type configSet struct{ Name string }
 
 func (s *Service) createConfigurationSet(c *core.Ctx, in *struct{ ConfigurationSet configSet }) (any, error) {
 	name := in.ConfigurationSet.Name
+	if !configSetName.MatchString(name) {
+		return nil, invalid("Invalid configuration set name <%s>: only alphanumeric ASCII characters, '_', and '-' are allowed.", name)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.st.ConfigSets[scope(c)+name]; ok {
@@ -732,55 +747,30 @@ func (s *Service) deleteConfigurationSet(c *core.Ctx, in *struct{ ConfigurationS
 	return empty, nil
 }
 
-func (s *Service) listConfigurationSets(c *core.Ctx, _ *struct{}) (any, error) {
+func (s *Service) listConfigurationSets(c *core.Ctx, in *struct {
+	NextToken string
+	MaxItems  int
+}) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := &struct{ ConfigurationSets []configSet }{[]configSet{}}
+	var all []string
 	for _, k := range core.SortedKeys(s.st.ConfigSets) {
-		if strings.HasPrefix(k, scope(c)) {
-			out.ConfigurationSets = append(out.ConfigurationSets, configSet{strings.TrimPrefix(k, scope(c))})
+		if n, ok := strings.CutPrefix(k, scope(c)); ok {
+			all = append(all, n)
 		}
+	}
+	page, next, ok := paginate(all, func(n string) string { return n }, in.NextToken, cmpMax(in.MaxItems))
+	if !ok {
+		return nil, invalid("Invalid NextToken <%s>.", in.NextToken)
+	}
+	out := &struct {
+		ConfigurationSets []configSet `query:",empty"`
+		NextToken         string
+	}{[]configSet{}, next}
+	for _, n := range page {
+		out.ConfigurationSets = append(out.ConfigurationSets, configSet{n})
 	}
 	return out, nil
-}
-
-func (s *Service) setNotificationTopic(c *core.Ctx, in *struct{ Identity, NotificationType, SnsTopic string }) (any, error) {
-	if !slices.Contains([]string{"Bounce", "Complaint", "Delivery"}, in.NotificationType) {
-		return nil, invalid("Invalid notification type <%s>.", in.NotificationType)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	i := s.st.Identities[scope(c)+in.Identity]
-	if i == nil {
-		return nil, invalid("Identity <%s> is invalid. Must be a verified email address or domain.", in.Identity)
-	}
-	if i.Topics == nil {
-		i.Topics = map[string]string{}
-	}
-	i.Topics[in.NotificationType] = in.SnsTopic
-	if in.SnsTopic == "" {
-		delete(i.Topics, in.NotificationType)
-	}
-	return empty, nil
-}
-
-type notificationAttributes struct {
-	BounceTopic, ComplaintTopic, DeliveryTopic                                                                         string `json:",omitempty"`
-	ForwardingEnabled                                                                                                  bool
-	HeadersInBounceNotificationsEnabled, HeadersInComplaintNotificationsEnabled, HeadersInDeliveryNotificationsEnabled bool
-}
-
-func (s *Service) getNotificationAttributes(c *core.Ctx, in *struct{ Identities []string }) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := map[string]notificationAttributes{}
-	for _, n := range in.Identities {
-		if i := s.st.Identities[scope(c)+n]; i != nil {
-			out[n] = notificationAttributes{BounceTopic: i.Topics["Bounce"], ComplaintTopic: i.Topics["Complaint"],
-				DeliveryTopic: i.Topics["Delivery"], ForwardingEnabled: true}
-		}
-	}
-	return map[string]any{"NotificationAttributes": out}, nil
 }
 
 // ---- SES v2 (REST-JSON) ----
@@ -807,14 +797,27 @@ func (s *Service) routesV2() {
 	route("POST /v2/email/list-identities", "ListEmailIdentities", s.listIdentitiesV2) // newer SDKs
 	route("GET /v2/email/identities/{id}", "GetEmailIdentity", s.getIdentityV2)
 	route("DELETE /v2/email/identities/{id}", "DeleteEmailIdentity", s.deleteIdentityV2)
+	route("PUT /v2/email/identities/{id}/dkim", "PutEmailIdentityDkimAttributes", s.putDkimV2)
+	route("PUT /v2/email/identities/{id}/feedback", "PutEmailIdentityFeedbackAttributes", s.putFeedbackV2)
+	route("PUT /v2/email/identities/{id}/mail-from", "PutEmailIdentityMailFromAttributes", s.putMailFromV2)
+	route("GET /v2/email/identities/{id}/policies", "GetEmailIdentityPolicies", s.identityPolicyV2("get"))
+	route("POST /v2/email/identities/{id}/policies/{policy}", "CreateEmailIdentityPolicy", s.identityPolicyV2("create"))
+	route("PUT /v2/email/identities/{id}/policies/{policy}", "UpdateEmailIdentityPolicy", s.identityPolicyV2("update"))
+	route("DELETE /v2/email/identities/{id}/policies/{policy}", "DeleteEmailIdentityPolicy", s.identityPolicyV2("delete"))
 	route("POST /v2/email/templates", "CreateEmailTemplate", s.putTemplateV2(true))
 	route("PUT /v2/email/templates/{name}", "UpdateEmailTemplate", s.putTemplateV2(false))
 	route("GET /v2/email/templates", "ListEmailTemplates", s.listTemplatesV2)
 	route("GET /v2/email/templates/{name}", "GetEmailTemplate", s.getTemplateV2)
 	route("DELETE /v2/email/templates/{name}", "DeleteEmailTemplate", s.deleteTemplateV2)
 	route("GET /v2/email/account", "GetAccount", s.getAccountV2)
+	route("PUT /v2/email/account/sending", "PutAccountSendingAttributes", s.putAccountSendingV2)
+	route("POST /v2/email/account/details", "PutAccountDetails", s.putAccountDetailsV2)
 	route("POST /v2/email/configuration-sets", "CreateConfigurationSet", s.createConfigurationSetV2)
 	route("GET /v2/email/configuration-sets", "ListConfigurationSets", s.listConfigurationSetsV2)
+	route("POST /v2/email/list-configuration-sets", "ListConfigurationSets", s.listConfigurationSetsV2) // newer SDKs
+	route("POST /v2/email/tags", "TagResource", s.tagResourceV2)
+	route("DELETE /v2/email/tags", "UntagResource", s.untagResourceV2)
+	route("GET /v2/email/tags", "ListTagsForResource", s.listTagsV2)
 	route("GET /v2/email/configuration-sets/{name}", "GetConfigurationSet", s.getConfigurationSetV2)
 	route("DELETE /v2/email/configuration-sets/{name}", "DeleteConfigurationSet", s.deleteConfigurationSetV2)
 	for path, key := range options {
@@ -852,10 +855,14 @@ type templateContent struct {
 
 func (s *Service) sendEmailV2(c *core.Ctx, r *http.Request) (any, error) {
 	var in struct {
-		FromEmailAddress     string
-		Destination          *Destination
-		ConfigurationSetName string
-		Content              struct {
+		FromEmailAddress               string
+		FromEmailAddressIdentityArn    string
+		ReplyToAddresses               []string
+		FeedbackForwardingEmailAddress string
+		Destination                    *Destination
+		EmailTags                      []tagIn
+		ConfigurationSetName           string
+		Content                        struct {
 			Simple   *message
 			Raw      *struct{ Data []byte }
 			Template *struct {
@@ -868,10 +875,9 @@ func (s *Service) sendEmailV2(c *core.Ctx, r *http.Request) (any, error) {
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	if !s.hasConfigSet(c, in.ConfigurationSetName) {
-		return nil, notFound("Configuration set <%s> does not exist.", in.ConfigurationSetName)
-	}
 	e := Email{Source: in.FromEmailAddress, Destination: in.Destination}
+	var tmpl Template
+	lookup := func() error { return nil }
 	switch ct := in.Content; {
 	case ct.Raw != nil:
 		if !parseRaw(ct.Raw.Data, &e) {
@@ -882,119 +888,36 @@ func (s *Service) sendEmailV2(c *core.Ctx, r *http.Request) (any, error) {
 	case ct.Simple != nil:
 		e.Subject, e.Body = ct.Simple.Subject.Data, ct.Simple.body()
 	case ct.Template != nil:
-		t, ok := s.template(c, ct.Template.TemplateName)
-		if tc := ct.Template.TemplateContent; tc != nil {
-			t, ok = Template{Subject: tc.Subject, Text: tc.Text, Html: tc.Html}, true
-		}
-		if !ok {
-			return nil, notFound("Template %s does not exist.", ct.Template.TemplateName)
-		}
-		if !fill(&e, t, ct.Template.TemplateData) {
-			return nil, badRequest("TemplateData must be a JSON object.")
+		lookup = func() error {
+			t, ok := s.template(c, ct.Template.TemplateName)
+			if tc := ct.Template.TemplateContent; tc != nil {
+				t, ok = Template{Subject: tc.Subject, Text: tc.Text, Html: tc.Html}, true
+			}
+			if !ok {
+				return notFound("Template %s does not exist.", ct.Template.TemplateName)
+			}
+			tmpl = t
+			return nil
 		}
 	default:
 		return nil, badRequest("Content must contain Simple, Raw or Template.")
+	}
+	q := sendReq{Source: e.Source, ConfigSet: in.ConfigurationSetName, ReplyTo: in.ReplyToAddresses, Tags: tagPairs(in.EmailTags), SourceArn: in.FromEmailAddressIdentityArn, ArnKind: "From"}
+	q.To, q.Cc, q.Bcc = e.Destination.lists()
+	q.NoDestination = len(q.To)+len(q.Cc)+len(q.Bcc) == 0
+	if err := s.gate(c, q, true, lookup); err != nil {
+		return nil, err
+	}
+	if t := in.Content.Template; t != nil {
+		if !fill(&e, tmpl, t.TemplateData) {
+			return nil, badRequest("TemplateData must be a JSON object.")
+		}
 	}
 	id, err := s.send(c, e, in.ConfigurationSetName)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]string{"MessageId": id}, nil
-}
-
-type dkimV2 struct {
-	SigningEnabled          bool
-	Status                  string
-	Tokens                  []string `json:",omitempty"`
-	SigningAttributesOrigin string
-}
-
-func identityType(i *Identity) string {
-	if i.Domain {
-		return "DOMAIN"
-	}
-	return "EMAIL_ADDRESS"
-}
-
-func dkim(i *Identity) dkimV2 {
-	if i.DkimTokens == nil {
-		return dkimV2{Status: "NOT_STARTED", SigningAttributesOrigin: "AWS_SES"}
-	}
-	return dkimV2{true, "SUCCESS", i.DkimTokens, "AWS_SES"}
-}
-
-type tagV2 struct{ Key, Value string }
-
-func (s *Service) createIdentityV2(c *core.Ctx, r *http.Request) (any, error) {
-	var in struct {
-		EmailIdentity string
-		Tags          []tagV2
-	}
-	if err := decode(r, &in); err != nil {
-		return nil, err
-	}
-	if in.EmailIdentity == "" {
-		return nil, badRequest("EmailIdentity is required.")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.st.Identities[scope(c)+in.EmailIdentity] != nil {
-		return nil, core.Errorf(400, "AlreadyExistsException", "Email identity <%s> already exist.", in.EmailIdentity)
-	}
-	i := s.verify(c, in.EmailIdentity)
-	if i.Domain {
-		i.DkimTokens = dkimTokens() // Easy DKIM
-	}
-	for _, t := range in.Tags {
-		if i.Tags == nil {
-			i.Tags = map[string]string{}
-		}
-		i.Tags[t.Key] = t.Value
-	}
-	return map[string]any{"IdentityType": identityType(i), "VerifiedForSendingStatus": true, "DkimAttributes": dkim(i)}, nil
-}
-
-type identitySummary struct {
-	IdentityType       string
-	IdentityName       string
-	SendingEnabled     bool
-	VerificationStatus string
-}
-
-func (s *Service) listIdentitiesV2(c *core.Ctx, r *http.Request) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := &struct{ EmailIdentities []identitySummary }{[]identitySummary{}}
-	for _, i := range s.identities(c) {
-		out.EmailIdentities = append(out.EmailIdentities, identitySummary{identityType(i), i.Name, true, "SUCCESS"})
-	}
-	return out, nil
-}
-
-func (s *Service) getIdentityV2(c *core.Ctx, r *http.Request) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	i := s.st.Identities[scope(c)+r.PathValue("id")]
-	if i == nil {
-		return nil, notFound("Email identity <%s> does not exist.", r.PathValue("id"))
-	}
-	tags := []tagV2{}
-	for _, k := range core.SortedKeys(i.Tags) {
-		tags = append(tags, tagV2{k, i.Tags[k]})
-	}
-	return map[string]any{"IdentityType": identityType(i), "FeedbackForwardingStatus": true, "VerifiedForSendingStatus": true,
-		"VerificationStatus": "SUCCESS", "DkimAttributes": dkim(i), "Policies": map[string]string{}, "Tags": tags}, nil
-}
-
-func (s *Service) deleteIdentityV2(c *core.Ctx, r *http.Request) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	k := scope(c) + r.PathValue("id")
-	if s.st.Identities[k] == nil {
-		return nil, notFound("Email identity <%s> does not exist.", r.PathValue("id"))
-	}
-	delete(s.st.Identities, k)
-	return empty, nil
 }
 
 func (s *Service) putTemplateV2(create bool) func(*core.Ctx, *http.Request) (any, error) {
@@ -1066,9 +989,39 @@ func (s *Service) deleteTemplateV2(c *core.Ctx, r *http.Request) (any, error) {
 }
 
 func (s *Service) getAccountV2(c *core.Ctx, r *http.Request) (any, error) {
-	return map[string]any{"SendingEnabled": true, "ProductionAccessEnabled": true, "EnforcementStatus": "HEALTHY",
+	s.mu.Lock()
+	a := s.account(c)
+	s.mu.Unlock()
+	return map[string]any{"SendingEnabled": !a.SendingOff, "ProductionAccessEnabled": a.Production, "EnforcementStatus": "HEALTHY",
 		"DedicatedIpAutoWarmupEnabled": false,
-		"SendQuota":                    map[string]float64{"Max24HourSend": 200, "MaxSendRate": 1, "SentLast24Hours": s.sentLast24h(c)}}, nil
+		"SendQuota":                    map[string]float64{"Max24HourSend": a.maxSend(), "MaxSendRate": a.maxRate(), "SentLast24Hours": s.sentLast24h(c)}}, nil
+}
+
+func (s *Service) putAccountSendingV2(c *core.Ctx, r *http.Request) (any, error) {
+	var in struct{ SendingEnabled bool }
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setAccount(c, func(a *Account) { a.SendingOff = !in.SendingEnabled })
+	return empty, nil
+}
+
+func (s *Service) putAccountDetailsV2(c *core.Ctx, r *http.Request) (any, error) {
+	var in struct {
+		MailType, WebsiteURL, UseCaseDescription string
+		ProductionAccessEnabled                  *bool
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if in.ProductionAccessEnabled != nil {
+		s.setAccount(c, func(a *Account) { a.Production = *in.ProductionAccessEnabled })
+	}
+	return empty, nil
 }
 
 // ---- outbox, console ----

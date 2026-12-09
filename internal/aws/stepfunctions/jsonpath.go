@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nrndev/pogi/internal/core"
 )
@@ -334,6 +335,47 @@ func (t *thread) path(p string, input any, field string) (any, error) {
 	return v, nil
 }
 
+// pathMissing is a path argument of an intrinsic function that selects nothing.
+type pathMissing struct{ path, input string }
+
+func (e *pathMissing) Error() string { return "path " + e.path + " not found" }
+
+// argsErr says which intrinsic function refused its arguments.
+type argsErr struct {
+	name string
+	err  error
+}
+
+func (e *argsErr) Error() string { return e.name + ": " + e.err.Error() }
+
+func callIntrinsic(name string, a []any) (any, error) {
+	v, err := intrinsic(name, a)
+	if err != nil && !errors.As(err, new(*argsErr)) {
+		err = &argsErr{name, err}
+	}
+	return v, err
+}
+
+// intrinsicCause words a failed intrinsic function as AWS does.
+func intrinsicCause(expr string, err error) string {
+	var pm *pathMissing
+	var ae *argsErr
+	switch {
+	case errors.As(err, &pm):
+		return fmt.Sprintf("The function '%s' had the following error: The JsonPath argument for the field '%s' could not be found in the input '%s'", expr, pm.path, pm.input)
+	case errors.As(err, &ae):
+		msg := "Invalid arguments in " + ae.name
+		switch {
+		case ae.name == "States.Format" && strings.Contains(ae.err.Error(), "placeholders"):
+			msg += ": number of arguments do not match the occurrences of {}."
+		case ae.name == "States.JsonToString" && strings.Contains(ae.err.Error(), "takes"):
+			msg += ": only a single argument is allowed."
+		}
+		return fmt.Sprintf("There was an error while evaluating the intrinsic function: %s. %s", expr, msg)
+	}
+	return fmt.Sprintf("There was an error while evaluating the intrinsic function: %s. %v", expr, err)
+}
+
 // resolve evaluates the value of a "key.$" field: a path or an intrinsic function.
 func (t *thread) resolve(expr string, input any, field string) (any, error) {
 	if strings.HasPrefix(expr, "States.") {
@@ -346,7 +388,7 @@ func (t *thread) resolve(expr string, input any, field string) (any, error) {
 			return nil, err
 		}
 		if err != nil {
-			return nil, &failure{"States.IntrinsicFailure", fmt.Sprintf("Invalid intrinsic function in the field '%s': %s: %v", field, expr, err)}
+			return nil, runtimeErr("%s", intrinsicCause(expr, err))
 		}
 		return unraw(v), nil
 	}
@@ -468,7 +510,7 @@ func (p *intrinsicParser) expr() (any, error) {
 		var args []any
 		if p.skipWS(); p.i < len(p.s) && p.s[p.i] == ')' {
 			p.i++
-			return intrinsic(name, args)
+			return callIntrinsic(name, args)
 		}
 		for {
 			a, err := p.expr()
@@ -482,7 +524,7 @@ func (p *intrinsicParser) expr() (any, error) {
 			c := p.s[p.i]
 			p.i++
 			if c == ')' {
-				return intrinsic(name, args)
+				return callIntrinsic(name, args)
 			}
 			if c != ',' {
 				return nil, fmt.Errorf("unexpected %q", c)
@@ -514,7 +556,7 @@ func (p *intrinsicParser) expr() (any, error) {
 			return nil, err
 		}
 		if !ok {
-			return nil, runtimeErr("The JSONPath '%s' in the intrinsic function could not be found in the input '%s'", path, js(p.input))
+			return nil, &pathMissing{path, js(p.input)}
 		}
 		return v, nil
 	}
@@ -594,6 +636,9 @@ func intrinsic(name string, a []any) (any, error) {
 			return nil, err
 		}
 		var v any
+		if strings.TrimSpace(s) == "" { // no text parses to null
+			return nil, nil
+		}
 		if err := json.Unmarshal([]byte(s), &v); err != nil {
 			return nil, err
 		}
@@ -610,7 +655,7 @@ func intrinsic(name string, a []any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		size, err := integer(a[1])
+		size, err := wholeOf(a[1])
 		if err != nil || size <= 0 {
 			return nil, fmt.Errorf("chunk size must be a positive integer")
 		}
@@ -634,9 +679,9 @@ func intrinsic(name string, a []any) (any, error) {
 		if err := want(3); err != nil {
 			return nil, err
 		}
-		start, e1 := integer(a[0])
-		end, e2 := integer(a[1])
-		step, e3 := integer(a[2])
+		start, e1 := wholeOf(a[0]) // a fraction is cut off
+		end, e2 := wholeOf(a[1])
+		step, e3 := wholeOf(a[2])
 		if e1 != nil || e2 != nil || e3 != nil || step == 0 {
 			return nil, fmt.Errorf("States.ArrayRange takes integers and a non-zero step")
 		}
@@ -676,6 +721,9 @@ func intrinsic(name string, a []any) (any, error) {
 		return out, nil
 	case "States.Base64Encode":
 		s, err := str(a, 0, want(1))
+		if err == nil && utf8.RuneCountInString(s) > 10000 {
+			err = fmt.Errorf("input is over 10000 characters")
+		}
 		return base64.StdEncoding.EncodeToString([]byte(s)), err
 	case "States.Base64Decode":
 		s, err := str(a, 0, want(1))
@@ -689,8 +737,14 @@ func intrinsic(name string, a []any) (any, error) {
 			return nil, err
 		}
 		data, ok := a[0].(string)
+		if a[0] == nil {
+			return nil, fmt.Errorf("States.Hash cannot hash null")
+		}
 		if !ok {
 			data = js(a[0])
+		}
+		if utf8.RuneCountInString(data) > 10000 {
+			return nil, fmt.Errorf("input is over 10000 characters")
 		}
 		algo, _ := a[1].(string)
 		h, ok := hashHex(data, algo)
@@ -705,8 +759,8 @@ func intrinsic(name string, a []any) (any, error) {
 		x, ok1 := a[0].(map[string]any)
 		y, ok2 := a[1].(map[string]any)
 		deep, _ := a[2].(bool)
-		if !ok1 || !ok2 {
-			return nil, fmt.Errorf("States.JsonMerge merges two objects")
+		if !ok1 || !ok2 || deep { // AWS has no deep mode
+			return nil, fmt.Errorf("States.JsonMerge merges two objects, shallowly")
 		}
 		return merge(x, y, deep), nil
 	case "States.MathRandom":
@@ -715,8 +769,8 @@ func intrinsic(name string, a []any) (any, error) {
 		}
 		lo, e1 := integer(a[0])
 		hi, e2 := integer(a[1])
-		if e1 != nil || e2 != nil || hi < lo {
-			return nil, fmt.Errorf("States.MathRandom takes integers with start <= end")
+		if e1 != nil || e2 != nil || hi <= lo { // the end is exclusive, so start == end leaves nothing to draw
+			return nil, fmt.Errorf("Invalid arguments in States.MathRandom")
 		}
 		r := rand.IntN
 		if len(a) == 3 {
@@ -726,15 +780,15 @@ func intrinsic(name string, a []any) (any, error) {
 			}
 			r = rand.New(rand.NewPCG(uint64(seed), 0)).IntN
 		}
-		return float64(lo + r(hi-lo+1)), nil
+		return float64(lo + r(hi-lo)), nil // AWS draws from [start, end)
 	case "States.MathAdd":
 		if err := want(2); err != nil {
 			return nil, err
 		}
-		x, e1 := integer(a[0])
-		y, e2 := integer(a[1])
-		if e1 != nil || e2 != nil {
-			return nil, fmt.Errorf("States.MathAdd adds two integers")
+		x, e1 := roundOf(a[0])
+		y, e2 := roundOf(a[1])
+		if e1 != nil || e2 != nil || x != int(int32(x)) || y != int(int32(y)) || x+y != int(int32(x+y)) {
+			return nil, fmt.Errorf("States.MathAdd adds two 32-bit integers")
 		}
 		return float64(x + y), nil
 	case "States.StringSplit":
@@ -749,9 +803,27 @@ func intrinsic(name string, a []any) (any, error) {
 		}
 		return out, nil
 	case "States.UUID":
-		return core.UUID(), want(0)
+		return core.UUID(), nil // any arguments are ignored
 	}
 	return nil, fmt.Errorf("unknown intrinsic function %s", name)
+}
+
+// wholeOf reads a number, cutting off any fraction.
+func wholeOf(v any) (int, error) {
+	f, ok := v.(float64)
+	if !ok {
+		return 0, fmt.Errorf("%s is not a number", js(v))
+	}
+	return int(f), nil
+}
+
+// roundOf reads a number, rounding it to the nearest whole number.
+func roundOf(v any) (int, error) {
+	f, ok := v.(float64)
+	if !ok {
+		return 0, fmt.Errorf("%s is not a number", js(v))
+	}
+	return int(math.Round(f)), nil
 }
 
 func merge(x, y map[string]any, deep bool) map[string]any {
@@ -843,8 +915,11 @@ func (t *thread) rule(r map[string]any, input any) (bool, error) {
 		}
 		if base, ok := strings.CutSuffix(op, "Path"); ok {
 			p, _ := want.(string)
-			if want, err = t.path(p, input, op); err != nil {
+			var ok bool
+			if want, ok, err = t.lookup(p, input); err != nil {
 				return false, err
+			} else if !ok {
+				return false, runtimeErr("Invalid path '%s': The choice state's condition path references an invalid value.", p)
 			}
 			op = base
 		}

@@ -270,3 +270,17 @@ func FuzzJSONata(f *testing.F) {
 		}
 	})
 }
+
+// AWS's States.MathRandom draws from [start, end): (5, 6) is always 5, seeded or not, and (5, 5) is an error.
+func TestMathRandomEndExclusive(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		for _, a := range [][]any{{5.0, 6.0}, {5.0, 6.0, float64(i)}} {
+			if v, err := intrinsic("States.MathRandom", a); err != nil || v != 5.0 {
+				t.Fatalf("MathRandom%v = %v, %v; want 5", a, v, err)
+			}
+		}
+	}
+	if _, err := intrinsic("States.MathRandom", []any{5.0, 5.0}); err == nil || err.Error() != "Invalid arguments in States.MathRandom" {
+		t.Fatalf("MathRandom(5, 5) error = %v", err)
+	}
+}

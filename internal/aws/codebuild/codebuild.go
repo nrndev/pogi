@@ -56,6 +56,8 @@ type Service struct {
 	mu   sync.Mutex
 	st   state
 	runs map[string]context.CancelCauseFunc // build key → its run
+
+	sandboxes map[string]*sandbox // sandbox key → its container
 }
 
 type state struct {
@@ -64,6 +66,7 @@ type state struct {
 	Starts   map[string]*startInput    `json:"starts"`       // build key → its StartBuild, for RetryBuild
 	Numbers  map[string]int64          `json:"numbers"`      // project key → its last build number
 	Reports  map[string]map[string]any `json:"reportGroups"` // account/region/name
+	Objs     map[string]map[string]obj `json:"objects"`      // kind → account/region/id → object (see extra.go)
 }
 
 func newState() state {
@@ -89,7 +92,7 @@ type Environment struct {
 	Type                     string   `json:"type"`
 	Image                    string   `json:"image"`
 	ComputeType              string   `json:"computeType"`
-	EnvironmentVariables     []EnvVar `json:"environmentVariables,omitempty"`
+	EnvironmentVariables     []EnvVar `json:"environmentVariables"`
 	PrivilegedMode           bool     `json:"privilegedMode"`
 	ImagePullCredentialsType string   `json:"imagePullCredentialsType,omitempty"`
 }
@@ -113,27 +116,30 @@ type Artifacts struct {
 
 // Build is one run of a project, in the API's shape.
 type Build struct {
-	ID                     string      `json:"id"`
-	Arn                    string      `json:"arn"`
-	BuildNumber            int64       `json:"buildNumber"`
-	StartTime              core.Time   `json:"startTime"`
-	EndTime                *core.Time  `json:"endTime,omitempty"`
-	CurrentPhase           string      `json:"currentPhase"`
-	BuildStatus            string      `json:"buildStatus"`
-	BuildComplete          bool        `json:"buildComplete"`
-	ProjectName            string      `json:"projectName"`
-	SourceVersion          string      `json:"sourceVersion,omitempty"`
-	ResolvedSourceVersion  string      `json:"resolvedSourceVersion,omitempty"`
-	Phases                 []*Phase    `json:"phases"`
-	Source                 Source      `json:"source"`
-	Environment            Environment `json:"environment"`
-	Artifacts              *Output     `json:"artifacts,omitempty"`
-	Logs                   *Logs       `json:"logs,omitempty"`
-	ServiceRole            string      `json:"serviceRole,omitempty"`
-	TimeoutInMinutes       int         `json:"timeoutInMinutes"`
-	QueuedTimeoutInMinutes int         `json:"queuedTimeoutInMinutes"`
-	Initiator              string      `json:"initiator,omitempty"`
-	EncryptionKey          string      `json:"encryptionKey,omitempty"`
+	ID                      string          `json:"id"`
+	Arn                     string          `json:"arn"`
+	BuildNumber             int64           `json:"buildNumber"`
+	StartTime               core.Time       `json:"startTime"`
+	EndTime                 *core.Time      `json:"endTime,omitempty"`
+	CurrentPhase            string          `json:"currentPhase"`
+	BuildStatus             string          `json:"buildStatus"`
+	BuildComplete           bool            `json:"buildComplete"`
+	ProjectName             string          `json:"projectName"`
+	SourceVersion           string          `json:"sourceVersion,omitempty"`
+	ResolvedSourceVersion   string          `json:"resolvedSourceVersion,omitempty"`
+	Phases                  []*Phase        `json:"phases"`
+	Source                  Source          `json:"source"`
+	Environment             Environment     `json:"environment"`
+	Artifacts               *Output         `json:"artifacts,omitempty"`
+	Cache                   json.RawMessage `json:"cache,omitempty"`
+	SecondarySources        []any           `json:"secondarySources"`
+	SecondarySourceVersions []any           `json:"secondarySourceVersions"`
+	Logs                    *Logs           `json:"logs,omitempty"`
+	ServiceRole             string          `json:"serviceRole,omitempty"`
+	TimeoutInMinutes        int             `json:"timeoutInMinutes"`
+	QueuedTimeoutInMinutes  int             `json:"queuedTimeoutInMinutes"`
+	Initiator               string          `json:"initiator,omitempty"`
+	EncryptionKey           string          `json:"encryptionKey,omitempty"`
 }
 
 // Phase is one step of a build.
@@ -154,6 +160,7 @@ type Context struct {
 
 // Output is where a build's artifacts went.
 type Output struct {
+	Type      string `json:"type,omitempty"`
 	Location  string `json:"location"`
 	Sha256sum string `json:"sha256sum,omitempty"`
 	Md5sum    string `json:"md5sum,omitempty"`
@@ -161,37 +168,75 @@ type Output struct {
 
 // Logs is where a build logs to.
 type Logs struct {
-	GroupName  string `json:"groupName"`
-	StreamName string `json:"streamName"`
+	GroupName  string `json:"groupName,omitempty"`
+	StreamName string `json:"streamName,omitempty"`
 	DeepLink   string `json:"deepLink"`
 	Arn        string `json:"cloudWatchLogsArn"`
 }
 
 // New creates the CodeBuild service.
 func New(hub *core.Hub) *Service {
-	s := &Service{hub: hub, st: newState(), runs: map[string]context.CancelCauseFunc{}}
+	s := &Service{hub: hub, st: newState(), runs: map[string]context.CancelCauseFunc{}, sandboxes: map[string]*sandbox{}}
 	s.rpc = &core.RPC{JSONVersion: "1.1", Ops: map[string]core.Handler{
-		"CreateProject":           core.H(s.createProject),
-		"UpdateProject":           core.H(s.updateProject),
-		"BatchGetProjects":        core.H(s.batchGetProjects),
-		"ListProjects":            core.H(s.listProjects),
-		"DeleteProject":           core.H(s.deleteProject),
-		"UpdateProjectVisibility": core.H(s.updateVisibility),
-		"StartBuild":              core.H(s.startBuild),
-		"RetryBuild":              core.H(s.retryBuild),
-		"StopBuild":               core.H(s.stopBuild),
-		"BatchGetBuilds":          core.H(s.batchGetBuilds),
-		"ListBuilds":              core.H(s.listBuilds),
-		"ListBuildsForProject":    core.H(s.listBuildsForProject),
-		"BatchDeleteBuilds":       core.H(s.batchDeleteBuilds),
-		"CreateWebhook":           core.H(s.createWebhook),
-		"UpdateWebhook":           core.H(s.updateWebhook),
-		"DeleteWebhook":           core.H(s.deleteWebhook),
-		"CreateReportGroup":       core.H(s.createReportGroup),
-		"BatchGetReportGroups":    core.H(s.batchGetReportGroups),
-		"UpdateReportGroup":       core.H(s.updateReportGroup),
-		"DeleteReportGroup":       core.H(s.deleteReportGroup),
-		"ListReportGroups":        core.H(s.listReportGroups),
+		"CreateProject":                   h(s.createProject),
+		"UpdateProject":                   h(s.updateProject),
+		"BatchGetProjects":                h(s.batchGetProjects),
+		"ListProjects":                    h(s.listProjects),
+		"DeleteProject":                   h(s.deleteProject),
+		"UpdateProjectVisibility":         h(s.updateVisibility),
+		"StartBuild":                      h(s.startBuild),
+		"RetryBuild":                      h(s.retryBuild),
+		"StopBuild":                       h(s.stopBuild),
+		"BatchGetBuilds":                  h(s.batchGetBuilds),
+		"ListBuilds":                      h(s.listBuilds),
+		"ListBuildsForProject":            h(s.listBuildsForProject),
+		"BatchDeleteBuilds":               h(s.batchDeleteBuilds),
+		"CreateWebhook":                   h(s.createWebhook),
+		"UpdateWebhook":                   h(s.updateWebhook),
+		"DeleteWebhook":                   h(s.deleteWebhook),
+		"CreateReportGroup":               h(s.createReportGroup),
+		"BatchGetReportGroups":            h(s.batchGetReportGroups),
+		"UpdateReportGroup":               h(s.updateReportGroup),
+		"DeleteReportGroup":               h(s.deleteReportGroup),
+		"ListReportGroups":                h(s.listReportGroups),
+		"PutResourcePolicy":               h(s.putResourcePolicy),
+		"GetResourcePolicy":               h(s.getResourcePolicy),
+		"DeleteResourcePolicy":            h(s.deleteResourcePolicy),
+		"ImportSourceCredentials":         h(s.importSourceCredentials),
+		"ListSourceCredentials":           h(s.listSourceCredentials),
+		"DeleteSourceCredentials":         h(s.deleteSourceCredentials),
+		"CreateFleet":                     h(s.createFleet),
+		"UpdateFleet":                     h(s.updateFleet),
+		"DeleteFleet":                     h(s.deleteFleet),
+		"BatchGetFleets":                  h(s.batchGetFleets),
+		"ListFleets":                      h(s.listFleets),
+		"ListReports":                     h(s.listReports),
+		"ListReportsForReportGroup":       h(s.listReportsForReportGroup),
+		"BatchGetReports":                 h(s.batchGetReports),
+		"DeleteReport":                    h(s.deleteReport),
+		"DescribeTestCases":               h(s.describeReport("testCases")),
+		"DescribeCodeCoverages":           h(s.describeReport("codeCoverages")),
+		"GetReportGroupTrend":             h(s.getReportGroupTrend),
+		"ListSharedProjects":              h(s.listShared("projects")),
+		"ListSharedReportGroups":          h(s.listShared("reportGroups")),
+		"ListCuratedEnvironmentImages":    h(s.listCuratedEnvironmentImages),
+		"InvalidateProjectCache":          h(s.invalidateProjectCache),
+		"StartBuildBatch":                 h(s.startBuildBatch),
+		"StopBuildBatch":                  h(s.stopBuildBatch),
+		"RetryBuildBatch":                 h(s.retryBuildBatch),
+		"DeleteBuildBatch":                h(s.deleteBuildBatch),
+		"BatchGetBuildBatches":            h(s.batchGetBuildBatches),
+		"ListBuildBatches":                h(s.listBuildBatches),
+		"ListBuildBatchesForProject":      h(s.listBuildBatchesForProject),
+		"StartSandbox":                    h(s.startSandbox),
+		"StopSandbox":                     h(s.stopSandbox),
+		"BatchGetSandboxes":               h(s.batchGetSandboxes),
+		"ListSandboxes":                   h(s.listSandboxes),
+		"ListSandboxesForProject":         h(s.listSandboxesForProject),
+		"StartSandboxConnection":          h(s.startSandboxConnection),
+		"StartCommandExecution":           h(s.startCommandExecution),
+		"BatchGetCommandExecutions":       h(s.batchGetCommandExecutions),
+		"ListCommandExecutionsForSandbox": h(s.listCommandExecutionsForSandbox),
 	}}
 	return s
 }
@@ -237,12 +282,15 @@ func (s *Service) createProject(c *core.Ctx, in *Project) (any, error) {
 	p := *in
 	name, _ := p["name"].(string)
 	if !projectName.MatchString(name) {
-		return nil, invalid("Invalid project name: %q", name)
+		return nil, invalid(badName)
 	}
 	for _, f := range []string{"source", "artifacts", "environment", "serviceRole"} {
 		if p[f] == nil {
 			return nil, invalid("%s is required", f)
 		}
+	}
+	if err := s.checkProject(c, p); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -254,7 +302,19 @@ func (s *Service) createProject(c *core.Ctx, in *Project) (any, error) {
 	p["arn"], p["created"], p["lastModified"] = arn, now, now
 	defaults(c, p)
 	s.st.Projects[k] = p
-	return map[string]any{"project": snap(p)}, nil
+	return map[string]any{"project": snap(public(p))}, nil
+}
+
+// public is a project as it is shown: a webhook's secret is only shown when the webhook is created.
+func public(p Project) Project {
+	w, _ := p["webhook"].(map[string]any)
+	if w == nil || w["secret"] == nil {
+		return p
+	}
+	q, w := maps.Clone(p), maps.Clone(w)
+	delete(w, "secret")
+	q["webhook"] = w
+	return q
 }
 
 // defaults fills in what CodeBuild adds to every project.
@@ -274,14 +334,18 @@ func defaults(c *core.Ctx, p Project) {
 	set(p, "encryptionKey", c.ARN("kms", "alias/aws/s3"))
 	set(p, "projectVisibility", "PRIVATE")
 	set(p, "cache", map[string]any{"type": "NO_CACHE"})
-	set(p, "logsConfig", map[string]any{"cloudWatchLogs": map[string]any{"status": "ENABLED"},
-		"s3Logs": map[string]any{"status": "DISABLED", "encryptionDisabled": false}})
 	if src, ok := p["source"].(map[string]any); ok {
 		set(src, "insecureSsl", false)
+	}
+	if art, ok := p["artifacts"].(map[string]any); ok && art["type"] == "CODEPIPELINE" {
+		set(art, "name", p["name"])
+		set(art, "packaging", "NONE")
+		set(art, "encryptionDisabled", false)
 	}
 	if env, ok := p["environment"].(map[string]any); ok {
 		set(env, "privilegedMode", false)
 		set(env, "imagePullCredentialsType", "CODEBUILD")
+		set(env, "environmentVariables", []any{})
 		vars, _ := env["environmentVariables"].([]any)
 		for _, v := range vars {
 			if m, ok := v.(map[string]any); ok {
@@ -298,22 +362,45 @@ func (s *Service) updateProject(c *core.Ctx, in *Project) (any, error) {
 	defer s.mu.Unlock()
 	p := s.st.Projects[key(c, "project", name)]
 	if p == nil {
-		return nil, notFound("Project cannot be found: %s", name)
+		return nil, notFound("Project does not exist")
 	}
 	delete(u, "name")
+	next := maps.Clone(p)
+	maps.Copy(next, u)
+	if err := s.checkProject(c, next); err != nil {
+		return nil, err
+	}
 	maps.Copy(p, u)
 	p["lastModified"] = core.Time(time.Now())
 	defaults(c, p)
-	return map[string]any{"project": snap(p)}, nil
+	return map[string]any{"project": snap(public(p))}, nil
 }
 
 func (s *Service) batchGetProjects(c *core.Ctx, in *struct{ Names []string }) (any, error) {
+	if len(in.Names) == 0 {
+		return nil, invalid("The input project name list cannot be empty.")
+	}
+	if len(in.Names) > 100 {
+		return nil, invalid("The maximum length of input resource list is 100 but input list with size %d is found.", len(in.Names))
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	found, missing := []Project{}, []string{}
+	found, missing, seen := []Project{}, []string{}, map[string]bool{}
 	for _, n := range in.Names {
-		if p := s.st.Projects[key(c, "project", n)]; p != nil {
-			found = append(found, p)
+		name, err := projectRef(c, n)
+		if err != nil {
+			return nil, err
+		}
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		if p := s.st.Projects[key(c, "project", name)]; p != nil {
+			q := maps.Clone(public(p))
+			if q["tags"] == nil {
+				q["tags"] = []any{}
+			}
+			found = append(found, q)
 		} else {
 			missing = append(missing, n)
 		}
@@ -321,27 +408,64 @@ func (s *Service) batchGetProjects(c *core.Ctx, in *struct{ Names []string }) (a
 	return map[string]any{"projects": snap(found), "projectsNotFound": missing}, nil
 }
 
-// ponytail: one page, by name; CodeBuild pages by 100 and sorts by time too.
-func (s *Service) listProjects(c *core.Ctx, in *struct{ SortOrder string }) (any, error) {
+func (s *Service) listProjects(c *core.Ctx, in *struct {
+	SortBy, SortOrder, NextToken string
+	MaxResults                   int
+}) (any, error) {
+	if !slices.Contains([]string{"", "NAME", "CREATED_TIME", "LAST_MODIFIED_TIME"}, in.SortBy) {
+		return nil, invalid("Invalid sortBy type specified: %s", in.SortBy)
+	}
+	desc, err := (listIn{SortOrder: in.SortOrder}).order()
+	if err != nil {
+		return nil, err
+	}
+	desc = !desc && in.SortOrder != "" // ASCENDING is the default
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	names := []string{}
-	for _, k := range core.SortedKeys(s.st.Projects) {
+	var list []Project
+	for k, p := range s.st.Projects {
 		if strings.HasPrefix(k, c.Account+"/"+c.Region+"/") {
-			names = append(names, s.st.Projects[k]["name"].(string))
+			list = append(list, p)
 		}
 	}
-	if in.SortOrder == "DESCENDING" {
-		slices.Reverse(names)
+	field := map[string]string{"CREATED_TIME": "created", "LAST_MODIFIED_TIME": "lastModified"}[in.SortBy]
+	slices.SortFunc(list, func(a, b Project) int {
+		if field != "" {
+			if t := tm(a[field]).Compare(tm(b[field])); t != 0 {
+				return t
+			}
+		}
+		return cmp.Compare(a["name"].(string), b["name"].(string))
+	})
+	if desc {
+		slices.Reverse(list)
 	}
-	return map[string]any{"projects": names}, nil
+	names := []string{}
+	for _, p := range list {
+		names = append(names, p["name"].(string))
+	}
+	page, next, err := pageOf(names, in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"projects": page}
+	if next != "" {
+		out["nextToken"] = next
+	}
+	return out, nil
 }
 
 func (s *Service) deleteProject(c *core.Ctx, in *struct{ Name string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.st.Projects, key(c, "project", in.Name))
-	return nil, nil
+	k := key(c, "project", in.Name)
+	status := "no_webhook"
+	if p := s.st.Projects[k]; p != nil && p["webhook"] != nil {
+		status = "webhook_deleted"
+	}
+	delete(s.st.Projects, k)
+	delete(s.store(kPolicy), c.ARN("codebuild", "project/"+in.Name))
+	return map[string]any{"webhookDeletedStatus": status}, nil
 }
 
 func (s *Service) updateVisibility(c *core.Ctx, in *struct{ ProjectArn, ProjectVisibility, ResourceAccessRole string }) (any, error) {
@@ -349,13 +473,35 @@ func (s *Service) updateVisibility(c *core.Ctx, in *struct{ ProjectArn, ProjectV
 	defer s.mu.Unlock()
 	p := s.st.Projects[key(c, "project", in.ProjectArn)]
 	if p == nil {
-		return nil, notFound("Project cannot be found: %s", in.ProjectArn)
+		return nil, notFound("Project does not exist.")
 	}
 	p["projectVisibility"] = in.ProjectVisibility
+	if in.ProjectVisibility == "PUBLIC_READ" {
+		if p["publicProjectAlias"] == nil {
+			p["publicProjectAlias"] = "pogi-" + core.RandHex(8)
+		}
+	} else {
+		delete(p, "publicProjectAlias")
+	}
 	if in.ResourceAccessRole != "" {
 		p["resourceAccessRole"] = in.ResourceAccessRole
 	}
-	return map[string]any{"projectArn": p["arn"], "projectVisibility": in.ProjectVisibility}, nil
+	out := map[string]any{"projectArn": p["arn"], "projectVisibility": in.ProjectVisibility}
+	if p["publicProjectAlias"] != nil {
+		out["publicProjectAlias"] = p["publicProjectAlias"]
+	}
+	if in.ResourceAccessRole != "" {
+		out["resourceAccessRole"] = in.ResourceAccessRole
+	}
+	return out, nil
+}
+
+// webhookProject is a project for the webhook calls, which word a missing one their own way. Lock held.
+func (s *Service) webhookProject(c *core.Ctx, ref string) (Project, error) {
+	if p := s.st.Projects[key(c, "project", ref)]; p != nil {
+		return p, nil
+	}
+	return nil, notFound("Project does not exist")
 }
 
 // project finds a project by name or ARN. Lock held.
@@ -373,12 +519,15 @@ func (s *Service) createWebhook(c *core.Ctx, in *map[string]any) (any, error) {
 	name, _ := w["projectName"].(string)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, err := s.project(c, name)
+	p, err := s.webhookProject(c, name)
 	if err != nil {
 		return nil, err
 	}
+	if src, _ := p["source"].(map[string]any); src["type"] == "NO_SOURCE" && w["buildType"] != "RUNNER_BUILDKITE_BUILD" {
+		return nil, invalid("Invalid build type provided for NO_SOURCE type webhook")
+	}
 	if p["webhook"] != nil {
-		return nil, exists("Webhook already exists for project %s", name)
+		return nil, exists("Webhook already exists for this project")
 	}
 	delete(w, "projectName")
 	w["url"] = "https://codebuild." + c.Region + "." + core.URLSuffix(c.Region) + "/webhooks?t=" + core.RandHex(16) + "&v=1"
@@ -392,27 +541,42 @@ func (s *Service) updateWebhook(c *core.Ctx, in *map[string]any) (any, error) {
 	name, _ := u["projectName"].(string)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, err := s.project(c, name)
+	p, err := s.webhookProject(c, name)
 	if err != nil {
 		return nil, err
 	}
 	w, _ := p["webhook"].(map[string]any)
 	if w == nil {
-		return nil, notFound("Webhook for project %s does not exist", name)
+		return nil, notFound("Webhook does not exist for this project")
 	}
-	if u["rotateSecret"] == true {
+	src, _ := p["source"].(map[string]any)
+	if typ, _ := src["type"].(string); typ != "" && typ != "NO_SOURCE" && typ != "CODEPIPELINE" && typ != "S3" {
+		linked := false
+		for k, cr := range s.store(kCred) {
+			linked = linked || (strings.HasPrefix(k, c.Account+"/"+c.Region+"/") && cr["serverType"] == typ)
+		}
+		if !linked {
+			return nil, notFound("Access token not found in CodeBuild project for server type %s", strings.ToLower(typ))
+		}
+	}
+	rotated := u["rotateSecret"] == true
+	if rotated {
 		w["secret"], w["lastModifiedSecret"] = core.RandHex(20), core.Time(time.Now())
 	}
 	delete(u, "projectName")
 	delete(u, "rotateSecret")
 	maps.Copy(w, u)
-	return map[string]any{"webhook": snap(w)}, nil
+	out := maps.Clone(w)
+	if !rotated {
+		delete(out, "secret")
+	}
+	return map[string]any{"webhook": snap(out)}, nil
 }
 
 func (s *Service) deleteWebhook(c *core.Ctx, in *struct{ ProjectName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, err := s.project(c, in.ProjectName)
+	p, err := s.webhookProject(c, in.ProjectName)
 	if err != nil {
 		return nil, err
 	}
@@ -444,12 +608,21 @@ func (s *Service) batchGetReportGroups(c *core.Ctx, in *struct{ ReportGroupArns 
 	found, missing := []map[string]any{}, []string{}
 	for _, arn := range in.ReportGroupArns {
 		if g := s.st.Reports[key(c, "report-group", arn)]; g != nil {
-			found = append(found, g)
+			found = append(found, withTags(g))
 		} else {
 			missing = append(missing, arn)
 		}
 	}
 	return map[string]any{"reportGroups": snap(found), "reportGroupsNotFound": missing}, nil
+}
+
+// withTags is a report group as BatchGet and Update show it: always with its tags.
+func withTags(g map[string]any) map[string]any {
+	g = maps.Clone(g)
+	if g["tags"] == nil {
+		g["tags"] = []any{}
+	}
+	return g
 }
 
 func (s *Service) updateReportGroup(c *core.Ctx, in *map[string]any) (any, error) {
@@ -459,17 +632,18 @@ func (s *Service) updateReportGroup(c *core.Ctx, in *map[string]any) (any, error
 	defer s.mu.Unlock()
 	g := s.st.Reports[key(c, "report-group", arn)]
 	if g == nil {
-		return nil, notFound("Report group %s does not exist", arn)
+		return nil, notFound("Report group does not exist")
 	}
 	maps.Copy(g, u)
 	g["lastModified"] = core.Time(time.Now())
-	return map[string]any{"reportGroup": snap(g)}, nil
+	return map[string]any{"reportGroup": snap(withTags(g))}, nil
 }
 
 func (s *Service) deleteReportGroup(c *core.Ctx, in *struct{ Arn string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.st.Reports, key(c, "report-group", in.Arn))
+	delete(s.store(kPolicy), in.Arn)
 	return nil, nil
 }
 
@@ -489,20 +663,21 @@ func (s *Service) listReportGroups(c *core.Ctx, _ *struct{}) (any, error) {
 
 // startInput is StartBuild's request (the overrides pogi applies), kept for RetryBuild.
 type startInput struct {
-	ProjectName                  string
-	SourceVersion                string
-	SourceTypeOverride           string
-	SourceLocationOverride       string
-	BuildspecOverride            string
-	GitCloneDepthOverride        *int
-	ImageOverride                string
-	ComputeTypeOverride          string
-	EnvironmentTypeOverride      string
-	PrivilegedModeOverride       *bool
-	EnvironmentVariablesOverride []EnvVar
-	ArtifactsOverride            *Artifacts
-	ServiceRoleOverride          string
-	TimeoutInMinutesOverride     int
+	ProjectName                    string
+	SourceVersion                  string
+	SourceTypeOverride             string
+	SourceLocationOverride         string
+	BuildspecOverride              string
+	GitCloneDepthOverride          *int
+	ImageOverride                  string
+	ComputeTypeOverride            string
+	EnvironmentTypeOverride        string
+	PrivilegedModeOverride         *bool
+	EnvironmentVariablesOverride   []EnvVar
+	ArtifactsOverride              *Artifacts
+	ServiceRoleOverride            string
+	TimeoutInMinutesOverride       int
+	QueuedTimeoutInMinutesOverride int
 }
 
 func (s *Service) startBuild(c *core.Ctx, in *startInput) (any, error) {
@@ -512,15 +687,29 @@ func (s *Service) startBuild(c *core.Ctx, in *startInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"build": snap(b)}, nil
+	first := *b // CodeBuild has no log names to give until the build has begun
+	if b.Logs != nil {
+		first.Logs = &Logs{Arn: c.ARN("logs", "log-group:null:log-stream:null"), DeepLink: "https://console.aws.amazon.com/cloudwatch/home?region=" + c.Region + "#logsV2:log-groups"}
+	}
+	return map[string]any{"build": snap(&first)}, nil
 }
+
+// deep is a name in the deep link of CloudWatch's console: escaped twice, with $25 for %.
+func deep(name string) string { return strings.ReplaceAll(url.QueryEscape(name), "%", "$25") }
 
 func (s *Service) retryBuild(c *core.Ctx, in *struct{ Id string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	start := s.st.Starts[key(c, "build", in.Id)]
+	id, err := idRef(c, "build", "build", in.Id, true)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.projectOrNotFound(c, projectOf(id)); err != nil {
+		return nil, err
+	}
+	start := s.st.Starts[c.Account+"/"+c.Region+"/"+id]
 	if start == nil {
-		return nil, notFound("Build %s does not exist", in.Id)
+		return nil, notFound("Build %s does not exist", id)
 	}
 	b, err := s.start(c, start)
 	if err != nil {
@@ -539,9 +728,38 @@ type job struct {
 // start creates a build of a project with the request's overrides and runs
 // it in the background. Lock held.
 func (s *Service) start(c *core.Ctx, in *startInput) (*Build, error) {
-	p, err := s.project(c, in.ProjectName)
+	p, err := s.projectOrNotFound(c, in.ProjectName)
 	if err != nil {
 		return nil, err
+	}
+	if in.QueuedTimeoutInMinutesOverride != 0 && (in.QueuedTimeoutInMinutesOverride < 5 || in.QueuedTimeoutInMinutesOverride > 480) {
+		return nil, invalid("Invalid queued timeout. Should be between 5 minutes and 8 hours")
+	}
+	if a := in.ArtifactsOverride; a != nil && a.Type == "S3" {
+		if a.Location == "" {
+			return nil, invalid("Invalid artifacts: location is required")
+		}
+		if s.hub.Service("s3") != nil {
+			if status, _, _ := s.hub.Do(c.Account, c.Region, "s3", http.MethodHead, "/"+a.Location, nil, nil); status == http.StatusNotFound {
+				return nil, invalid("Bucket %s does not exist", a.Location)
+			}
+		}
+	}
+	if in.ServiceRoleOverride != "" {
+		if err := s.checkRole(in.ServiceRoleOverride); err != nil {
+			return nil, err
+		}
+	}
+	if limit, _ := p["concurrentBuildLimit"].(float64); limit > 0 {
+		n := 0
+		for k, b := range s.st.Builds {
+			if strings.HasPrefix(k, c.Account+"/"+c.Region+"/") && b.ProjectName == in.ProjectName && !b.BuildComplete {
+				n++
+			}
+		}
+		if float64(n) >= limit {
+			return nil, core.Errorf(http.StatusBadRequest, "AccountLimitExceededException", "Concurrent build limit exceeded. This build project has a limit of %d concurrent build(s). Start the build again after other builds are complete, or edit project configuration.", int(limit))
+		}
 	}
 	var v struct {
 		Name                   string
@@ -553,6 +771,7 @@ func (s *Service) start(c *core.Ctx, in *startInput) (*Build, error) {
 		TimeoutInMinutes       int
 		QueuedTimeoutInMinutes int
 		EncryptionKey          string
+		Cache                  json.RawMessage
 		LogsConfig             struct {
 			CloudWatchLogs struct{ Status, GroupName, StreamName string }
 		}
@@ -564,6 +783,9 @@ func (s *Service) start(c *core.Ctx, in *startInput) (*Build, error) {
 		v.Source.GitCloneDepth = *in.GitCloneDepthOverride
 	}
 	env := &v.Environment
+	if env.EnvironmentVariables == nil {
+		env.EnvironmentVariables = []EnvVar{}
+	}
 	env.Image, env.ComputeType, env.Type = cmp.Or(in.ImageOverride, env.Image), cmp.Or(in.ComputeTypeOverride, env.ComputeType), cmp.Or(in.EnvironmentTypeOverride, env.Type)
 	if in.PrivilegedModeOverride != nil {
 		env.PrivilegedMode = *in.PrivilegedModeOverride
@@ -580,8 +802,9 @@ func (s *Service) start(c *core.Ctx, in *startInput) (*Build, error) {
 	b := &Build{ID: v.Name + ":" + id, Arn: c.ARN("codebuild", "build/"+v.Name+":"+id), BuildNumber: s.st.Numbers[pk], StartTime: now,
 		CurrentPhase: "QUEUED", BuildStatus: "IN_PROGRESS", ProjectName: v.Name, SourceVersion: cmp.Or(in.SourceVersion, v.SourceVersion),
 		Source: v.Source, Environment: v.Environment, ServiceRole: cmp.Or(in.ServiceRoleOverride, v.ServiceRole),
-		TimeoutInMinutes: cmp.Or(in.TimeoutInMinutesOverride, v.TimeoutInMinutes, 60), QueuedTimeoutInMinutes: cmp.Or(v.QueuedTimeoutInMinutes, 480),
-		Initiator: c.Principal[strings.LastIndexAny(c.Principal, ":/")+1:], EncryptionKey: v.EncryptionKey,
+		TimeoutInMinutes: cmp.Or(in.TimeoutInMinutesOverride, v.TimeoutInMinutes, 60), QueuedTimeoutInMinutes: cmp.Or(in.QueuedTimeoutInMinutesOverride, v.QueuedTimeoutInMinutes, 480),
+		Initiator: c.Principal[strings.LastIndexAny(c.Principal, ":/")+1:], EncryptionKey: v.EncryptionKey, Cache: v.Cache,
+		SecondarySources: []any{}, SecondarySourceVersions: []any{}, Artifacts: &Output{Type: strings.ToLower(v.Artifacts.Type)},
 		Phases: []*Phase{{Type: "SUBMITTED", Status: "SUCCEEDED", Start: now, End: &now, Duration: new(int64)}, {Type: "QUEUED", Start: now}}}
 	j := &job{key: c.Account + "/" + c.Region + "/" + b.ID, account: c.Account, region: c.Region, project: v.Name, uuid: id, art: v.Artifacts}
 	if cw := v.LogsConfig.CloudWatchLogs; cw.Status != "DISABLED" {
@@ -591,7 +814,7 @@ func (s *Service) start(c *core.Ctx, in *startInput) (*Build, error) {
 		}
 		j.logs = c.ARN("logs", "log-group:"+group+":log-stream:"+stream)
 		b.Logs = &Logs{GroupName: group, StreamName: stream, Arn: j.logs,
-			DeepLink: "https://console.aws.amazon.com/cloudwatch/home?region=" + c.Region + "#logEvent:group=" + group + ";stream=" + stream}
+			DeepLink: "https://console.aws.amazon.com/cloudwatch/home?region=" + c.Region + "#logsV2:log-groups/log-group/" + deep(group) + "/log-events/" + deep(stream)}
 	}
 	j.b = *b
 	s.st.Builds[j.key], s.st.Starts[j.key] = b, in
@@ -605,22 +828,40 @@ func (s *Service) start(c *core.Ctx, in *startInput) (*Build, error) {
 func (s *Service) stopBuild(c *core.Ctx, in *struct{ Id string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	k := key(c, "build", in.Id)
+	id, err := idRef(c, "build", "build", in.Id, true)
+	if err != nil {
+		return nil, err
+	}
+	k := c.Account + "/" + c.Region + "/" + id
 	b := s.st.Builds[k]
 	if b == nil {
-		return nil, notFound("Build %s does not exist", in.Id)
+		return nil, notFound("Build %s does not exist", id)
 	}
 	if stop := s.runs[k]; stop != nil {
 		stop(errStopped)
+		if !b.BuildComplete { // the run ends in the background: the caller sees the build stopped
+			cp := *b
+			cp.BuildStatus = "STOPPED"
+			return map[string]any{"build": snap(&cp)}, nil
+		}
 	}
 	return map[string]any{"build": snap(b)}, nil
 }
 
 func (s *Service) batchGetBuilds(c *core.Ctx, in *struct{ Ids []string }) (any, error) {
+	if len(in.Ids) == 0 {
+		return nil, invalid("The input build ID list cannot be empty.")
+	}
+	if len(in.Ids) > 100 {
+		return nil, invalid("The maximum length of input resource list is 100 but input list with size %d is found.", len(in.Ids))
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	found, missing := []*Build{}, []string{}
 	for _, id := range in.Ids {
+		if _, err := idRef(c, "build", "build", id, true); err != nil {
+			return nil, err
+		}
 		if b := s.st.Builds[key(c, "build", id)]; b != nil {
 			found = append(found, b)
 		} else {
@@ -630,25 +871,27 @@ func (s *Service) batchGetBuilds(c *core.Ctx, in *struct{ Ids []string }) (any, 
 	return map[string]any{"builds": snap(found), "buildsNotFound": missing}, nil
 }
 
-func (s *Service) listBuilds(c *core.Ctx, in *struct{ SortOrder string }) (any, error) {
+func (s *Service) listBuilds(c *core.Ctx, in *listIn) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ids(c, "", in.SortOrder), nil
+	return listIDs(s.ids(c, ""), *in, "ids")
 }
 
-func (s *Service) listBuildsForProject(c *core.Ctx, in *struct{ ProjectName, SortOrder string }) (any, error) {
+func (s *Service) listBuildsForProject(c *core.Ctx, in *struct {
+	ProjectName, SortOrder, NextToken string
+	MaxResults                        int
+}) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.project(c, in.ProjectName); err != nil {
+	if _, err := s.existingProject(c, in.ProjectName); err != nil {
 		return nil, err
 	}
-	return s.ids(c, in.ProjectName, in.SortOrder), nil
+	name, _ := projectRef(c, in.ProjectName)
+	return listIDs(s.ids(c, name), listIn{in.SortOrder, in.NextToken, in.MaxResults}, "ids")
 }
 
-// ids lists the ids of builds, of one project or all, newest first unless
-// ASCENDING. Lock held.
-// ponytail: one page; CodeBuild pages by 100.
-func (s *Service) ids(c *core.Ctx, project, order string) map[string]any {
+// ids lists the ids of builds, of one project or all, newest first. Lock held.
+func (s *Service) ids(c *core.Ctx, project string) []string {
 	var list []*Build
 	for k, b := range s.st.Builds {
 		if strings.HasPrefix(k, c.Account+"/"+c.Region+"/") && (project == "" || b.ProjectName == project) {
@@ -658,30 +901,38 @@ func (s *Service) ids(c *core.Ctx, project, order string) map[string]any {
 	slices.SortFunc(list, func(a, b *Build) int {
 		return cmp.Or(time.Time(b.StartTime).Compare(time.Time(a.StartTime)), cmp.Compare(b.BuildNumber, a.BuildNumber))
 	})
-	if order == "ASCENDING" {
-		slices.Reverse(list)
-	}
 	ids := []string{}
 	for _, b := range list {
 		ids = append(ids, b.ID)
 	}
-	return map[string]any{"ids": ids}
+	return ids
 }
 
 func (s *Service) batchDeleteBuilds(c *core.Ctx, in *struct{ Ids []string }) (any, error) {
+	if len(in.Ids) == 0 {
+		return nil, invalid("The input build ID list cannot be empty.")
+	}
+	if len(in.Ids) > 100 {
+		return nil, invalid("The maximum length of input resource list is 100 but input list with size %d is found.", len(in.Ids))
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	deleted, kept := []string{}, []map[string]string{}
 	for _, id := range in.Ids {
-		switch k := key(c, "build", id); {
-		case s.st.Builds[k] == nil:
-			kept = append(kept, map[string]string{"id": id, "statusCode": "BUILD_NOT_FOUND"})
+		bid, err := idRef(c, "build", "build", id, true)
+		if err != nil {
+			return nil, err
+		}
+		arn := c.ARN("codebuild", "build/"+bid)
+		switch k := c.Account + "/" + c.Region + "/" + bid; {
+		case s.st.Builds[k] == nil: // CodeBuild counts a build that is not there as deleted
+			deleted = append(deleted, arn)
 		case !s.st.Builds[k].BuildComplete:
-			kept = append(kept, map[string]string{"id": id, "statusCode": "BUILD_IN_PROGRESS"})
+			kept = append(kept, map[string]string{"id": arn, "statusCode": "BUILD_IN_PROGRESS"})
 		default:
 			delete(s.st.Builds, k)
 			delete(s.st.Starts, k)
-			deleted = append(deleted, id)
+			deleted = append(deleted, arn)
 		}
 	}
 	return map[string]any{"buildsDeleted": deleted, "buildsNotDeleted": kept}, nil
@@ -787,7 +1038,10 @@ func (s *Service) steps(ctx context.Context, j *job) string {
 		s.log(j, "[Container] "+err.Error())
 		return s.fail(ctx, j.key, "CLIENT_ERROR", err.Error())
 	}
-	s.update(j.key, func(b *Build, _ core.Time) { b.Artifacts = out })
+	if out != nil { // nil when nothing is uploaded (NO_ARTIFACTS): the build keeps the artifacts set at start
+		out.Type = strings.ToLower(j.art.Type)
+		s.update(j.key, func(b *Build, _ core.Time) { b.Artifacts = out })
+	}
 	s.mark(j.key, "SUCCEEDED", "", nil)
 	return status
 }
@@ -1295,6 +1549,7 @@ func (s *Service) Close() error {
 	for _, stop := range s.runs {
 		stop(errStopped)
 	}
+	s.stopSandboxes()
 	s.mu.Unlock()
 	s.wg.Wait()
 	return nil
@@ -1305,6 +1560,7 @@ func (s *Service) Reset() {
 	for _, stop := range s.runs {
 		stop(errStopped)
 	}
+	s.stopSandboxes()
 	s.st = newState()
 	s.mu.Unlock()
 }

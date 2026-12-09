@@ -6,6 +6,7 @@ package sqs
 import (
 	"crypto/md5"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -21,17 +22,17 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nrndev/pogi/internal/aws/iam"
 	"github.com/nrndev/pogi/internal/core"
 )
 
 // Service is the SQS emulator.
 type Service struct {
-	hub *core.Hub
-	rpc *core.RPC
-	mu  sync.Mutex
-	st  state
-	j   *core.Journal // wal mode
+	hub   *core.Hub
+	rpc   *core.RPC
+	mu    sync.Mutex
+	st    state
+	j     *core.Journal // wal mode
+	tasks []*MoveTask   // message move tasks, oldest first (memory only)
 }
 
 type state struct {
@@ -40,6 +41,7 @@ type state struct {
 
 // Queue is one SQS queue.
 type Queue struct {
+	ID       string               `json:"id,omitempty"` // names this incarnation; receipt handles carry it
 	Name     string               `json:"name"`
 	Account  string               `json:"account"`
 	Region   string               `json:"region"`
@@ -51,6 +53,8 @@ type Queue struct {
 	Dedup    map[string]string    `json:"dedup,omitempty"` // dedup id → message id (5 min window via DedupAt)
 	DedupAt  map[string]time.Time `json:"dedupAt,omitempty"`
 	Seq      int64                `json:"seq"`
+	PurgedAt time.Time            `json:"-"`
+	attempts map[string]attempt   // FIFO ReceiveRequestAttemptId → the batch it returned (memory only)
 	wake     chan struct{}
 }
 
@@ -61,10 +65,12 @@ type Message struct {
 	Attrs        map[string]core.MessageAttribute `json:"attrs,omitempty"`
 	SysAttrs     map[string]core.MessageAttribute `json:"sysAttrs,omitempty"`
 	Sent         time.Time                        `json:"sent"`
+	Enq          time.Time                        `json:"enq,omitzero"` // set when a FIFO dead-letter move restarts retention; Sent stays
 	VisibleAt    time.Time                        `json:"visibleAt"`
 	Receives     int                              `json:"receives"`
 	FirstReceive time.Time                        `json:"firstReceive,omitempty"`
 	Receipt      string                           `json:"receipt,omitempty"`
+	ReceivedAt   time.Time                        `json:"receivedAt,omitempty"` // the last receive; visibility may not pass 12 hours from it
 	GroupID      string                           `json:"groupId,omitempty"`
 	DedupID      string                           `json:"dedupId,omitempty"`
 	Seq          string                           `json:"seq,omitempty"`
@@ -116,20 +122,24 @@ func New(hub *core.Hub) *Service {
 
 // queryCodes maps JSON error codes to the legacy Query codes SDKs expect.
 var queryCodes = map[string]string{
-	"QueueDoesNotExist":              "AWS.SimpleQueueService.NonExistentQueue;Sender",
-	"QueueNameExists":                "QueueAlreadyExists;Sender",
-	"ReceiptHandleIsInvalid":         "ReceiptHandleIsInvalid;Sender",
-	"PurgeQueueInProgress":           "AWS.SimpleQueueService.PurgeQueueInProgress;Sender",
-	"BatchEntryIdsNotDistinct":       "AWS.SimpleQueueService.BatchEntryIdsNotDistinct;Sender",
-	"EmptyBatchRequest":              "AWS.SimpleQueueService.EmptyBatchRequest;Sender",
-	"TooManyEntriesInBatchRequest":   "AWS.SimpleQueueService.TooManyEntriesInBatchRequest;Sender",
-	"BatchRequestTooLong":            "AWS.SimpleQueueService.BatchRequestTooLong;Sender",
-	"InvalidAttributeName":           "InvalidAttributeName;Sender",
-	"InvalidAttributeValue":          "InvalidAttributeValue;Sender",
-	"MessageNotInflight":             "AWS.SimpleQueueService.MessageNotInflight;Sender",
-	"InvalidParameterValueException": "InvalidParameterValue;Sender",
-	"MissingParameter":               "MissingParameter;Sender",
-	"ResourceNotFoundException":      "ResourceNotFoundException;Sender",
+	"QueueDoesNotExist":                 "AWS.SimpleQueueService.NonExistentQueue;Sender",
+	"QueueNameExists":                   "QueueAlreadyExists;Sender",
+	"ReceiptHandleIsInvalid":            "ReceiptHandleIsInvalid;Sender",
+	"PurgeQueueInProgress":              "AWS.SimpleQueueService.PurgeQueueInProgress;Sender",
+	"BatchEntryIdsNotDistinct":          "AWS.SimpleQueueService.BatchEntryIdsNotDistinct;Sender",
+	"EmptyBatchRequest":                 "AWS.SimpleQueueService.EmptyBatchRequest;Sender",
+	"TooManyEntriesInBatchRequest":      "AWS.SimpleQueueService.TooManyEntriesInBatchRequest;Sender",
+	"BatchRequestTooLong":               "AWS.SimpleQueueService.BatchRequestTooLong;Sender",
+	"InvalidAttributeName":              "InvalidAttributeName;Sender",
+	"InvalidAttributeValue":             "InvalidAttributeValue;Sender",
+	"MessageNotInflight":                "AWS.SimpleQueueService.MessageNotInflight;Sender",
+	"InvalidParameterValueException":    "InvalidParameterValue;Sender",
+	"MissingParameter":                  "MissingParameter;Sender",
+	"ResourceNotFoundException":         "ResourceNotFoundException;Sender",
+	"InvalidBatchEntryId":               "AWS.SimpleQueueService.InvalidBatchEntryId;Sender",
+	"SerializationException":            "MalformedInput;Sender",
+	"AccessDeniedException":             "AccessDenied;Sender",
+	"MissingRequiredParameterException": "MissingParameter;Sender",
 }
 
 func (s *Service) Info() core.Info {
@@ -151,6 +161,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Service) Reset() {
 	s.mu.Lock()
 	s.st = state{Queues: map[string]*Queue{}}
+	s.tasks = nil
 	s.mu.Unlock()
 }
 
@@ -277,24 +288,52 @@ func (q *Queue) url(host string) string {
 }
 
 // queue resolves a QueueUrl (or bare name) for the caller; lock must be held.
+// A queue is served only in its own region. A URL whose account segment is not an account id
+// is InvalidAddress; one with no queue name is a queue that does not exist.
 func (s *Service) queue(c *core.Ctx, queueURL string) (*Queue, error) {
 	if queueURL == "" {
-		return nil, core.Errorf(400, "MissingParameter", "The request must contain the parameter QueueUrl.")
+		return nil, errNoQueue()
 	}
-	p := strings.Split(strings.TrimRight(queueURL, "/"), "/")
+	path := queueURL
+	if i := strings.Index(path, "://"); i >= 0 {
+		path = path[i+3:]
+		if j := strings.Index(path, "/"); j >= 0 {
+			path = path[j:]
+		} else {
+			path = ""
+		}
+	}
+	p := strings.Split(strings.Trim(path, "/"), "/")
 	name, account := p[len(p)-1], c.Account
-	if len(p) >= 2 && len(p[len(p)-2]) == 12 {
+	if len(p) >= 2 {
 		account = p[len(p)-2]
+		if !accountID.MatchString(account) {
+			return nil, core.Errorf(404, "InvalidAddress", "The address %s is not valid for this endpoint.", endpointURL(c, queueURL))
+		}
 	}
-	if q := s.st.Queues[key(account, c.Region, name)]; q != nil {
+	if q := s.st.Queues[key(account, c.Region, name)]; q != nil && name != "" {
 		return q, nil
 	}
-	for _, q := range s.st.Queues { // URL used against another region
-		if q.Account == account && q.Name == name {
-			return q, nil
+	if name != "" {
+		for _, q := range s.st.Queues { // a URL used against another region (a state machine in one region, a queue in another)
+			if q.Account == account && q.Name == name {
+				return q, nil
+			}
 		}
 	}
 	return nil, errNoQueue()
+}
+
+var accountID = regexp.MustCompile(`^[0-9]{12}$`)
+
+// endpointURL is the service address InvalidAddress names: the one the QueueUrl holds, else this endpoint.
+func endpointURL(c *core.Ctx, queueURL string) string {
+	if i := strings.Index(queueURL, "://"); i >= 0 {
+		if j := strings.Index(queueURL[i+3:], "/"); j >= 0 {
+			return queueURL[:i+3+j+1]
+		}
+	}
+	return "https://" + c.Host + "/"
 }
 
 // byARN finds a queue from its ARN; lock must be held.
@@ -312,26 +351,6 @@ var settable = map[string]bool{"DelaySeconds": true, "MaximumMessageSize": true,
 	"ReceiveMessageWaitTimeSeconds": true, "VisibilityTimeout": true, "RedrivePolicy": true, "RedriveAllowPolicy": true,
 	"KmsMasterKeyId": true, "KmsDataKeyReusePeriodSeconds": true, "SqsManagedSseEnabled": true, "FifoQueue": true,
 	"ContentBasedDeduplication": true, "DeduplicationScope": true, "FifoThroughputLimit": true}
-
-func validateAttrs(attrs map[string]string, create bool) error {
-	for k, v := range attrs {
-		if !settable[k] || k == "FifoQueue" && !create {
-			return core.Errorf(400, "InvalidAttributeName", "Unknown Attribute %s.", k)
-		}
-		if k == "Policy" && v != "" {
-			if err := iam.CheckResourcePolicy(v); err != nil {
-				return core.Errorf(400, "InvalidAttributeValue", "Invalid value for the parameter Policy: %v", err)
-			}
-		}
-		if k == "RedrivePolicy" && v != "" {
-			var rp redrivePolicy
-			if err := json.Unmarshal([]byte(v), &rp); err != nil || rp.Target == "" {
-				return core.Errorf(400, "InvalidAttributeValue", "Invalid value for the parameter RedrivePolicy.")
-			}
-		}
-	}
-	return nil
-}
 
 type redrivePolicy struct {
 	Target   string `json:"deadLetterTargetArn"`
@@ -357,17 +376,28 @@ type createQueueInput struct {
 
 func (s *Service) createQueue(c *core.Ctx, in *createQueueInput) (any, error) {
 	name := in.QueueName
-	fifo := strings.HasSuffix(name, ".fifo")
-	if !queueName.MatchString(strings.TrimSuffix(name, ".fifo")) {
-		return nil, core.Errorf(400, "InvalidParameterValueException", "Can only include alphanumeric characters, hyphens, or underscores. 1 to 80 in length")
+	if name == "" {
+		return nil, core.Errorf(400, "MissingRequiredParameterException", "The request must contain the parameter QueueName.")
 	}
-	if err := validateAttrs(in.Attributes, true); err != nil {
+	fifo := strings.HasSuffix(name, ".fifo")
+	flag := in.Attributes["FifoQueue"]
+	const nameRule = "Can only include alphanumeric characters, hyphens, or underscores. 1 to 80 in length"
+	const fifoRule = "The name of a FIFO queue can only include alphanumeric characters, hyphens, or underscores, must end with .fifo suffix and be 1 to 80 in length."
+	switch {
+	case fifo && flag != "true", !fifo && !queueName.MatchString(name):
+		return nil, invalidParam(nameRule)
+	case fifo && (len(name) > 80 || !queueName.MatchString(strings.TrimSuffix(name, ".fifo"))), !fifo && flag == "true":
+		return nil, invalidParam(fifoRule)
+	case !fifo && flag == "false":
+		return nil, core.Errorf(400, "InvalidAttributeName", "Unknown Attribute FifoQueue.")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.validateAttrs(c, in.Attributes, nil, fifo, core.ARN("sqs", c.Region, c.Account, name)); err != nil {
 		return nil, err
 	}
-	if fifo != (in.Attributes["FifoQueue"] == "true") {
-		if !fifo || in.Attributes["FifoQueue"] == "false" {
-			return nil, core.Errorf(400, "InvalidParameterValueException", "The name of a FIFO queue can only include alphanumeric characters, hyphens, or underscores, must end with .fifo suffix and be 1 to 80 in length.")
-		}
+	if err := checkTags(&Queue{Name: name}, in.Tags); err != nil {
+		return nil, err
 	}
 	attrs := map[string]string{}
 	for k, v := range in.Attributes {
@@ -376,22 +406,69 @@ func (s *Service) createQueue(c *core.Ctx, in *createQueueInput) (any, error) {
 	if fifo {
 		attrs["FifoQueue"] = "true"
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if v := attrs["RedrivePolicy"]; v != "" {
+		attrs["RedrivePolicy"] = normalizeRedrive(v)
+	}
+	if v := attrs["Policy"]; v != "" {
+		var err error
+		if attrs["Policy"], err = normalizePolicy(v); err != nil {
+			// CreateQueue words the statement and condition limits as a plain bad value.
+			if e := core.AsError(err); e.Code == "OverLimit" && strings.Contains(e.Msg, " were found in ") {
+				err = invalidParam("%s", e.Msg)
+			}
+			return nil, err
+		}
+	}
 	k := key(c.Account, c.Region, name)
 	if q := s.st.Queues[k]; q != nil {
-		for a, v := range attrs {
-			if q.attr(a) != v {
-				return nil, core.Errorf(400, "QueueNameExists", "A queue already exists with the same name and a different value for attribute %s", a)
-			}
-		}
-		return map[string]string{"QueueUrl": q.url(c.Host)}, nil
+		return s.sameQueue(c, q, in, attrs)
 	}
+	applySSE(attrs, in.Attributes)
 	now := time.Now().UTC()
-	q := &Queue{Name: name, Account: c.Account, Region: c.Region, Created: now, Modified: now, Attrs: attrs, Tags: in.Tags}
+	q := &Queue{ID: core.UUID(), Name: name, Account: c.Account, Region: c.Region, Created: now, Modified: now, Attrs: attrs, Tags: in.Tags}
 	s.st.Queues[k] = q
 	s.journal(q)
 	return map[string]string{"QueueUrl": q.url(c.Host)}, nil
+}
+
+// sameQueue answers CreateQueue for a name that exists: the same URL when every attribute and tag given
+// matches (a Policy that differs only in its Sids matches), else QueueNameExists.
+func (s *Service) sameQueue(c *core.Ctx, q *Queue, in *createQueueInput, attrs map[string]string) (any, error) {
+	names := make([]string, 0, len(attrs))
+	for a := range attrs {
+		names = append(names, a)
+	}
+	sort.Strings(names)
+	for _, a := range names {
+		have, want := q.attr(a), attrs[a]
+		if a == "Policy" || a == "RedriveAllowPolicy" {
+			have, want = withoutSids(have), withoutSids(want)
+		}
+		if have != want {
+			return nil, core.Errorf(400, "QueueNameExists", "A queue already exists with the same name and a different value for attribute %s", a)
+		}
+	}
+	if in.Tags != nil && !maps.Equal(in.Tags, q.Tags) && (len(in.Tags) > 0 || len(q.Tags) > 0) {
+		return nil, core.Errorf(400, "QueueNameExists", "A queue already exists with the same name and a different value for tags ")
+	}
+	return map[string]string{"QueueUrl": q.url(c.Host)}, nil
+}
+
+// withoutSids is a policy document with its statement ids removed, so two that differ only there compare equal.
+func withoutSids(doc string) string {
+	var p map[string]any
+	if json.Unmarshal([]byte(doc), &p) != nil {
+		return doc
+	}
+	if st, ok := p["Statement"].([]any); ok {
+		for _, x := range st {
+			if m, ok := x.(map[string]any); ok {
+				delete(m, "Sid")
+			}
+		}
+	}
+	b, _ := json.Marshal(p)
+	return string(b)
 }
 
 type queueURLInput struct {
@@ -420,37 +497,52 @@ type listQueuesOutput struct {
 	NextToken string   `json:",omitempty"`
 }
 
+// page cuts one page from sorted items. The token is opaque: it holds the last item the page ended on.
+func page(items []string, max *int, token string) (out []string, next string, err error) {
+	limit := 1000
+	if max != nil {
+		if *max < 1 || *max > 1000 {
+			return nil, "", invalidParam("Value for parameter MaxResults is invalid. Reason: MaxResults must be an integer between 1 and 1000.")
+		}
+		limit = *max
+	}
+	if token != "" {
+		b, e := base64.RawURLEncoding.DecodeString(token)
+		if e != nil || !strings.HasPrefix(string(b), "pogi:") {
+			return nil, "", invalidParam("Invalid or expired next token.")
+		}
+		after := strings.TrimPrefix(string(b), "pogi:")
+		i := sort.SearchStrings(items, after)
+		for i < len(items) && items[i] <= after {
+			i++
+		}
+		items = items[i:]
+	}
+	if len(items) > limit {
+		items, next = items[:limit], base64.RawURLEncoding.EncodeToString([]byte("pogi:"+items[limit-1]))
+	}
+	return append([]string{}, items...), next, nil
+}
+
 func (s *Service) listQueues(c *core.Ctx, in *struct {
 	QueueNamePrefix string
-	MaxResults      int
+	MaxResults      *int
 	NextToken       string
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var names []string
+	var urls []string
 	for _, q := range s.st.Queues {
 		if q.Account == c.Account && q.Region == c.Region && strings.HasPrefix(q.Name, in.QueueNamePrefix) {
-			names = append(names, q.Name)
+			urls = append(urls, q.url(c.Host))
 		}
 	}
-	sort.Strings(names)
-	out := &listQueuesOutput{QueueUrls: []string{}}
-	for _, n := range names {
-		if in.NextToken != "" && n <= in.NextToken {
-			continue
-		}
-		if in.MaxResults > 0 && len(out.QueueUrls) == in.MaxResults {
-			out.NextToken = prevName(out.QueueUrls)
-			break
-		}
-		out.QueueUrls = append(out.QueueUrls, s.st.Queues[key(c.Account, c.Region, n)].url(c.Host))
+	sort.Strings(urls)
+	p, next, err := page(urls, in.MaxResults, in.NextToken)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
-}
-
-func prevName(urls []string) string {
-	u := urls[len(urls)-1]
-	return u[strings.LastIndex(u, "/")+1:]
+	return &listQueuesOutput{QueueUrls: p, NextToken: next}, nil
 }
 
 func (s *Service) deleteQueue(c *core.Ctx, in *queueURLInput) (any, error) {
@@ -504,8 +596,10 @@ func (s *Service) getQueueAttributes(c *core.Ctx, in *struct {
 func (q *Queue) attributes() map[string]string {
 	now := time.Now()
 	visible, inflight, delayed := 0, 0, 0
+	retention := q.seconds("MessageRetentionPeriod")
 	for _, m := range q.Messages {
 		switch {
+		case now.Sub(m.enqueued()) > retention: // expired: SQS deletes it in the background
 		case m.VisibleAt.After(now) && m.Receives > 0:
 			inflight++
 		case m.VisibleAt.After(now):
@@ -545,22 +639,39 @@ func (s *Service) setQueueAttributes(c *core.Ctx, in *struct {
 	QueueUrl   string
 	Attributes map[string]string `query:"Attribute,flat,key=Name,val=Value"`
 }) (any, error) {
-	if err := validateAttrs(in.Attributes, false); err != nil {
-		return nil, err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	q, err := s.queue(c, in.QueueUrl)
 	if err != nil {
 		return nil, err
 	}
+	if len(in.Attributes) == 0 {
+		return nil, core.Errorf(400, "MissingParameter", "The request must contain the parameter Attribute.Name.")
+	}
+	if err := s.validateAttrs(c, in.Attributes, q, q.fifo(), q.arn()); err != nil {
+		return nil, err
+	}
+	vals := map[string]string{}
 	for k, v := range in.Attributes {
+		switch {
+		case k == "RedrivePolicy" && v != "":
+			v = normalizeRedrive(v)
+		case k == "Policy" && v != "":
+			var err error
+			if v, err = normalizePolicy(v); err != nil {
+				return nil, err
+			}
+		}
+		vals[k] = v
+	}
+	for k, v := range vals { // every value is good: apply them all
 		if v == "" && (k == "RedrivePolicy" || k == "Policy" || k == "RedriveAllowPolicy") {
 			delete(q.Attrs, k)
 			continue
 		}
 		q.Attrs[k] = v
 	}
+	applySSE(q.Attrs, in.Attributes)
 	q.Modified = time.Now().UTC()
 	s.journal(q)
 	return nil, nil
@@ -573,12 +684,17 @@ func (s *Service) purgeQueue(c *core.Ctx, in *queueURLInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if time.Since(q.PurgedAt) < 60*time.Second {
+		return nil, core.Errorf(403, "PurgeQueueInProgress", "Only one PurgeQueue operation on %s is allowed every 60 seconds.", q.Name)
+	}
 	s.purge(q)
+	q.PurgedAt = time.Now()
 	return nil, nil
 }
 
-// purge drops every message; lock held.
+// purge drops every message and forgets what FIFO deduplication knew; lock held.
 func (s *Service) purge(q *Queue) {
+	q.Dedup, q.DedupAt, q.attempts = nil, nil, nil
 	for _, m := range q.Messages {
 		s.j.Delete(q.mkey(m))
 	}
@@ -602,10 +718,32 @@ type sendInput struct {
 	DelaySeconds            *int
 	MessageAttributes       map[string]msgAttr `query:"MessageAttribute,flat,key=Name,val=Value"`
 	MessageSystemAttributes map[string]msgAttr `query:"MessageSystemAttribute,flat,key=Name,val=Value"`
-	MessageDeduplicationId  string
-	MessageGroupId          string
+	MessageDeduplicationId  *string            // a pointer: an empty id is not the same as none
+	MessageGroupId          *string
 	trace                   string // the sender's flow
 	sender                  string // the sender's user id
+}
+
+func (in *sendInput) group() string {
+	if in.MessageGroupId == nil {
+		return ""
+	}
+	return *in.MessageGroupId
+}
+
+func (in *sendInput) dedupID() string {
+	if in.MessageDeduplicationId == nil {
+		return ""
+	}
+	return *in.MessageDeduplicationId
+}
+
+// str is a pointer to s, or nil when s is empty.
+func str(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 type sendOutput struct {
@@ -628,24 +766,14 @@ func toAttrs(in map[string]msgAttr) map[string]core.MessageAttribute {
 	return out
 }
 
-func validAttrs(attrs map[string]msgAttr) error {
-	for k, v := range attrs {
-		dt := strings.SplitN(v.DataType, ".", 2)[0]
-		switch {
-		case dt != "String" && dt != "Number" && dt != "Binary":
-			return core.Errorf(400, "InvalidParameterValueException", "The type of message (user) attribute '%s' is invalid. You must use only the following supported type prefixes: Binary, Number, String.", k)
-		case dt == "Binary" && len(v.BinaryValue) == 0, dt != "Binary" && v.StringValue == "":
-			return core.Errorf(400, "InvalidParameterValueException", "Message (user) attribute '%s' must contain a non-empty value of type '%s'.", k, dt)
-		}
-	}
-	return nil
-}
-
 func (s *Service) sendMessage(c *core.Ctx, in *sendInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	q, err := s.queue(c, in.QueueUrl)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.checkSend(q, in); err != nil {
 		return nil, err
 	}
 	in.trace, in.sender = c.Trace, s.senderID(c)
@@ -661,28 +789,24 @@ func (s *Service) senderID(c *core.Ctx) string {
 	return ""
 }
 
+// enqueued is when the retention clock started.
+func (m *Message) enqueued() time.Time {
+	if m.Enq.IsZero() {
+		return m.Sent
+	}
+	return m.Enq
+}
+
 // send validates and enqueues one message; lock held.
 func (s *Service) send(q *Queue, in *sendInput) (*sendOutput, error) {
-	if in.MessageBody == "" {
-		return nil, core.Errorf(400, "MissingParameter", "The request must contain the parameter MessageBody.")
-	}
-	if max, _ := strconv.Atoi(q.attr("MaximumMessageSize")); len(in.MessageBody) > max {
-		return nil, core.Errorf(400, "InvalidParameterValueException", "One or more parameters are invalid. Reason: Message must be shorter than %d bytes.", max)
-	}
-	if err := validAttrs(in.MessageAttributes); err != nil {
-		return nil, err
-	}
 	now := time.Now().UTC()
 	m := &Message{ID: core.UUID(), Body: in.MessageBody, Attrs: toAttrs(in.MessageAttributes), SysAttrs: toAttrs(in.MessageSystemAttributes),
-		Sent: now, VisibleAt: now, GroupID: in.MessageGroupId, Trace: in.trace, Sender: in.sender}
+		Sent: now, VisibleAt: now, GroupID: in.group(), Trace: in.trace, Sender: in.sender}
 	if t := core.TraceRoot(in.MessageSystemAttributes["AWSTraceHeader"].StringValue); t != "" {
 		m.Trace = t
 	}
 	delay := q.seconds("DelaySeconds")
-	if in.DelaySeconds != nil {
-		if q.fifo() {
-			return nil, core.Errorf(400, "InvalidParameterValueException", "Value %d for parameter DelaySeconds is invalid. Reason: The request include parameter that is not valid for this queue type.", *in.DelaySeconds)
-		}
+	if in.DelaySeconds != nil && !q.fifo() { // a FIFO queue takes only its own delay
 		delay = time.Duration(*in.DelaySeconds) * time.Second
 	}
 	m.VisibleAt = now.Add(delay)
@@ -691,22 +815,15 @@ func (s *Service) send(q *Queue, in *sendInput) (*sendOutput, error) {
 		out.MD5OfMessageSystemAttributes = attrsMD5(m.SysAttrs)
 	}
 	if q.fifo() {
-		if in.MessageGroupId == "" {
-			return nil, core.Errorf(400, "MissingParameter", "The request must contain the parameter MessageGroupId.")
-		}
-		dedup := in.MessageDeduplicationId
+		dedup := in.dedupID()
 		if dedup == "" {
-			if q.attr("ContentBasedDeduplication") != "true" {
-				return nil, core.Errorf(400, "InvalidParameterValueException", "The queue should either have ContentBasedDeduplication enabled or MessageDeduplicationId provided explicitly")
-			}
-			h := sha256Hex(m.Body)
-			dedup = h
+			dedup = sha256Hex(m.Body)
 		}
 		if q.Dedup == nil {
 			q.Dedup, q.DedupAt = map[string]string{}, map[string]time.Time{}
 		}
 		if q.attr("DeduplicationScope") == "messageGroup" {
-			dedup = in.MessageGroupId + "/" + dedup
+			dedup = in.group() + "/" + dedup
 		}
 		if id, ok := q.Dedup[dedup]; ok && now.Sub(q.DedupAt[dedup]) < 5*time.Minute {
 			out.MessageId = id // duplicate: accepted, not enqueued
@@ -715,7 +832,7 @@ func (s *Service) send(q *Queue, in *sendInput) (*sendOutput, error) {
 		}
 		q.Dedup[dedup], q.DedupAt[dedup] = m.ID, now
 		q.Seq++
-		m.DedupID, m.Seq = in.MessageDeduplicationId, fmt.Sprintf("%020d", q.Seq)
+		m.DedupID, m.Seq = in.dedupID(), fmt.Sprintf("%020d", q.Seq)
 		if m.DedupID == "" {
 			m.DedupID = dedup
 		}
@@ -743,21 +860,50 @@ type sendBatchOutput struct {
 // maxBatchBytes is the most a SendMessageBatch call may carry in all (SQS raised it from 256 KiB in 2025).
 const maxBatchBytes = 1 << 20
 
-func checkBatch(n int, ids []string) error {
+var batchID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
+
+// checkBatch refuses the whole request when it has no entries, too many, ids that repeat or ids that
+// are not 1 to 80 letters, digits, hyphens and underscores. kind names the entry type in the message.
+func checkBatch(n int, ids []string, kind string) error {
 	if n == 0 {
-		return core.Errorf(400, "EmptyBatchRequest", "There should be at least one SendMessageBatchRequestEntry in the request.")
+		return core.Errorf(400, "EmptyBatchRequest", "There should be at least one %sRequestEntry in the request.", kind)
 	}
 	if n > 10 {
 		return core.Errorf(400, "TooManyEntriesInBatchRequest", "Maximum number of entries per request are 10. You have sent %d.", n)
 	}
 	seen := map[string]bool{}
 	for _, id := range ids {
+		if !batchID.MatchString(id) {
+			return core.Errorf(400, "InvalidBatchEntryId", "A batch entry id can only contain alphanumeric characters, hyphens and underscores. It can be at most 80 letters long.")
+		}
 		if seen[id] {
 			return core.Errorf(400, "BatchEntryIdsNotDistinct", "Id %s repeated.", id)
 		}
 		seen[id] = true
 	}
 	return nil
+}
+
+// entryError is the failure of one batch entry as SQS words it.
+func entryError(id string, err error) batchError {
+	ae := core.AsError(err)
+	code := ae.Code
+	switch code {
+	case "InvalidParameterValueException":
+		code = "InvalidParameterValue"
+	case "MissingRequiredParameterException":
+		code = "MissingParameter"
+	}
+	return batchError{id, code, ae.Msg, true}
+}
+
+// attrSize is what a message's attributes add to its size.
+func attrSize(attrs map[string]msgAttr) int {
+	n := 0
+	for k, v := range attrs {
+		n += len(k) + len(v.DataType) + len(v.StringValue) + len(v.BinaryValue)
+	}
+	return n
 }
 
 func (s *Service) sendMessageBatch(c *core.Ctx, in *struct {
@@ -768,12 +914,12 @@ func (s *Service) sendMessageBatch(c *core.Ctx, in *struct {
 	for i, e := range in.Entries {
 		ids[i] = e.Id
 	}
-	if err := checkBatch(len(in.Entries), ids); err != nil {
+	if err := checkBatch(len(in.Entries), ids, "SendMessageBatch"); err != nil {
 		return nil, err
 	}
 	total := 0
 	for _, e := range in.Entries {
-		total += len(e.MessageBody)
+		total += len(e.MessageBody) + attrSize(e.MessageAttributes)
 	}
 	if total > maxBatchBytes { // the whole call is refused, not entry by entry
 		return nil, core.Errorf(400, "BatchRequestTooLong", "Batch requests cannot be longer than %d bytes. You have sent %d bytes.", maxBatchBytes, total)
@@ -784,14 +930,36 @@ func (s *Service) sendMessageBatch(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	// Each entry is checked first. A FIFO queue refuses the whole call for one bad entry; a standard
+	// queue fails that entry alone.
+	checked := make([]error, len(in.Entries))
+	for i := range in.Entries {
+		e := &in.Entries[i]
+		if e.MessageBody == "" {
+			checked[i] = core.Errorf(400, "EmptyValue", "No Value Found for SendMessageBatchRequestEntry.%d.MessageBody.", i+1)
+		} else {
+			checked[i] = s.checkSend(q, e)
+			if checked[i] != nil {
+				if ae := core.AsError(checked[i]); strings.HasPrefix(ae.Msg, "One or more parameters are invalid. Reason: Message must be") {
+					checked[i] = core.Errorf(ae.Status, ae.Code, "One or more parameters cannot be validated.%s", strings.TrimPrefix(ae.Msg, "One or more parameters are invalid."))
+				}
+			}
+		}
+		if checked[i] != nil && q.fifo() {
+			return nil, invalidParam("%s", core.AsError(checked[i]).Msg)
+		}
+	}
 	out := &sendBatchOutput{Successful: []*sendOutput{}, Failed: []batchError{}}
-	for _, e := range in.Entries {
+	for i, e := range in.Entries {
+		if checked[i] != nil {
+			out.Failed = append(out.Failed, entryError(e.Id, checked[i]))
+			continue
+		}
 		e := e
 		e.trace, e.sender = c.Trace, s.senderID(c)
 		res, err := s.send(q, &e)
 		if err != nil {
-			ae := core.AsError(err)
-			out.Failed = append(out.Failed, batchError{e.Id, ae.Code, ae.Msg, true})
+			out.Failed = append(out.Failed, entryError(e.Id, err))
 			continue
 		}
 		out.Successful = append(out.Successful, res)
@@ -807,18 +975,18 @@ func (s *Service) deliver(arn string, m *core.Message) error {
 	if q == nil {
 		return fmt.Errorf("queue %s does not exist", arn)
 	}
-	in := &sendInput{MessageBody: m.Body, MessageGroupId: m.GroupID, MessageDeduplicationId: m.DedupID, trace: m.Trace}
+	in := &sendInput{MessageBody: m.Body, MessageGroupId: str(m.GroupID), MessageDeduplicationId: str(m.DedupID), trace: m.Trace}
 	if len(m.Attributes) > 0 {
 		in.MessageAttributes = map[string]msgAttr{}
 		for k, v := range m.Attributes {
 			in.MessageAttributes[k] = msgAttr{DataType: v.DataType, StringValue: v.StringValue, BinaryValue: v.BinaryValue}
 		}
 	}
-	if q.fifo() && in.MessageGroupId == "" {
-		in.MessageGroupId = "default"
+	if q.fifo() && in.group() == "" {
+		in.MessageGroupId = str("default")
 	}
-	if q.fifo() && in.MessageDeduplicationId == "" {
-		in.MessageDeduplicationId = core.NewID()
+	if q.fifo() && in.dedupID() == "" {
+		in.MessageDeduplicationId = str(core.NewID())
 	}
 	_, err := s.send(q, in)
 	return err
@@ -828,7 +996,7 @@ func (s *Service) deliver(arn string, m *core.Message) error {
 
 type receiveInput struct {
 	QueueUrl                    string
-	MaxNumberOfMessages         int
+	MaxNumberOfMessages         *int
 	VisibilityTimeout           *int
 	WaitTimeSeconds             *int
 	AttributeNames              []string `query:"AttributeName,flat"`
@@ -852,18 +1020,38 @@ type receiveOutput struct {
 }
 
 func (s *Service) receiveMessage(c *core.Ctx, in *receiveInput) (any, error) {
-	max := in.MaxNumberOfMessages
-	if max == 0 {
-		max = 1
+	max := 1
+	if in.MaxNumberOfMessages != nil {
+		if max = *in.MaxNumberOfMessages; max < 1 || max > 10 {
+			return nil, invalidParam("Value %d for parameter MaxNumberOfMessages is invalid. Reason: Must be between 1 and 10, if provided.", max)
+		}
 	}
-	if max < 1 || max > 10 {
-		return nil, core.Errorf(400, "InvalidParameterValueException", "Value %d for parameter MaxNumberOfMessages is invalid. Reason: Must be between 1 and 10, if provided.", max)
+	if in.WaitTimeSeconds != nil && (*in.WaitTimeSeconds < 0 || *in.WaitTimeSeconds > 20) {
+		return nil, invalidParam("Value %d for parameter WaitTimeSeconds is invalid. Reason: Must be >= 0 and <= 20, if provided.", *in.WaitTimeSeconds)
+	}
+	if in.VisibilityTimeout != nil && (*in.VisibilityTimeout < 0 || *in.VisibilityTimeout > 43200) {
+		return nil, invalidParam("Value %d for parameter VisibilityTimeout is invalid. Reason: Must be between 0 and 43200, if provided.", *in.VisibilityTimeout)
 	}
 	s.mu.Lock()
 	q, err := s.queue(c, in.QueueUrl)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
+	}
+	if in.ReceiveRequestAttemptId != "" && q.fifo() {
+		if err := checkToken("ReceiveRequestAttemptId", in.ReceiveRequestAttemptId); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		msgs, err := s.replay(q, in)
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		if msgs != nil {
+			s.mu.Unlock()
+			return &receiveOutput{Messages: msgs}, nil
+		}
 	}
 	wait := q.seconds("ReceiveMessageWaitTimeSeconds")
 	if in.WaitTimeSeconds != nil {
@@ -872,6 +1060,9 @@ func (s *Service) receiveMessage(c *core.Ctx, in *receiveInput) (any, error) {
 	deadline := time.Now().Add(wait)
 	for {
 		msgs := s.receive(q, max, in)
+		if len(msgs) > 0 && in.ReceiveRequestAttemptId != "" && q.fifo() {
+			s.remember(q, in.ReceiveRequestAttemptId, msgs)
+		}
 		if len(msgs) > 0 || !time.Now().Before(deadline) {
 			s.mu.Unlock()
 			return &receiveOutput{Messages: msgs}, nil
@@ -914,7 +1105,7 @@ func (s *Service) receive(q *Queue, max int, in *receiveInput) []outMessage {
 	var out []outMessage
 	kept := q.Messages[:0]
 	for _, m := range q.Messages {
-		if now.Sub(m.Sent) > retention {
+		if now.Sub(m.enqueued()) > retention {
 			s.j.Delete(q.mkey(m))
 			continue // expired
 		}
@@ -923,8 +1114,12 @@ func (s *Service) receive(q *Queue, max int, in *receiveInput) []outMessage {
 			continue
 		}
 		if rp.Target != "" && rp.max() > 0 && m.Receives >= rp.max() {
-			if dlq := s.byARN(rp.Target); dlq != nil {
+			if dlq := s.byARN(rp.Target); dlq != nil && allowsRedrive(dlq, q.arn()) {
 				m.Source, m.Receives, m.VisibleAt = q.arn(), 0, now
+				if dlq.fifo() { // a FIFO dead-letter queue takes the original message id as its deduplication id
+					dlq.Seq++
+					m.DedupID, m.Seq, m.Enq = m.ID, fmt.Sprintf("%020d", dlq.Seq), now // and the retention clock starts again
+				}
 				s.hub.Span(core.SpanRedrive, "sqs", "redrive", q.arn(), dlq.arn(), m.Trace, now, nil)
 				dlq.Messages = append(dlq.Messages, m)
 				s.j.Delete(q.mkey(m))
@@ -937,7 +1132,8 @@ func (s *Service) receive(q *Queue, max int, in *receiveInput) []outMessage {
 		if m.FirstReceive.IsZero() {
 			m.FirstReceive = now
 		}
-		m.Receipt = core.RandString(64, core.AlphaNum) + "=="
+		m.Receipt = q.newReceipt(m)
+		m.ReceivedAt = now
 		m.VisibleAt = now.Add(vis)
 		s.j.Put(q.mkey(m), m)
 		out = append(out, render(m, in.AttributeNames, in.MessageSystemAttributeNames, in.MessageAttributeNames))
@@ -961,7 +1157,10 @@ func render(m *Message, attrNames, sysNames, msgAttrNames []string) outMessage {
 			"ApproximateReceiveCount": strconv.Itoa(m.Receives), "ApproximateFirstReceiveTimestamp": strconv.FormatInt(m.FirstReceive.UnixMilli(), 10),
 		}
 		if m.GroupID != "" {
-			all["MessageGroupId"], all["MessageDeduplicationId"], all["SequenceNumber"] = m.GroupID, m.DedupID, m.Seq
+			all["MessageGroupId"] = m.GroupID
+		}
+		if m.Seq != "" { // only a FIFO queue has these
+			all["MessageDeduplicationId"], all["SequenceNumber"] = m.DedupID, m.Seq
 		}
 		if m.Source != "" {
 			all["DeadLetterQueueSourceArn"] = m.Source
@@ -985,7 +1184,7 @@ func render(m *Message, attrNames, sysNames, msgAttrNames []string) outMessage {
 	sel := map[string]core.MessageAttribute{}
 	for k, v := range m.Attrs {
 		for _, n := range msgAttrNames {
-			if n == "All" || n == ".*" || n == k || strings.HasSuffix(n, ".*") && strings.HasPrefix(k, strings.TrimSuffix(n, "*")) {
+			if n == "All" || n == "*" || n == ".*" || n == k || strings.HasSuffix(n, ".*") && strings.HasPrefix(k, strings.TrimSuffix(n, ".*")) {
 				sel[k] = v
 			}
 		}
@@ -1010,24 +1209,97 @@ func (s *Service) deleteMessage(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
-	return nil, q.deleteReceipt(s.j, in.ReceiptHandle)
+	if in.ReceiptHandle == "" {
+		return nil, core.Errorf(400, "MissingRequiredParameterException", "The request must contain the parameter ReceiptHandle.")
+	}
+	return nil, s.handleErr(q.deleteReceipt(s.j, in.ReceiptHandle), in.ReceiptHandle)
 }
 
-// receiptShape matches the handles pogi issues: 64 letters or digits, then "==".
-var receiptShape = regexp.MustCompile(`^[A-Za-z0-9]{64}==$`)
+// A receipt handle is "AQEB", the queue's id, the message id, the receive count in 8 hex digits and
+// random letters. Characters after that are ignored, as in SQS; characters before it break it.
+var receiptShape = regexp.MustCompile(`^AQEB([0-9a-f-]{36})([0-9a-f-]{36})([0-9a-f]{8})`)
 
-func (q *Queue) deleteReceipt(j *core.Journal, receipt string) error {
-	if !receiptShape.MatchString(receipt) {
-		return core.Errorf(400, "ReceiptHandleIsInvalid", "The input receipt handle \"%s\" is not a valid receipt handle.", receipt)
+func (q *Queue) qid() string {
+	if q.ID == "" {
+		q.ID = core.UUID()
 	}
-	for i, m := range q.Messages {
-		if m.Receipt == receipt {
-			q.Messages = append(q.Messages[:i], q.Messages[i+1:]...)
-			j.Delete(q.mkey(m))
-			return nil
+	return q.ID
+}
+
+func (q *Queue) newReceipt(m *Message) string {
+	return "AQEB" + q.qid() + m.ID + fmt.Sprintf("%08x", m.Receives) + core.RandString(48, core.AlphaNum)
+}
+
+// handleErr: a handle issued by a queue that no longer exists is answered as a missing queue.
+func (s *Service) handleErr(err error, receipt string) error {
+	if err == nil {
+		return nil
+	}
+	if e := core.AsError(err); e.Code == "ReceiptHandleIsInvalid" && strings.Contains(e.Msg, "not valid for this queue") {
+		if g := receiptShape.FindStringSubmatch(receipt); g != nil {
+			for _, q := range s.st.Queues {
+				if q.ID == g[1] {
+					return err
+				}
+			}
+			return core.Errorf(400, "QueueDoesNotExist", "The specified queue does not exist.")
 		}
 	}
-	return nil // stale handles succeed silently, as in SQS
+	return err
+}
+
+// shortHandleErr: inside a batch a malformed handle always gets the short wording.
+func shortHandleErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if e := core.AsError(err); e.Code == "ReceiptHandleIsInvalid" && strings.HasPrefix(e.Msg, "The input receipt handle \"") {
+		return core.Errorf(e.Status, e.Code, "The input receipt handle is invalid.")
+	}
+	return err
+}
+
+func badHandle(receipt string) error {
+	if !strings.HasPrefix(receipt, "AQEB") && len(receipt) <= 1024 {
+		return core.Errorf(404, "ReceiptHandleIsInvalid", "The input receipt handle is invalid.")
+	}
+	return core.Errorf(404, "ReceiptHandleIsInvalid", "The input receipt handle \"%s\" is not a valid receipt handle.", receipt)
+}
+
+// findReceipt reads a handle and finds its message. m is nil when the message is gone; stale is set when
+// the message has been received again since the handle was issued.
+func (q *Queue) findReceipt(receipt string) (m *Message, stale bool, err error) {
+	g := receiptShape.FindStringSubmatch(receipt)
+	if g == nil {
+		return nil, false, badHandle(receipt)
+	}
+	if g[1] != q.qid() {
+		return nil, false, core.Errorf(404, "ReceiptHandleIsInvalid", "The receipt handle \"%s\" is not valid for this queue.", receipt)
+	}
+	n, _ := strconv.ParseInt(g[3], 16, 64)
+	for _, m := range q.Messages {
+		if m.ID == g[2] {
+			return m, int(n) != m.Receives || q.fifo() && !m.VisibleAt.After(time.Now()), nil
+		}
+	}
+	return nil, false, nil
+}
+
+func expiredHandle(receipt string) error {
+	return core.Errorf(400, "InvalidParameterValueException", "Value %s for parameter ReceiptHandle is invalid. Reason: The receipt handle has expired.", receipt)
+}
+
+func (q *Queue) deleteReceipt(j *core.Journal, receipt string) error {
+	m, stale, err := q.findReceipt(receipt)
+	if err != nil || m == nil {
+		return err // a handle of a deleted message succeeds silently, as in SQS
+	}
+	if stale && q.fifo() {
+		return expiredHandle(receipt)
+	}
+	q.Messages = slices.DeleteFunc(q.Messages, func(x *Message) bool { return x == m })
+	j.Delete(q.mkey(m))
+	return nil
 }
 
 type batchIDOutput struct {
@@ -1046,7 +1318,7 @@ func (s *Service) deleteMessageBatch(c *core.Ctx, in *struct {
 	for i, e := range in.Entries {
 		ids[i] = e.Id
 	}
-	if err := checkBatch(len(in.Entries), ids); err != nil {
+	if err := checkBatch(len(in.Entries), ids, "DeleteMessageBatch"); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -1058,8 +1330,8 @@ func (s *Service) deleteMessageBatch(c *core.Ctx, in *struct {
 	out := &batchIDOutput{Successful: []struct{ Id string }{}, Failed: []batchError{}}
 	for _, e := range in.Entries {
 		if err := q.deleteReceipt(s.j, e.ReceiptHandle); err != nil {
-			ae := core.AsError(err)
-			out.Failed = append(out.Failed, batchError{e.Id, ae.Code, ae.Msg, true})
+			err = shortHandleErr(s.handleErr(err, e.ReceiptHandle))
+			out.Failed = append(out.Failed, entryError(e.Id, err))
 			continue
 		}
 		out.Successful = append(out.Successful, struct{ Id string }{e.Id})
@@ -1068,20 +1340,29 @@ func (s *Service) deleteMessageBatch(c *core.Ctx, in *struct {
 }
 
 func (q *Queue) changeVisibility(j *core.Journal, receipt string, secs int) error {
-	for _, m := range q.Messages {
-		if m.Receipt == receipt && receipt != "" {
-			if !m.VisibleAt.After(time.Now()) {
-				return core.Errorf(400, "MessageNotInflight", "The message referred to isn't in flight.")
-			}
-			m.VisibleAt = time.Now().Add(time.Duration(secs) * time.Second)
-			j.Put(q.mkey(m), m)
-			if secs == 0 {
-				q.signal()
-			}
-			return nil
-		}
+	if secs < 0 || secs > 43200 {
+		return core.Errorf(400, "InvalidParameterValueException", "Value %d for parameter VisibilityTimeout is invalid. Reason: VisibilityTimeout must be an integer between 0 and 43200.", secs)
 	}
-	return core.Errorf(400, "ReceiptHandleIsInvalid", "The input receipt handle \"%s\" is not a valid receipt handle.", receipt)
+	m, stale, err := q.findReceipt(receipt)
+	if err != nil {
+		return err
+	}
+	if m == nil || m.Receives == 0 {
+		return core.Errorf(400, "InvalidParameterValueException", "Value %s for parameter ReceiptHandle is invalid. Reason: Message does not exist or is not available for visibility timeout change.", receipt)
+	}
+	if stale && q.fifo() {
+		return expiredHandle(receipt)
+	}
+	now := time.Now()
+	if !m.ReceivedAt.IsZero() && now.Add(time.Duration(secs)*time.Second).After(m.ReceivedAt.Add(43200*time.Second)) {
+		return core.Errorf(400, "InvalidParameterValueException", "Value %d for parameter VisibilityTimeout is invalid. Reason: Total VisibilityTimeout for the message is beyond the limit [43200 seconds].", secs)
+	}
+	m.VisibleAt = now.Add(time.Duration(secs) * time.Second)
+	j.Put(q.mkey(m), m)
+	if secs == 0 {
+		q.signal()
+	}
+	return nil
 }
 
 func (s *Service) changeVisibility(c *core.Ctx, in *struct {
@@ -1095,7 +1376,7 @@ func (s *Service) changeVisibility(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
-	return nil, q.changeVisibility(s.j, in.ReceiptHandle, in.VisibilityTimeout)
+	return nil, s.handleErr(q.changeVisibility(s.j, in.ReceiptHandle, in.VisibilityTimeout), in.ReceiptHandle)
 }
 
 func (s *Service) changeVisibilityBatch(c *core.Ctx, in *struct {
@@ -1110,7 +1391,7 @@ func (s *Service) changeVisibilityBatch(c *core.Ctx, in *struct {
 	for i, e := range in.Entries {
 		ids[i] = e.Id
 	}
-	if err := checkBatch(len(in.Entries), ids); err != nil {
+	if err := checkBatch(len(in.Entries), ids, "ChangeMessageVisibilityBatch"); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -1125,8 +1406,8 @@ func (s *Service) changeVisibilityBatch(c *core.Ctx, in *struct {
 	}{Successful: []struct{ Id string }{}, Failed: []batchError{}}
 	for _, e := range in.Entries {
 		if err := q.changeVisibility(s.j, e.ReceiptHandle, e.VisibilityTimeout); err != nil {
-			ae := core.AsError(err)
-			out.Failed = append(out.Failed, batchError{e.Id, ae.Code, ae.Msg, true})
+			err = shortHandleErr(s.handleErr(err, e.ReceiptHandle))
+			out.Failed = append(out.Failed, entryError(e.Id, err))
 			continue
 		}
 		out.Successful = append(out.Successful, struct{ Id string }{e.Id})
@@ -1144,6 +1425,12 @@ func (s *Service) tagQueue(c *core.Ctx, in *struct {
 	defer s.mu.Unlock()
 	q, err := s.queue(c, in.QueueUrl)
 	if err != nil {
+		return nil, err
+	}
+	if len(in.Tags) == 0 {
+		return nil, core.Errorf(400, "MissingParameter", "The request must contain the parameter Tags.")
+	}
+	if err := checkTags(q, in.Tags); err != nil {
 		return nil, err
 	}
 	if q.Tags == nil {
@@ -1166,6 +1453,14 @@ func (s *Service) untagQueue(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	if len(in.TagKeys) == 0 {
+		return nil, core.Errorf(400, "MissingParameter", "The request must contain the parameter TagKeys.")
+	}
+	for _, k := range in.TagKeys {
+		if err := checkTagKey(k); err != nil {
+			return nil, err
+		}
+	}
 	for _, k := range in.TagKeys {
 		delete(q.Tags, k)
 	}
@@ -1185,72 +1480,40 @@ func (s *Service) listQueueTags(c *core.Ctx, in *queueURLInput) (any, error) {
 	}{maps.Clone(q.Tags)}, nil
 }
 
-func (s *Service) listDLQSources(c *core.Ctx, in *queueURLInput) (any, error) {
+func (s *Service) listDLQSources(c *core.Ctx, in *struct {
+	QueueUrl   string
+	MaxResults *int
+	NextToken  string
+}) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	dlq, err := s.queue(c, in.QueueUrl)
 	if err != nil {
 		return nil, err
 	}
-	out := &struct {
-		QueueUrls []string `json:"queueUrls" query:"QueueUrl,flat"`
-	}{QueueUrls: []string{}}
+	var urls []string
 	for _, q := range s.st.Queues {
 		var rp redrivePolicy
 		if json.Unmarshal([]byte(q.Attrs["RedrivePolicy"]), &rp) == nil && rp.Target == dlq.arn() {
-			out.QueueUrls = append(out.QueueUrls, q.url(c.Host))
+			urls = append(urls, q.url(c.Host))
 		}
 	}
-	sort.Strings(out.QueueUrls)
-	return out, nil
-}
-
-// startMoveTask redrives a DLQ synchronously (to the original source queue by default).
-func (s *Service) startMoveTask(c *core.Ctx, in *struct {
-	SourceArn      string
-	DestinationArn string
-}) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	src := s.byARN(in.SourceArn)
-	if src == nil {
-		return nil, core.Errorf(400, "ResourceNotFoundException", "The resource that you specified for the SourceArn parameter doesn't exist.")
+	sort.Strings(urls)
+	p, next, err := page(urls, in.MaxResults, in.NextToken)
+	if err != nil {
+		return nil, err
 	}
-	moved := 0
-	var kept []*Message
-	for _, m := range src.Messages {
-		dest := in.DestinationArn
-		if dest == "" {
-			dest = m.Source
-		}
-		if dq := s.byARN(dest); dq != nil {
-			m.Receives, m.VisibleAt, m.Receipt = 0, time.Now(), ""
-			dq.Messages = append(dq.Messages, m)
-			s.j.Delete(src.mkey(m))
-			s.j.Put(dq.mkey(m), m)
-			dq.signal()
-			moved++
-			continue
-		}
-		kept = append(kept, m)
-	}
-	src.Messages = kept
-	return map[string]string{"TaskHandle": core.NewID()}, nil
-}
-
-func (s *Service) listMoveTasks(c *core.Ctx, in *struct{ SourceArn string }) (any, error) {
-	return map[string]any{"Results": []any{}}, nil
-}
-
-func (s *Service) cancelMoveTask(c *core.Ctx, in *struct{ TaskHandle string }) (any, error) {
-	return nil, core.Errorf(400, "ResourceNotFoundException", "Task does not exist or has already completed.")
+	return &struct {
+		QueueUrls []string `json:"queueUrls" query:"QueueUrl,flat"`
+		NextToken string   `json:",omitempty"`
+	}{p, next}, nil
 }
 
 // policy returns the queue policy and its statements; an unset policy is empty.
 func (q *Queue) policy() (map[string]any, []any) {
 	var p map[string]any
 	if json.Unmarshal([]byte(q.Attrs["Policy"]), &p) != nil || p == nil {
-		p = map[string]any{"Version": "2012-10-17", "Id": q.arn() + "/SQSDefaultPolicy"}
+		p = map[string]any{"Version": "2008-10-17", "Id": q.arn() + "/SQSDefaultPolicy"}
 	}
 	stmts, _ := p["Statement"].([]any)
 	return p, stmts
@@ -1284,7 +1547,7 @@ func (s *Service) addPermission(c *core.Ctx, in *struct {
 		return nil, err
 	}
 	if in.Label == "" || len(in.AWSAccountIds) == 0 || len(in.Actions) == 0 {
-		return nil, core.Errorf(400, "MissingParameter", "The request must contain the parameters Label, AWSAccountId and ActionName.")
+		return nil, core.Errorf(400, "MissingRequiredParameterException", "The request must contain the parameters Label, AWSAccountId and ActionName.")
 	}
 	p, stmts := q.policy()
 	if hasLabel(stmts, in.Label) {
@@ -1295,13 +1558,34 @@ func (s *Service) addPermission(c *core.Ctx, in *struct {
 		who = append(who, core.GlobalARN("iam", q.Region, a, "root"))
 	}
 	for _, a := range in.Actions {
+		if !permActions[a] {
+			return nil, invalidParam("Value SQS:%s for parameter ActionName is invalid. Reason: Please refer to the appropriate WSDL for a list of valid actions.", a)
+		}
 		what = append(what, "SQS:"+a)
 	}
-	q.setPolicy(p, append(stmts, map[string]any{"Sid": in.Label, "Effect": "Allow", "Principal": map[string]any{"AWS": who}, "Action": what, "Resource": q.arn()}))
+	if len(what) > 7 {
+		return nil, core.Errorf(403, "OverLimit", "%d Actions were found, maximum allowed is 7. ", len(what))
+	}
+	if len(stmts) >= 20 {
+		return nil, core.Errorf(403, "OverLimit", "%d Statements were found, maximum allowed is 20. ", len(stmts)+1)
+	}
+	var principal, action any = who, what // one value reads back as a plain string
+	if len(who) == 1 {
+		principal = who[0]
+	}
+	if len(what) == 1 {
+		action = what[0]
+	}
+	q.setPolicy(p, append(stmts, map[string]any{"Sid": in.Label, "Effect": "Allow", "Principal": map[string]any{"AWS": principal}, "Action": action, "Resource": q.arn()}))
 	q.Modified = time.Now().UTC()
 	s.journal(q)
 	return nil, nil
 }
+
+var permActions = map[string]bool{"*": true, "SendMessage": true, "ReceiveMessage": true, "DeleteMessage": true, "ChangeMessageVisibility": true,
+	"GetQueueAttributes": true, "GetQueueUrl": true, "ListDeadLetterSourceQueues": true, "PurgeQueue": true, "DeleteQueue": true,
+	"SetQueueAttributes": true, "TagQueue": true, "UntagQueue": true, "ListQueueTags": true, "ListQueues": true, "CreateQueue": true,
+	"AddPermission": true, "RemovePermission": true, "StartMessageMoveTask": true, "CancelMessageMoveTask": true, "ListMessageMoveTasks": true}
 
 func (s *Service) removePermission(c *core.Ctx, in *struct{ QueueUrl, Label string }) (any, error) {
 	s.mu.Lock()
@@ -1312,7 +1596,7 @@ func (s *Service) removePermission(c *core.Ctx, in *struct{ QueueUrl, Label stri
 	}
 	p, stmts := q.policy()
 	if !hasLabel(stmts, in.Label) {
-		return nil, core.Errorf(400, "InvalidParameterValueException", "Value %s for parameter Label is invalid. Reason: can't find label.", in.Label)
+		return nil, core.Errorf(400, "InvalidParameterValueException", "Value %s for parameter Label is invalid. Reason: can't find label on existing policy.", in.Label)
 	}
 	q.setPolicy(p, slices.DeleteFunc(stmts, func(st any) bool { m, _ := st.(map[string]any); return m["Sid"] == in.Label }))
 	q.Modified = time.Now().UTC()
@@ -1458,12 +1742,12 @@ func (s *Service) Send(account, region, name, body, groupID string) error {
 	if q == nil {
 		return errNoQueue()
 	}
-	in := &sendInput{MessageBody: body, MessageGroupId: groupID}
+	in := &sendInput{MessageBody: body, MessageGroupId: str(groupID)}
 	if q.fifo() {
-		if in.MessageGroupId == "" {
-			in.MessageGroupId = "console"
+		if in.group() == "" {
+			in.MessageGroupId = str("console")
 		}
-		in.MessageDeduplicationId = core.NewID()
+		in.MessageDeduplicationId = str(core.NewID())
 	}
 	_, err := s.send(q, in)
 	return err
@@ -1550,4 +1834,62 @@ func (s *Service) ResourcePolicy(arn string) (doc string, exists bool) {
 		return "", false
 	}
 	return q.Attrs["Policy"], true
+}
+
+// attempt is the batch a FIFO ReceiveMessage returned under a ReceiveRequestAttemptId.
+type attempt struct {
+	At   time.Time
+	Msgs []outMessage
+	Recv map[string]int       // message id → its receive count then
+	Vis  map[string]time.Time // message id → when it turns visible; a visibility change moves it
+}
+
+func (s *Service) remember(q *Queue, id string, msgs []outMessage) {
+	if q.attempts == nil {
+		q.attempts = map[string]attempt{}
+	}
+	a := attempt{At: time.Now(), Msgs: msgs, Recv: map[string]int{}, Vis: map[string]time.Time{}}
+	for _, m := range q.Messages {
+		for _, o := range msgs {
+			if o.MessageId == m.ID {
+				a.Recv[m.ID], a.Vis[m.ID] = m.Receives, m.VisibleAt
+			}
+		}
+	}
+	q.attempts[id] = a
+}
+
+// replay answers a FIFO retry under the same ReceiveRequestAttemptId within 5 minutes with the same batch, as
+// long as none of its messages has changed since; the visibility timeout starts again. A retry after a message
+// was deleted or had its visibility changed is refused, and hands out nothing.
+func (s *Service) replay(q *Queue, in *receiveInput) ([]outMessage, error) {
+	a, ok := q.attempts[in.ReceiveRequestAttemptId]
+	if !ok || time.Since(a.At) > 5*time.Minute {
+		return nil, nil
+	}
+	now := time.Now().UTC()
+	vis := q.seconds("VisibilityTimeout")
+	if in.VisibilityTimeout != nil {
+		vis = time.Duration(*in.VisibilityTimeout) * time.Second
+	}
+	var live []*Message
+	for _, o := range a.Msgs {
+		found := false
+		for _, m := range q.Messages {
+			if m.ID == o.MessageId && m.Receives == a.Recv[m.ID] && m.Receipt == o.ReceiptHandle && m.VisibleAt.Equal(a.Vis[m.ID]) {
+				live, found = append(live, m), true
+			}
+		}
+		if !found {
+			id := in.ReceiveRequestAttemptId
+			delete(q.attempts, id)
+			return nil, invalidParam("Value %s for parameter ReceiveRequestAttemptId is invalid. Reason: The receiveRequestAttemptId is not valid anymore since the receive call is not retryable.", id)
+		}
+	}
+	for _, m := range live {
+		m.VisibleAt = now.Add(vis)
+		a.Vis[m.ID] = m.VisibleAt
+		s.j.Put(q.mkey(m), m)
+	}
+	return a.Msgs, nil
 }

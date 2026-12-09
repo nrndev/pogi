@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nrndev/pogi/internal/core"
 )
@@ -34,20 +35,36 @@ type Service struct {
 }
 
 type state struct {
-	Params   map[string]*Param       `json:"params"`             // account/region/name
-	Docs     map[string]*Document    `json:"docs,omitempty"`     // account/region/name
-	Assocs   map[string]*Association `json:"assocs,omitempty"`   // account/region/id
-	Commands map[string]*Command     `json:"commands,omitempty"` // account/region/id
-	Settings map[string]*setting     `json:"settings,omitempty"` // account/region/id
+	Params       map[string]*Param              `json:"params"`               // account/region/name
+	Docs         map[string]*Document           `json:"docs,omitempty"`       // account/region/name
+	Assocs       map[string]*Association        `json:"assocs,omitempty"`     // account/region/id
+	Commands     map[string]*Command            `json:"commands,omitempty"`   // account/region/id
+	Settings     map[string]*setting            `json:"settings,omitempty"`   // account/region/id
+	Windows      map[string]*Window             `json:"windows,omitempty"`    // account/region/id
+	Executions   map[string]*Execution          `json:"executions,omitempty"` // account/region/id
+	Previews     map[string]*Preview            `json:"previews,omitempty"`   // account/region/id
+	OpsItems     map[string]*OpsItem            `json:"opsItems,omitempty"`   // account/region/id
+	InvTypes     map[string]*invType            `json:"invTypes,omitempty"`
+	Inventory    map[string]map[string]*invItem `json:"inventory,omitempty"`
+	InvDeletions map[string]*invDeletion        `json:"invDeletions,omitempty"`
+	Compliance   map[string]*compSet            `json:"compliance,omitempty"`
+	Syncs        map[string]*dataSync           `json:"syncs,omitempty"`
+	Connectors   map[string]*connector          `json:"connectors,omitempty"`
+	PatchBL      map[string]*patchBaseline      `json:"patchBaselines,omitempty"`
+	PatchReg     map[string]string              `json:"patchReg,omitempty"` // account/region/group NUL os -> baseline id
+	PatchDef     map[string]string              `json:"patchDef,omitempty"` // account/region/os -> baseline id
+	Activations  map[string]*activation         `json:"activations,omitempty"`
+	OpsMeta      map[string]*OpsMeta            `json:"opsMeta,omitempty"` // account/region/resource id
 }
 
 // Param is a parameter with its versions, oldest first.
 type Param struct {
-	Name     string            `json:"name"`
-	Account  string            `json:"account"`
-	Region   string            `json:"region"`
-	Tags     map[string]string `json:"tags,omitempty"`
-	Versions []*Version        `json:"versions"`
+	Name        string            `json:"name"`
+	Account     string            `json:"account"`
+	Region      string            `json:"region"`
+	Tags        map[string]string `json:"tags,omitempty"`
+	Versions    []*Version        `json:"versions"`
+	ResPolicies []*resPolicy      `json:"resPolicies,omitempty"`
 }
 
 // Version is one value of a parameter.
@@ -89,29 +106,142 @@ func New(hub *core.Hub) *Service {
 		"RemoveTagsFromResource":  core.H(s.removeTagsFromResource),
 		"ListTagsForResource":     core.H(s.listTagsForResource),
 
-		"CreateDocument":               core.H(s.createDocument),
-		"UpdateDocument":               core.H(s.updateDocument),
-		"UpdateDocumentDefaultVersion": core.H(s.updateDocumentDefaultVersion),
-		"DescribeDocument":             core.H(s.describeDocument),
-		"GetDocument":                  core.H(s.getDocument),
-		"ListDocuments":                core.H(s.listDocuments),
-		"ListDocumentVersions":         core.H(s.listDocumentVersions),
-		"DeleteDocument":               core.H(s.deleteDocument),
-		"DescribeDocumentPermission":   core.H(s.describeDocumentPermission),
-		"ModifyDocumentPermission":     core.H(s.modifyDocumentPermission),
-		"CreateAssociation":            core.H(s.createAssociation),
-		"DescribeAssociation":          core.H(s.describeAssociation),
-		"ListAssociations":             core.H(s.listAssociations),
-		"UpdateAssociation":            core.H(s.updateAssociation),
-		"DeleteAssociation":            core.H(s.deleteAssociation),
-		"SendCommand":                  core.H(s.sendCommand),
-		"ListCommands":                 core.H(s.listCommands),
-		"ListCommandInvocations":       core.H(s.listCommandInvocations),
-		"GetCommandInvocation":         core.H(s.getCommandInvocation),
-		"CancelCommand":                core.H(s.cancelCommand),
-		"GetServiceSetting":            core.H(s.getServiceSetting),
-		"UpdateServiceSetting":         core.H(s.updateServiceSetting),
-		"ResetServiceSetting":          core.H(s.resetServiceSetting),
+		"CreateDocument":                                    core.H(s.createDocument),
+		"UpdateDocument":                                    core.H(s.updateDocument),
+		"UpdateDocumentDefaultVersion":                      core.H(s.updateDocumentDefaultVersion),
+		"DescribeDocument":                                  core.H(s.describeDocument),
+		"GetDocument":                                       core.H(s.getDocument),
+		"ListDocuments":                                     core.H(s.listDocuments),
+		"ListDocumentVersions":                              core.H(s.listDocumentVersions),
+		"DeleteDocument":                                    core.H(s.deleteDocument),
+		"DescribeDocumentPermission":                        core.H(s.describeDocumentPermission),
+		"ModifyDocumentPermission":                          core.H(s.modifyDocumentPermission),
+		"CreateAssociation":                                 core.H(s.createAssociation),
+		"DescribeAssociation":                               core.H(s.describeAssociation),
+		"ListAssociations":                                  core.H(s.listAssociations),
+		"UpdateAssociation":                                 core.H(s.updateAssociation),
+		"DeleteAssociation":                                 core.H(s.deleteAssociation),
+		"DescribeInstanceInformation":                       core.H(s.describeInstanceInformation),
+		"SendCommand":                                       core.H(s.sendCommand),
+		"ListCommands":                                      core.H(s.listCommands),
+		"ListCommandInvocations":                            core.H(s.listCommandInvocations),
+		"GetCommandInvocation":                              core.H(s.getCommandInvocation),
+		"CancelCommand":                                     core.H(s.cancelCommand),
+		"CreateMaintenanceWindow":                           core.H(s.createMaintenanceWindow),
+		"GetMaintenanceWindow":                              core.H(s.getMaintenanceWindow),
+		"UpdateMaintenanceWindow":                           core.H(s.updateMaintenanceWindow),
+		"DeleteMaintenanceWindow":                           core.H(s.deleteMaintenanceWindow),
+		"DescribeMaintenanceWindows":                        core.H(s.describeMaintenanceWindows),
+		"DescribeMaintenanceWindowsForTarget":               core.H(s.describeMaintenanceWindowsForTarget),
+		"DescribeMaintenanceWindowSchedule":                 core.H(s.describeMaintenanceWindowSchedule),
+		"RegisterTargetWithMaintenanceWindow":               core.H(s.registerTargetWithMaintenanceWindow),
+		"DescribeMaintenanceWindowTargets":                  core.H(s.describeMaintenanceWindowTargets),
+		"UpdateMaintenanceWindowTarget":                     core.H(s.updateMaintenanceWindowTarget),
+		"DeregisterTargetFromMaintenanceWindow":             core.H(s.deregisterTargetFromMaintenanceWindow),
+		"RegisterTaskWithMaintenanceWindow":                 core.H(s.registerTaskWithMaintenanceWindow),
+		"DescribeMaintenanceWindowTasks":                    core.H(s.describeMaintenanceWindowTasks),
+		"GetMaintenanceWindowTask":                          core.H(s.getMaintenanceWindowTask),
+		"UpdateMaintenanceWindowTask":                       core.H(s.updateMaintenanceWindowTask),
+		"DeregisterTaskFromMaintenanceWindow":               core.H(s.deregisterTaskFromMaintenanceWindow),
+		"DescribeMaintenanceWindowExecutions":               core.H(s.describeWindowExecutions),
+		"DescribeMaintenanceWindowExecutionTasks":           core.H(s.describeExecutionTasks),
+		"DescribeMaintenanceWindowExecutionTaskInvocations": core.H(s.describeExecutionTaskInvocations),
+		"GetMaintenanceWindowExecution":                     core.H(noWindowRecord),
+		"CancelMaintenanceWindowExecution":                  core.H(noWindowRecord),
+		"GetMaintenanceWindowExecutionTask":                 core.H(noWindowRecord),
+		"GetMaintenanceWindowExecutionTaskInvocation":       core.H(noWindowRecord),
+		"CreateOpsItem":                                     core.H(s.createOpsItem),
+		"GetOpsItem":                                        core.H(s.getOpsItem),
+		"UpdateOpsItem":                                     core.H(s.updateOpsItem),
+		"DeleteOpsItem":                                     core.H(s.deleteOpsItem),
+		"DescribeOpsItems":                                  core.H(s.describeOpsItems),
+		"ListOpsItemEvents":                                 core.H(s.listOpsItemEvents),
+		"AssociateOpsItemRelatedItem":                       core.H(s.associateOpsItemRelatedItem),
+		"DisassociateOpsItemRelatedItem":                    core.H(s.disassociateOpsItemRelatedItem),
+		"ListOpsItemRelatedItems":                           core.H(s.listOpsItemRelatedItems),
+		"CreateOpsMetadata":                                 core.H(s.createOpsMetadata),
+		"GetOpsMetadata":                                    core.H(s.getOpsMetadata),
+		"UpdateOpsMetadata":                                 core.H(s.updateOpsMetadata),
+		"DeleteOpsMetadata":                                 core.H(s.deleteOpsMetadata),
+		"ListOpsMetadata":                                   core.H(s.listOpsMetadata),
+		"StartAutomationExecution":                          core.H(s.startAutomationExecution),
+		"GetAutomationExecution":                            core.H(s.getAutomationExecution),
+		"DescribeAutomationExecutions":                      core.H(s.describeAutomationExecutions),
+		"DescribeAutomationStepExecutions":                  core.H(s.describeAutomationStepExecutions),
+		"StopAutomationExecution":                           core.H(s.stopAutomationExecution),
+		"SendAutomationSignal":                              core.H(s.sendAutomationSignal),
+		"StartExecutionPreview":                             core.H(s.startExecutionPreview),
+		"GetExecutionPreview":                               core.H(s.getExecutionPreview),
+		"GetInventory":                                      core.H(s.getInventory),
+		"GetInventorySchema":                                core.H(s.getInventorySchema),
+		"PutInventory":                                      core.H(s.putInventory),
+		"ListInventoryEntries":                              core.H(s.listInventoryEntries),
+		"DeleteInventory":                                   core.H(s.deleteInventory),
+		"DescribeInventoryDeletions":                        core.H(s.describeInventoryDeletions),
+		"PutComplianceItems":                                core.H(s.putComplianceItems),
+		"ListComplianceItems":                               core.H(s.listComplianceItems),
+		"ListComplianceSummaries":                           core.H(s.listComplianceSummaries),
+		"ListResourceComplianceSummaries":                   core.H(s.listResourceComplianceSummaries),
+		"PutResourcePolicy":                                 core.H(s.putResourcePolicy),
+		"GetResourcePolicies":                               core.H(s.getResourcePolicies),
+		"DeleteResourcePolicy":                              core.H(s.deleteResourcePolicy),
+		"CreateResourceDataSync":                            core.H(s.createResourceDataSync),
+		"UpdateResourceDataSync":                            core.H(s.updateResourceDataSync),
+		"DeleteResourceDataSync":                            core.H(s.deleteResourceDataSync),
+		"ListResourceDataSync":                              core.H(s.listResourceDataSync),
+		"GetOpsSummary":                                     core.H(s.getOpsSummary),
+		"ListNodes":                                         core.H(s.listNodes),
+		"ListNodesSummary":                                  core.H(s.listNodesSummary),
+		"CreateCloudConnector":                              core.H(s.createCloudConnector),
+		"GetCloudConnector":                                 core.H(s.getCloudConnector),
+		"UpdateCloudConnector":                              core.H(s.updateCloudConnector),
+		"DeleteCloudConnector":                              core.H(s.deleteCloudConnector),
+		"ValidateCloudConnector":                            core.H(s.validateCloudConnector),
+		"ListCloudConnectors":                               core.H(s.listCloudConnectors),
+		"StartAccessRequest":                                core.H(s.startAccessRequest),
+		"GetAccessToken":                                    core.H(s.getAccessToken),
+		"DescribeAssociationExecutions":                     core.H(s.describeAssociationExecutions),
+		"DescribeAssociationExecutionTargets":               core.H(s.describeAssociationExecutionTargets),
+		"ListAssociationVersions":                           core.H(s.listAssociationVersions),
+		"StartAssociationsOnce":                             core.H(s.startAssociationsOnce),
+		"CreateAssociationBatch":                            core.H(s.createAssociationBatch),
+		"DescribeEffectiveInstanceAssociations":             core.H(s.describeEffectiveInstanceAssociations),
+		"DescribeInstanceAssociationsStatus":                core.H(s.describeInstanceAssociationsStatus),
+		"UpdateAssociationStatus":                           core.H(s.updateAssociationStatus),
+		"CreatePatchBaseline":                               core.H(s.createPatchBaseline),
+		"GetPatchBaseline":                                  core.H(s.getPatchBaseline),
+		"UpdatePatchBaseline":                               core.H(s.updatePatchBaseline),
+		"DeletePatchBaseline":                               core.H(s.deletePatchBaseline),
+		"DescribePatchBaselines":                            core.H(s.describePatchBaselines),
+		"GetDefaultPatchBaseline":                           core.H(s.getDefaultPatchBaseline),
+		"RegisterDefaultPatchBaseline":                      core.H(s.registerDefaultPatchBaseline),
+		"RegisterPatchBaselineForPatchGroup":                core.H(s.registerPatchBaselineForPatchGroup),
+		"DeregisterPatchBaselineForPatchGroup":              core.H(s.deregisterPatchBaselineForPatchGroup),
+		"GetPatchBaselineForPatchGroup":                     core.H(s.getPatchBaselineForPatchGroup),
+		"DescribePatchGroups":                               core.H(s.describePatchGroups),
+		"DescribePatchGroupState":                           core.H(s.describePatchGroupState),
+		"DescribeEffectivePatchesForPatchBaseline":          core.H(s.describeEffectivePatchesForPatchBaseline),
+		"DescribeInstancePatchStatesForPatchGroup":          core.H(s.noInstancePatchStates),
+		"DescribeInstancePatchStates":                       core.H(s.noInstancePatchStates),
+		"DescribeInstancePatches":                           core.H(s.describeInstancePatches),
+		"DescribeAvailablePatches":                          core.H(s.describeAvailablePatches),
+		"GetDeployablePatchSnapshotForInstance":             core.H(s.getDeployablePatchSnapshotForInstance),
+		"DescribePatchProperties":                           core.H(s.describePatchProperties),
+		"StartSession":                                      core.H(s.startSession),
+		"GetConnectionStatus":                               core.H(s.getConnectionStatus),
+		"DescribeSessions":                                  core.H(s.describeSessions),
+		"ResumeSession":                                     core.H(s.noSession),
+		"TerminateSession":                                  core.H(s.noSession),
+		"CreateActivation":                                  core.H(s.createActivation),
+		"DeleteActivation":                                  core.H(s.deleteActivation),
+		"DescribeActivations":                               core.H(s.describeActivations),
+		"DeregisterManagedInstance":                         core.H(s.noManagedInstance),
+		"UpdateManagedInstanceRole":                         core.H(s.noManagedInstance),
+		"GetCalendarState":                                  core.H(s.getCalendarState),
+		"DescribeInstanceProperties":                        core.H(s.describeInstanceProperties),
+		"GetServiceSetting":                                 core.H(s.getServiceSetting),
+		"UpdateServiceSetting":                              core.H(s.updateServiceSetting),
+		"ResetServiceSetting":                               core.H(s.resetServiceSetting),
 	}}
 	return s
 }
@@ -130,7 +260,7 @@ func (s *Service) Reset() {
 
 func newState() state {
 	return state{Params: map[string]*Param{}, Docs: map[string]*Document{}, Assocs: map[string]*Association{},
-		Commands: map[string]*Command{}, Settings: map[string]*setting{}}
+		Commands: map[string]*Command{}, Settings: map[string]*setting{}, Windows: map[string]*Window{}, OpsItems: map[string]*OpsItem{}, Executions: map[string]*Execution{}, Previews: map[string]*Preview{}, OpsMeta: map[string]*OpsMeta{}, Activations: map[string]*activation{}, PatchBL: map[string]*patchBaseline{}, PatchReg: map[string]string{}, PatchDef: map[string]string{}, Connectors: map[string]*connector{}, Syncs: map[string]*dataSync{}, Compliance: map[string]*compSet{}, InvTypes: map[string]*invType{}, Inventory: map[string]map[string]*invItem{}, InvDeletions: map[string]*invDeletion{}}
 }
 
 // Close stops the commands that are still running.
@@ -152,6 +282,13 @@ func (s *Service) Load(b []byte) error {
 	}
 	for _, c := range st.Commands { // a command that was running when pogi stopped will never finish
 		c.abandon()
+	}
+	for _, e := range st.Executions { // a run that was going when pogi stopped will never end
+		if !e.terminal() {
+			e.cancelSteps()
+			e.finish("Failed", "pogi stopped while the automation was running")
+		}
+		e.cancel = func() {}
 	}
 	s.mu.Lock()
 	s.st = st
@@ -197,9 +334,8 @@ func publicParam(name, region string) *Param {
 
 func key(account, region, name string) string { return account + "/" + region + "/" + name }
 
-func errNotFound(name string) error {
-	return core.Errorf(400, "ParameterNotFound", "Parameter %s not found.", name)
-}
+// errNotFound is AWS's answer for a parameter that does not exist: no message at all.
+func errNotFound(string) error { return core.Errorf(400, "ParameterNotFound", "") }
 
 func validation(format string, a ...any) error {
 	return core.Errorf(400, "ValidationException", format, a...)
@@ -272,11 +408,19 @@ func (s *Service) get(c *core.Ctx, ref string) (*Param, *Version, string, error)
 			if _, err := strconv.Atoi(sel); err == nil {
 				return nil, nil, "", core.Errorf(400, "ParameterVersionNotFound", "Systems Manager could not find version %s of %s. Verify the version and try again.", sel, name)
 			}
-			return nil, nil, "", errNotFound(name + ":" + sel)
+			return nil, nil, "", core.Errorf(400, "ParameterVersionNotFound", "Systems Manager could not find a version of %s that has the specified label, %s. Verify the parameter label and try again.", strings.TrimPrefix(name, "/"), sel)
 		}
 		sel = ":" + sel
 	}
 	return p, v, sel, nil
+}
+
+// advancedMissing reports that the parameter does not exist as an advanced one.
+func (s *Service) advancedMissing(c *core.Ctx, name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.st.Params[key(c.Account, c.Region, name)]
+	return p == nil || p.Versions[len(p.Versions)-1].Tier != "Advanced"
 }
 
 // owned finds one of the caller's own (not public) parameters. Lock held.
@@ -330,7 +474,7 @@ func (p *Param) out(v *Version, sel string, decrypt bool) paramOut {
 // meta is ParameterMetadata, and ParameterHistory once Value and Labels are set.
 type meta struct {
 	Name             string
-	ARN              string
+	ARN              string `json:",omitempty"`
 	Type             string
 	KeyId            string `json:",omitempty"`
 	LastModifiedDate core.Time
@@ -341,13 +485,17 @@ type meta struct {
 	Version          int64
 	Labels           []string `json:",omitempty"`
 	Tier             string
-	Policies         []policy `json:",omitempty"`
+	Policies         []policy
 	DataType         string
 }
 
 func (p *Param) meta(v *Version) meta {
-	return meta{Name: p.Name, ARN: p.arn(), Type: v.Type, KeyId: v.KeyID, LastModifiedDate: core.Time(v.Modified), LastModifiedUser: v.User,
-		Description: v.Description, AllowedPattern: v.AllowedPattern, Version: v.Version, Tier: v.Tier, Policies: v.Policies, DataType: v.DataType}
+	name := p.Name // a top-level name shows without its slash
+	if strings.Count(name, "/") == 1 {
+		name = strings.TrimPrefix(name, "/")
+	}
+	return meta{Name: name, ARN: p.arn(), Type: v.Type, KeyId: v.KeyID, LastModifiedDate: core.Time(v.Modified), LastModifiedUser: v.User,
+		Description: v.Description, AllowedPattern: v.AllowedPattern, Version: v.Version, Tier: v.Tier, Policies: append([]policy{}, v.Policies...), DataType: v.DataType}
 }
 
 // ---- put, get, delete ----
@@ -396,10 +544,13 @@ func (s *Service) putParameter(c *core.Ctx, in *struct {
 		return nil, validation("1 validation error detected: Value '%s' at 'type' failed to satisfy constraint: Member must satisfy enum value set: [SecureString, StringList, String]", in.Type)
 	case !slices.Contains([]string{"", "Standard", "Advanced", "Intelligent-Tiering"}, in.Tier):
 		return nil, validation("1 validation error detected: Value '%s' at 'tier' failed to satisfy constraint: Member must satisfy enum value set: [Advanced, Intelligent-Tiering, Standard]", in.Tier)
-	case !slices.Contains([]string{"", "text", "aws:ec2:image", "aws:ssm:integration"}, in.DataType):
+	case !slices.Contains([]string{"", "text", "integer", "aws:ec2:image", "aws:ssm:integration", "url", "json", "jsonc"}, in.DataType):
 		return nil, validation("The following data type is not supported: %s (Data type names are all lowercase.)", in.DataType)
 	case in.KeyId != "" && !keyIDRe.MatchString(in.KeyId):
 		return nil, core.Errorf(400, "InvalidKeyId", "The KeyId %s is not valid.", in.KeyId)
+	}
+	if slices.Contains([]string{"url", "json", "jsonc"}, in.DataType) && (in.Tier == "Standard" || in.Tier == "" && s.advancedMissing(c, in.Name)) {
+		return nil, validation("The %s data type is only supported for advanced parameters.", in.DataType)
 	}
 	var policies []policy
 	if in.Policies != "" {
@@ -412,7 +563,16 @@ func (s *Service) putParameter(c *core.Ctx, in *struct {
 			if err := json.Unmarshal(r, &t); err != nil || t.Type == "" {
 				return nil, core.Errorf(400, "InvalidPolicyTypeException", "Each policy needs a Type.")
 			}
+			if err := checkPolicy(t.Type, r); err != nil {
+				return nil, err
+			}
 			policies = append(policies, policy{string(r), t.Type, "Pending"})
+		}
+		has := func(typ string) bool {
+			return slices.ContainsFunc(policies, func(p policy) bool { return p.PolicyType == typ })
+		}
+		if has("ExpirationNotification") && !has("Expiration") {
+			return nil, core.Errorf(400, "IncompatiblePolicyException", "Expiration notification policies are missing expiration policy")
 		}
 	}
 	s.mu.Lock()
@@ -456,19 +616,22 @@ func (s *Service) putParameter(c *core.Ctx, in *struct {
 	if in.DataType != "" {
 		v.DataType = in.DataType
 	}
+	if v.DataType == "integer" && !intRe.MatchString(v.Value) {
+		return nil, validation("The parameter value is not a valid integer. A value must be an optional minus sign followed by digits, with no leading zeros, no plus sign, no decimal point and no whitespace.")
+	}
 	if in.Tier != "" {
 		v.Tier = in.Tier
 	}
 	if v.Tier == "Intelligent-Tiering" {
-		v.Tier = map[bool]string{true: "Advanced", false: "Standard"}[len(v.Value) > 4096]
+		v.Tier = map[bool]string{true: "Advanced", false: "Standard"}[utf8.RuneCountInString(v.Value) > 4096]
 	}
-	if limit := map[string]int{"Standard": 4096, "Advanced": 8192}[v.Tier]; len(v.Value) > limit {
-		return nil, validation("%s tier parameters support a maximum parameter value of %d characters.", v.Tier, limit)
+	if limit := map[string]int{"Standard": 4096, "Advanced": 8192}[v.Tier]; utf8.RuneCountInString(v.Value) > limit {
+		return nil, validation("%s tier parameters support a maximum parameter value of %d characters.%s", v.Tier, limit, tierHint(v.Tier))
 	}
 	if v.AllowedPattern != "" {
 		re, err := regexp.Compile("^(?:" + v.AllowedPattern + ")$")
 		if err != nil {
-			return nil, core.Errorf(400, "InvalidAllowedPatternException", "The allowed pattern %s is not a valid regular expression.", v.AllowedPattern)
+			return nil, core.Errorf(400, "InvalidAllowedPatternException", "The syntax of the allowedPattern parameter is invalid.")
 		}
 		if !re.MatchString(v.Value) {
 			return nil, core.Errorf(400, "ParameterPatternMismatchException", "Parameter value, cannot be validated against allowedPattern: %s", v.AllowedPattern)
@@ -529,6 +692,12 @@ func (s *Service) getParameters(c *core.Ctx, in *struct {
 }
 
 func (s *Service) deleteParameter(c *core.Ctx, in *struct{ Name string }) (any, error) {
+	if strings.HasPrefix(in.Name, "arn:") {
+		return nil, validation("Parameter ARN is not supported for this operation.")
+	}
+	if _, ok := public[in.Name]; ok {
+		return nil, core.Errorf(400, "AccessDeniedException", "Cannot access/update data for the restricted parameter.")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.owned(c, in.Name); err != nil {
@@ -600,6 +769,53 @@ func checkFilters(filters []stringFilter, keys ...string) error {
 	return nil
 }
 
+var filterKeyRe = regexp.MustCompile(`^(tag:.+|Name|Type|KeyId|Path|Label|Tier|DataType)$`)
+
+// checkPathFilters validates GetParametersByPath filters: key pattern and option length first, as AWS's
+// input check does, then the keys and options this call accepts.
+func checkPathFilters(in []pathFilter) ([]stringFilter, error) {
+	const pat = "tag:.+|Name|Type|KeyId|Path|Label|Tier|DataType"
+	filters := make([]stringFilter, len(in))
+	for i, f := range in {
+		if len(f.Key) > 132 {
+			return nil, validation("1 validation error detected: Value '%s' at 'parameterFilters.%d.member.key' failed to satisfy constraint: Member must have length less than or equal to 132", f.Key, i+1)
+		}
+		if f.Key == "" {
+			return nil, validation("2 validation errors detected: Value '' at 'parameterFilters.%d.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: %s; Value '' at 'parameterFilters.%d.member.key' failed to satisfy constraint: Member must have length greater than or equal to 1", i+1, pat, i+1)
+		}
+		if !filterKeyRe.MatchString(f.Key) {
+			return nil, validation("1 validation error detected: Value '%s' at 'parameterFilters.%d.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: %s", f.Key, i+1, pat)
+		}
+		filters[i] = stringFilter{f.Key, "", f.Values}
+		if f.Option != nil {
+			if n := len(*f.Option); n == 0 || n > 10 {
+				c := map[bool]string{true: "greater than or equal to 1", false: "less than or equal to 10"}[n == 0]
+				return nil, validation("1 validation error detected: Value '%s' at 'parameterFilters.%d.member.option' failed to satisfy constraint: Member must have length %s", *f.Option, i+1, c)
+			}
+			filters[i].Option = *f.Option
+		}
+	}
+	plain := slices.Clone(filters) // this call takes BeginsWith on any key, so checkFilters sees no options
+	for i := range plain {
+		plain[i].Option = ""
+	}
+	if err := checkFilters(plain, "Type", "KeyId", "Label"); err != nil {
+		return nil, err
+	}
+	for _, f := range filters {
+		if f.Option != "" && f.Option != "Equals" && f.Option != "BeginsWith" {
+			return nil, core.Errorf(400, "InvalidFilterOption", "The following filter option is not valid: %s. Valid options include: [BeginsWith, Equals].", f.Option)
+		}
+	}
+	return filters, nil
+}
+
+type pathFilter struct {
+	Key    string
+	Option *string
+	Values []string
+}
+
 // match applies ParameterStringFilters to one version of p.
 func (p *Param) match(v *Version, filters []stringFilter) bool {
 	for _, f := range filters {
@@ -668,19 +884,24 @@ func page(n int, token string, size, def int) (start, end int, next string, err 
 func (s *Service) getParametersByPath(c *core.Ctx, in *struct {
 	Path             string
 	Recursive        bool
-	ParameterFilters []stringFilter
+	ParameterFilters []pathFilter
 	WithDecryption   bool
 	MaxResults       int
 	NextToken        string
 }) (any, error) {
 	if !strings.HasPrefix(in.Path, "/") {
-		return nil, validation(`The parameter doesn't meet the parameter name requirements. The parameter name must begin with a forward slash "/".`)
+		return nil, validation(pathRules)
 	}
-	if err := checkFilters(in.ParameterFilters, "Type", "KeyId", "Label"); err != nil {
+	filters, err := checkPathFilters(in.ParameterFilters)
+	if err != nil {
 		return nil, err
 	}
+	filters = slices.DeleteFunc(filters, func(f stringFilter) bool { return strings.HasPrefix(f.Key, "tag:") }) // AWS ignores tag filters here
+	if ns := strings.Trim(in.Path, "/"); strings.HasPrefix(in.Path, "/aws/") && !slices.ContainsFunc(slices.Collect(maps.Keys(public)), func(n string) bool { return strings.HasPrefix(n, "/"+ns+"/") || n == "/"+ns }) {
+		return nil, core.Errorf(400, "AccessDeniedException", "No access to \"/aws/\" namespace: %s is not a valid namespace", ns)
+	}
 	var labels []string
-	for _, f := range in.ParameterFilters {
+	for _, f := range filters {
 		if f.Key == "Label" {
 			labels = append(labels, f.Values...)
 		}
@@ -702,13 +923,13 @@ func (s *Service) getParametersByPath(c *core.Ctx, in *struct {
 			}
 			v = p.Versions[i]
 		}
-		if p.match(v, in.ParameterFilters) {
+		if p.match(v, filters) {
 			all = append(all, p.out(v, "", in.WithDecryption))
 		}
 	}
 	start, end, next, err := page(len(all), in.NextToken, in.MaxResults, 10)
 	if err != nil {
-		return nil, err
+		return nil, core.Errorf(400, "InvalidNextToken", "The following token is invalid: %s.", in.NextToken)
 	}
 	return &struct {
 		Parameters []paramOut
@@ -753,6 +974,12 @@ func (s *Service) describeParameters(c *core.Ctx, in *struct {
 	}{append([]meta{}, all[start:end]...), next}, nil
 }
 
+// histOut is a history entry: Labels and Policies are always listed, even when empty.
+type histOut struct {
+	meta
+	Labels []string
+}
+
 func (s *Service) getParameterHistory(c *core.Ctx, in *struct {
 	Name           string
 	WithDecryption bool
@@ -767,16 +994,16 @@ func (s *Service) getParameterHistory(c *core.Ctx, in *struct {
 	}
 	start, end, next, err := page(len(p.Versions), in.NextToken, in.MaxResults, 50)
 	if err != nil {
-		return nil, err
+		return nil, core.Errorf(400, "InvalidNextToken", "The following token is invalid: %s.", in.NextToken)
 	}
 	out := struct {
-		Parameters []meta
+		Parameters []histOut
 		NextToken  string `json:",omitempty"`
-	}{Parameters: []meta{}, NextToken: next}
+	}{Parameters: []histOut{}, NextToken: next}
 	for _, v := range p.Versions[start:end] {
 		m := p.meta(v)
-		m.Value, m.Labels = v.value(in.WithDecryption), slices.Clone(v.Labels)
-		out.Parameters = append(out.Parameters, m)
+		m.ARN, m.Value = "", v.value(in.WithDecryption) // history entries carry no ARN
+		out.Parameters = append(out.Parameters, histOut{m, append([]string{}, v.Labels...)})
 	}
 	return &out, nil
 }
@@ -794,7 +1021,7 @@ func validLabel(l string) bool {
 func (s *Service) labeled(c *core.Ctx, name string, n *int64) (*Param, *Version, error) {
 	p, err := s.owned(c, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, core.Errorf(400, "ParameterNotFound", "Parameter %s not found.", name) // the label calls give the name
 	}
 	v := p.Versions[len(p.Versions)-1]
 	if n != nil {
@@ -872,6 +1099,10 @@ func (s *Service) tagged(c *core.Ctx, typ, id string) (*map[string]string, error
 	case "Document":
 		if d := s.st.Docs[key(c.Account, c.Region, id)]; d != nil {
 			return &d.Tags, nil
+		}
+	case "MaintenanceWindow":
+		if w := s.st.Windows[key(c.Account, c.Region, id)]; w != nil {
+			return &w.Tags, nil
 		}
 	case "Association":
 		if a := s.st.Assocs[key(c.Account, c.Region, id)]; a != nil {
@@ -981,6 +1212,36 @@ func (s *Service) Inspect(table, id string) any {
 			out["value"] = v.Value
 		}
 		return out
+	}
+	return nil
+}
+
+const pathRules = `The parameter doesn't meet the parameter name requirements. The parameter name must begin with a forward slash "/". It can't be prefixed with \"aws\" or \"ssm\" (case-insensitive). It must use only letters, numbers, or the following symbols: . (period), - (hyphen), _ (underscore). Special characters are not allowed. All sub-paths, if specified, must use the forward slash symbol "/". Valid example: /get/parameters2-/by1./path0_.`
+
+// tierHint is the upgrade advice AWS adds to the Standard tier size error.
+func tierHint(tier string) string {
+	if tier != "Standard" {
+		return ""
+	}
+	return " To create a larger parameter value, upgrade the parameter to use the advanced-parameter tier. For more information, see https://docs.aws.amazon.com/systems-manager/latest/userguide/parameter-store-advanced-parameters.html"
+}
+
+var intRe = regexp.MustCompile(`^(0|-?[1-9][0-9]*)$`)
+
+// checkPolicy refuses the policy attributes AWS refuses: a bad Expiration timestamp and a notification unit
+// that is not Days or Hours.
+func checkPolicy(typ string, raw json.RawMessage) error {
+	var p struct{ Attributes map[string]string }
+	if json.Unmarshal(raw, &p) != nil {
+		return nil // other shapes are not checked
+	}
+	if ts, ok := p.Attributes["Timestamp"]; ok && typ == "Expiration" {
+		if _, err := time.Parse(time.RFC3339, ts); err != nil {
+			return core.Errorf(400, "InvalidPolicyAttributeException", "Invalid timestamp format: %s.", ts)
+		}
+	}
+	if u, ok := p.Attributes["Unit"]; ok && typ == "NoChangeNotification" && u != "Days" && u != "Hours" {
+		return core.Errorf(400, "InvalidPolicyAttributeException", "Supported time units: DAYS HOURS")
 	}
 	return nil
 }

@@ -107,7 +107,7 @@ func (s *Service) dnsFor(d *docker.Client, account, region, vpcID string) (strin
 	target := net.JoinHostPort(d.HostAddr(), port)
 	err = d.RemoveLeftover(ctx, name) // this VPC's forwarder of an earlier run
 	if err == nil {
-		v.fwd, err = d.Run(ctx, &docker.Container{Name: name, Image: "alpine/socat", Service: "route53", Resource: vpcID + "-dns",
+		v.fwd, err = d.Run(ctx, &docker.Container{Name: name, Image: socatDNS, Service: "route53", Resource: vpcID + "-dns",
 			Entrypoint: []string{"/bin/sh", "-c", "socat udp-listen:53,fork,reuseaddr udp:" + target + " & exec socat tcp-listen:53,fork,reuseaddr tcp:" + target}})
 	}
 	if err == nil {
@@ -566,3 +566,5 @@ func systemResolvers() []string {
 	}
 	return out
 }
+
+var socatDNS = docker.RegisterImage("route53", "alpine/socat")

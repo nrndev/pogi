@@ -199,6 +199,10 @@ func kaDefaults(runtime string) map[string]any {
 var flinkImages = map[string]string{"FLINK-1_20": "1.20.3", "FLINK-1_19": "1.19.3", "FLINK-1_18": "1.18.1", "FLINK-1_15": "1.15.4",
 	"FLINK-1_13": "1.13.6", "FLINK-1_11": "1.11.6"}
 
+const flinkDefault = "1.20.3"
+
+var _ = docker.RegisterImage("kinesisanalyticsv2", "apache/flink:"+flinkDefault)
+
 // flinkSpec is what flinkUp runs: the application's code and settings at the time of StartApplication.
 type flinkSpec struct {
 	app, image, bucket, key string
@@ -227,7 +231,7 @@ func flinkStart(c *Call, r *Resource) error {
 	}
 	props, _ := json.Marshal(orDefault(dig(desc, "EnvironmentPropertyDescriptions", "PropertyGroupDescriptions"), []any{}))
 	slots, _ := dig(desc, "FlinkApplicationConfigurationDescription", "ParallelismConfigurationDescription", "Parallelism").(float64)
-	sp := flinkSpec{app: r.Name, image: "apache/flink:" + cmp.Or(flinkImages[str(r.Data["RuntimeEnvironment"])], "1.20.3"), bucket: bucket, key: key,
+	sp := flinkSpec{app: r.Name, image: "apache/flink:" + cmp.Or(flinkImages[str(r.Data["RuntimeEnvironment"])], flinkDefault), bucket: bucket, key: key,
 		props: props, slots: max(1, int(slots)), s3: s3io.Client{Hub: c.Hub(), Account: c.Account, Region: c.Region}}
 	sp.env, sp.host = c.podEnv(d)
 	appKey := r.skey()

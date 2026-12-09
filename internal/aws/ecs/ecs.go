@@ -34,19 +34,25 @@ type Service struct {
 }
 
 type state struct {
-	Clusters  map[string]*Cluster  `json:"clusters"`  // account/region/name
-	Defs      map[string]*TaskDef  `json:"defs"`      // account/region/family:revision
-	Revisions map[string]int       `json:"revisions"` // account/region/family → last revision
-	Services  map[string]*Svc      `json:"services"`  // account/region/cluster/name
-	Tasks     map[string]*Task     `json:"tasks"`     // account/region/id
-	Providers map[string]*Provider `json:"providers"` // account/region/name
-	Instances map[string]*Instance `json:"instances"` // account/region/id
-	Settings  map[string]string    `json:"settings"`  // account/region/name → value
+	Clusters        map[string]*Cluster  `json:"clusters"`        // account/region/name
+	Defs            map[string]*TaskDef  `json:"defs"`            // account/region/family:revision
+	Revisions       map[string]int       `json:"revisions"`       // account/region/family → last revision
+	Services        map[string]*Svc      `json:"services"`        // account/region/cluster/name
+	Tasks           map[string]*Task     `json:"tasks"`           // account/region/id
+	Providers       map[string]*Provider `json:"providers"`       // account/region/name
+	Instances       map[string]*Instance `json:"instances"`       // account/region/id
+	Settings        map[string]string    `json:"settings"`        // account/region/name → value
+	DaemonDefs      map[string]*DaemonTD `json:"daemonDefs"`      // account/region/family:revision
+	DaemonRevisions map[string]int       `json:"daemonRevisions"` // account/region/family → last revision
+	Daemons         map[string]*Daemon   `json:"daemons"`         // account/region/cluster/name
+	Protect         map[string]time.Time `json:"protect"`         // task ARN → when its protection ends
+	Gone            map[string]*Cluster  `json:"gone"`            // account/region/name → deleted cluster, kept so DescribeClusters shows it INACTIVE
 }
 
 func newState() state {
 	return state{Clusters: map[string]*Cluster{}, Defs: map[string]*TaskDef{}, Revisions: map[string]int{}, Services: map[string]*Svc{},
-		Tasks: map[string]*Task{}, Providers: map[string]*Provider{}, Instances: map[string]*Instance{}, Settings: map[string]string{}}
+		Tasks: map[string]*Task{}, Providers: map[string]*Provider{}, Instances: map[string]*Instance{}, Settings: map[string]string{}, Gone: map[string]*Cluster{}, Protect: map[string]time.Time{},
+		DaemonDefs: map[string]*DaemonTD{}, DaemonRevisions: map[string]int{}, Daemons: map[string]*Daemon{}}
 }
 
 // KV is a name/value pair: settings, statistics, environment variables, attachment details.
@@ -81,9 +87,10 @@ type Cluster struct {
 	Status                            string          `json:"status"`
 	Configuration                     json.RawMessage `json:"configuration,omitempty"`
 	ServiceConnectDefaults            json.RawMessage `json:"serviceConnectDefaults,omitempty"`
-	Settings                          []KV            `json:"settings,omitempty"`
-	Statistics                        []KV            `json:"statistics,omitempty"`
-	Tags                              []Tag           `json:"tags,omitempty"`
+	Settings                          []KV            `json:"settings"`
+	Statistics                        []KV            `json:"statistics"`
+	Attachments                       json.RawMessage `json:"attachments,omitempty"`
+	Tags                              []Tag           `json:"tags"`
 	CapacityProviders                 []string        `json:"capacityProviders"`
 	DefaultCapacityProviderStrategy   []Strategy      `json:"defaultCapacityProviderStrategy"`
 	RegisteredContainerInstancesCount int             `json:"registeredContainerInstancesCount"`
@@ -110,7 +117,8 @@ type Provider struct {
 	Status                   string          `json:"status"`
 	AutoScalingGroupProvider json.RawMessage `json:"autoScalingGroupProvider,omitempty"`
 	UpdateStatus             string          `json:"updateStatus,omitempty"`
-	Tags                     []Tag           `json:"tags,omitempty"`
+	Type                     string          `json:"type,omitempty"`
+	Tags                     []Tag           `json:"tags"`
 }
 
 // Instance is a registered container instance (metadata only: tasks never run on it).
@@ -135,52 +143,81 @@ func New(hub *core.Hub) *Service {
 	s := &Service{hub: hub, st: newState()}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.rpc = &core.RPC{JSONVersion: "1.1", Ops: map[string]core.Handler{
-		"CreateCluster":               core.H(s.createCluster),
-		"DescribeClusters":            core.H(s.describeClusters),
-		"ListClusters":                core.H(s.listClusters),
-		"DeleteCluster":               core.H(s.deleteCluster),
-		"UpdateCluster":               core.H(s.updateCluster),
-		"UpdateClusterSettings":       core.H(s.updateCluster),
-		"PutClusterCapacityProviders": core.H(s.putClusterCapacityProviders),
-		"CreateCapacityProvider":      core.H(s.createCapacityProvider),
-		"DescribeCapacityProviders":   core.H(s.describeCapacityProviders),
-		"DeleteCapacityProvider":      core.H(s.deleteCapacityProvider),
-		"RegisterTaskDefinition":      core.H(s.registerTaskDefinition),
-		"DescribeTaskDefinition":      core.H(s.describeTaskDefinition),
-		"ListTaskDefinitions":         core.H(s.listTaskDefinitions),
-		"ListTaskDefinitionFamilies":  core.H(s.listTaskDefinitionFamilies),
-		"DeregisterTaskDefinition":    core.H(s.deregisterTaskDefinition),
-		"DeleteTaskDefinitions":       core.H(s.deleteTaskDefinitions),
-		"RunTask":                     core.H(s.runTask),
-		"StartTask":                   core.H(s.runTask),
-		"StopTask":                    core.H(s.stopTaskOp),
-		"DescribeTasks":               core.H(s.describeTasks),
-		"ListTasks":                   core.H(s.listTasks),
-		"CreateService":               core.H(s.createService),
-		"UpdateService":               core.H(s.updateService),
-		"DeleteService":               core.H(s.deleteService),
-		"DescribeServices":            core.H(s.describeServices),
-		"ListServices":                core.H(s.listServices),
-		"ListServicesByNamespace":     core.H(s.listServicesByNamespace),
-		"ListServiceDeployments":      core.H(s.listServiceDeployments),
-		"DescribeServiceDeployments":  core.H(s.describeServiceDeployments),
-		"TagResource":                 core.H(s.tagResource),
-		"UntagResource":               core.H(s.untagResource),
-		"ListTagsForResource":         core.H(s.listTagsForResource),
-		"PutAccountSetting":           core.H(s.putAccountSetting),
-		"PutAccountSettingDefault":    core.H(s.putAccountSetting),
-		"DeleteAccountSetting":        core.H(s.putAccountSetting),
-		"ListAccountSettings":         core.H(s.listAccountSettings),
-		"RegisterContainerInstance":   core.H(s.registerContainerInstance),
-		"DeregisterContainerInstance": core.H(s.deregisterContainerInstance),
-		"DescribeContainerInstances":  core.H(s.describeContainerInstances),
-		"ListContainerInstances":      core.H(s.listContainerInstances),
-		"UpdateServicePrimaryTaskSet": core.H(s.updateServicePrimaryTaskSet),
-		"CreateTaskSet":               core.H(s.createTaskSet),
-		"DescribeTaskSets":            core.H(s.describeTaskSets),
-		"UpdateTaskSet":               core.H(s.updateTaskSet),
-		"DeleteTaskSet":               core.H(s.deleteTaskSet),
-		"ExecuteCommand":              core.H(s.executeCommand),
+		"CreateCluster":                 core.H(s.createCluster),
+		"DescribeClusters":              core.H(s.describeClusters),
+		"ListClusters":                  core.H(s.listClusters),
+		"DeleteCluster":                 core.H(s.deleteCluster),
+		"UpdateCluster":                 core.H(s.updateCluster),
+		"UpdateClusterSettings":         core.H(s.updateCluster),
+		"PutClusterCapacityProviders":   core.H(s.putClusterCapacityProviders),
+		"CreateCapacityProvider":        core.H(s.createCapacityProvider),
+		"DescribeCapacityProviders":     core.H(s.describeCapacityProviders),
+		"DeleteCapacityProvider":        core.H(s.deleteCapacityProvider),
+		"UpdateCapacityProvider":        core.H(s.updateCapacityProvider),
+		"RegisterTaskDefinition":        core.H(s.registerTaskDefinition),
+		"DescribeTaskDefinition":        core.H(s.describeTaskDefinition),
+		"ListTaskDefinitions":           core.H(s.listTaskDefinitions),
+		"ListTaskDefinitionFamilies":    core.H(s.listTaskDefinitionFamilies),
+		"DeregisterTaskDefinition":      core.H(s.deregisterTaskDefinition),
+		"DeleteTaskDefinitions":         core.H(s.deleteTaskDefinitions),
+		"RunTask":                       core.H(s.runTask),
+		"StartTask":                     core.H(s.runTask),
+		"StopTask":                      core.H(s.stopTaskOp),
+		"DescribeTasks":                 core.H(s.describeTasks),
+		"ListTasks":                     core.H(s.listTasks),
+		"CreateService":                 core.H(s.createService),
+		"UpdateService":                 core.H(s.updateService),
+		"DeleteService":                 core.H(s.deleteService),
+		"DescribeServices":              core.H(s.describeServices),
+		"ListServices":                  core.H(s.listServices),
+		"ListServicesByNamespace":       core.H(s.listServicesByNamespace),
+		"ListServiceDeployments":        core.H(s.listServiceDeployments),
+		"DescribeServiceDeployments":    core.H(s.describeServiceDeployments),
+		"DescribeServiceRevisions":      core.H(s.describeServiceRevisions),
+		"StopServiceDeployment":         core.H(s.stopDeployment),
+		"ContinueServiceDeployment":     core.H(s.stopDeployment),
+		"TagResource":                   core.H(s.tagResource),
+		"UntagResource":                 core.H(s.untagResource),
+		"ListTagsForResource":           core.H(s.listTagsForResource),
+		"PutAccountSetting":             core.H(s.putAccountSetting),
+		"PutAccountSettingDefault":      core.H(s.putAccountSetting),
+		"DeleteAccountSetting":          core.H(s.putAccountSetting),
+		"ListAccountSettings":           core.H(s.listAccountSettings),
+		"RegisterContainerInstance":     core.H(s.registerContainerInstance),
+		"DeregisterContainerInstance":   core.H(s.deregisterContainerInstance),
+		"DescribeContainerInstances":    core.H(s.describeContainerInstances),
+		"ListContainerInstances":        core.H(s.listContainerInstances),
+		"UpdateServicePrimaryTaskSet":   core.H(s.updateServicePrimaryTaskSet),
+		"CreateTaskSet":                 core.H(s.createTaskSet),
+		"DescribeTaskSets":              core.H(s.describeTaskSets),
+		"UpdateTaskSet":                 core.H(s.updateTaskSet),
+		"DeleteTaskSet":                 core.H(s.deleteTaskSet),
+		"ExecuteCommand":                core.H(s.executeCommand),
+		"SubmitTaskStateChange":         core.H(s.submitTaskState),
+		"SubmitContainerStateChange":    core.H(s.submitTaskState),
+		"SubmitAttachmentStateChanges":  core.H(s.submitAttachmentState),
+		"UpdateContainerAgent":          core.H(s.updateContainerAgent),
+		"PutAttributes":                 core.H(s.putAttributes),
+		"DeleteAttributes":              core.H(s.putAttributes),
+		"ListAttributes":                core.H(s.listAttributes),
+		"RegisterDaemonTaskDefinition":  core.H(s.registerDaemonTaskDefinition),
+		"DescribeDaemonTaskDefinition":  core.H(s.describeDaemonTaskDefinition),
+		"DeleteDaemonTaskDefinition":    core.H(s.deleteDaemonTaskDefinition),
+		"ListDaemonTaskDefinitions":     core.H(s.listDaemonTaskDefinitions),
+		"CreateDaemon":                  core.H(s.createDaemon),
+		"UpdateDaemon":                  core.H(s.updateDaemon),
+		"DeleteDaemon":                  core.H(s.deleteDaemon),
+		"DescribeDaemon":                core.H(s.describeDaemon),
+		"ListDaemons":                   core.H(s.listDaemons),
+		"ListDaemonDeployments":         core.H(s.listDaemonDeployments),
+		"DescribeDaemonDeployments":     core.H(s.describeDaemonDeployments),
+		"DescribeDaemonRevisions":       core.H(s.describeDaemonRevisions),
+		"UpdateTaskProtection":          core.H(s.protection),
+		"GetTaskProtection":             core.H(s.protection),
+		"CreateExpressGatewayService":   core.H(s.createExpressGatewayService),
+		"DescribeExpressGatewayService": core.H(s.describeExpressGatewayService),
+		"UpdateExpressGatewayService":   core.H(s.updateExpressGatewayService),
+		"DeleteExpressGatewayService":   core.H(s.deleteExpressGatewayService),
 	}}
 	if hub != nil {
 		hub.Mount("/_aws/ecs/", http.HandlerFunc(s.agent))
@@ -202,11 +239,13 @@ func (s *Service) Tick(now time.Time) {
 	for k, t := range s.st.Tasks {
 		if t.StoppedAt != nil && now.Sub(time.Time(*t.StoppedAt)) > time.Hour {
 			delete(s.st.Tasks, k)
+			delete(s.st.Protect, t.TaskArn)
 		}
 	}
 	for _, sv := range s.st.Services {
 		s.reconcile(sv, now)
 	}
+	s.finishDaemons(now)
 }
 
 func (s *Service) Reset() {
@@ -359,6 +398,21 @@ var (
 	nameRe     = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,255}$`)
 )
 
+var tagCharsRe = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$`)
+
+// checkTags refuses the reserved aws: key prefix and characters tags cannot hold.
+func checkTags(tags []Tag) error {
+	for _, t := range tags {
+		if strings.HasPrefix(strings.ToLower(t.Key), "aws:") {
+			return invalid("Tag key must not start with aws:")
+		}
+		if !tagCharsRe.MatchString(t.Key) || !tagCharsRe.MatchString(t.Value) {
+			return invalid("Some tags contain invalid characters. Valid characters: UTF-8 letters, spaces, numbers and _ . / = + - : @.")
+		}
+	}
+	return nil
+}
+
 // setTags adds or replaces tags by key.
 func setTags(list, add []Tag) []Tag {
 	for _, t := range add {
@@ -387,7 +441,7 @@ type clusterInput struct {
 func (s *Service) createCluster(c *core.Ctx, in *clusterInput) (any, error) {
 	name := cmp.Or(in.ClusterName, "default")
 	if !nameRe.MatchString(name) {
-		return nil, invalid("Cluster name can only contain letters, numbers, hyphens and underscores, and must be at most 255 characters.")
+		return nil, invalid("Cluster name must match ^[a-zA-Z0-9\\-_]{1,255}$, but was %s", name)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -397,6 +451,7 @@ func (s *Service) createCluster(c *core.Ctx, in *clusterInput) (any, error) {
 	k := key(c.Account, c.Region, name)
 	cl := s.st.Clusters[k]
 	if cl == nil { // CreateCluster of an existing name returns it
+		delete(s.st.Gone, k)
 		cl = &Cluster{ClusterArn: c.ARN("ecs", "cluster/"+name), ClusterName: name, Status: "ACTIVE", Configuration: in.Configuration,
 			ServiceConnectDefaults: in.ServiceConnectDefaults, Settings: in.Settings, Tags: in.Tags,
 			CapacityProviders: orEmpty(in.CapacityProviders), DefaultCapacityProviderStrategy: orEmpty(in.DefaultCapacityProviderStrategy)}
@@ -405,17 +460,30 @@ func (s *Service) createCluster(c *core.Ctx, in *clusterInput) (any, error) {
 		}
 		s.st.Clusters[k] = cl
 	}
-	return snap(map[string]any{"cluster": s.clusterView(cl, allIncludes)}), nil
+	return snap(map[string]any{"cluster": s.clusterView(cl, writeIncludes), "clusterCount": 1}), nil
 }
 
-var allIncludes = []string{"ATTACHMENTS", "CONFIGURATIONS", "SETTINGS", "STATISTICS", "TAGS"}
+// writeIncludes are the parts that the calls that change a cluster answer with: AWS leaves out statistics and attachments.
+var writeIncludes = []string{"CONFIGURATIONS", "SETTINGS", "TAGS"}
 
 // cluster finds a cluster by name or ARN ("" is default); lock held.
 func (s *Service) cluster(c *core.Ctx, ref string) (*Cluster, error) {
+	if err := sameAccount(c, ref); err != nil {
+		return nil, err
+	}
 	if cl := s.st.Clusters[key(c.Account, c.Region, cmp.Or(last(ref), "default"))]; cl != nil {
 		return cl, nil
 	}
 	return nil, errCluster
+}
+
+// liveCluster is cluster for the calls that start work: a deleted cluster is inactive, not missing.
+func (s *Service) liveCluster(c *core.Ctx, ref string) (*Cluster, error) {
+	cl, err := s.cluster(c, ref)
+	if err != nil && s.st.Gone[key(c.Account, c.Region, cmp.Or(last(ref), "default"))] != nil {
+		return nil, core.Errorf(400, "ClusterNotFoundException", "The referenced cluster was inactive.")
+	}
+	return cl, err
 }
 
 // clusterView is cl with its counts and the parts include asks for; lock held.
@@ -442,23 +510,31 @@ func (s *Service) clusterView(cl *Cluster, include []string) Cluster {
 		}
 	}
 	v.RunningTasksCount, v.PendingTasksCount, v.ActiveServicesCount, v.RegisteredContainerInstancesCount = n["running"], n["pending"], n["active"], n["instances"]
-	v.Statistics = nil
+	v.Statistics, v.Attachments, v.Tags = []KV{}, nil, orEmpty(v.Tags)
 	if slices.Contains(include, "STATISTICS") {
-		for _, st := range []string{"running", "pending", "active", "draining"} {
-			noun := map[bool]string{true: "TasksCount", false: "ServiceCount"}[st == "running" || st == "pending"]
-			for _, lt := range []string{"EC2", "Fargate"} {
-				v.Statistics = append(v.Statistics, KV{st + lt + noun, strconv.Itoa(n[st+strings.ToUpper(lt)])})
+		lts := []struct{ name, key string }{{"EC2", "EC2"}, {"Fargate", "FARGATE"}, {"External", "EXTERNAL"}, {"ManagedInstances", "MANAGED_INSTANCES"}}
+		for _, st := range []string{"running", "pending"} {
+			for _, lt := range lts {
+				v.Statistics = append(v.Statistics, KV{st + lt.name + "TasksCount", strconv.Itoa(n[st+lt.key])})
+			}
+		}
+		for _, lt := range lts[:2] {
+			for _, st := range []string{"active", "draining"} {
+				v.Statistics = append(v.Statistics, KV{st + lt.name + "ServiceCount", strconv.Itoa(n[st+lt.key])})
 			}
 		}
 	}
+	if slices.Contains(include, "ATTACHMENTS") {
+		v.Attachments = json.RawMessage("[]")
+	}
 	if !slices.Contains(include, "SETTINGS") {
-		v.Settings = nil
+		v.Settings = []KV{}
 	}
 	if !slices.Contains(include, "CONFIGURATIONS") {
 		v.Configuration = nil
 	}
 	if !slices.Contains(include, "TAGS") {
-		v.Tags = nil
+		v.Tags = []Tag{}
 	}
 	return v
 }
@@ -478,7 +554,12 @@ func (s *Service) describeClusters(c *core.Ctx, in *struct {
 		refs = []string{"default"}
 	}
 	for _, ref := range refs {
+		if !nameRe.MatchString(last(ref)) {
+			return nil, invalid(`ClusterName must match ^[a-zA-Z0-9\\-_]{1,255}$`)
+		}
 		if cl, err := s.cluster(c, ref); err == nil {
+			out.Clusters = append(out.Clusters, s.clusterView(cl, in.Include))
+		} else if cl := s.st.Gone[key(c.Account, c.Region, cmp.Or(last(ref), "default"))]; cl != nil {
 			out.Clusters = append(out.Clusters, s.clusterView(cl, in.Include))
 		} else {
 			out.Failures = append(out.Failures, failure{Arn: c.ARN("ecs", "cluster/"+last(ref)), Reason: "MISSING"})
@@ -489,8 +570,11 @@ func (s *Service) describeClusters(c *core.Ctx, in *struct {
 
 func (s *Service) listClusters(c *core.Ctx, in *struct {
 	NextToken  string
-	MaxResults int
+	MaxResults *int
 }) (any, error) {
+	if err := checkMax(in.MaxResults); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var arns []string
@@ -500,7 +584,29 @@ func (s *Service) listClusters(c *core.Ctx, in *struct {
 		}
 	}
 	slices.Sort(arns)
-	return page("clusterArns", arns, in.NextToken, in.MaxResults, 100), nil
+	if in.NextToken != "" && !slices.Contains(arns, in.NextToken) {
+		return nil, invalid("Invalid token %s", in.NextToken)
+	}
+	return page("clusterArns", arns, in.NextToken, deref(in.MaxResults), 100), nil
+}
+
+// checkMax refuses a maxResults outside 1 to 100.
+func checkMax(n *int) error {
+	switch {
+	case n != nil && *n > 100:
+		return invalid("Max results can not be greater than 100")
+	case n != nil && *n < 1:
+		return invalid("Max results can not be lesser than 1")
+	}
+	return nil
+}
+
+// sameAccount refuses an ARN of another account.
+func sameAccount(c *core.Ctx, arn string) error {
+	if _, _, account, _, ok := core.ParseARN(arn); ok && account != c.Account {
+		return invalid("AccountIDs mismatch")
+	}
+	return nil
 }
 
 func (s *Service) deleteCluster(c *core.Ctx, in *clusterInput) (any, error) {
@@ -515,7 +621,7 @@ func (s *Service) deleteCluster(c *core.Ctx, in *clusterInput) (any, error) {
 			return nil, core.Errorf(400, "ClusterContainsServicesException", "The Cluster cannot be deleted while Services are active.")
 		}
 	}
-	v := s.clusterView(cl, allIncludes)
+	v := s.clusterView(cl, writeIncludes)
 	switch {
 	case v.RunningTasksCount+v.PendingTasksCount > 0:
 		return nil, core.Errorf(400, "ClusterContainsTasksException", "The Cluster cannot be deleted while Tasks are active.")
@@ -533,8 +639,11 @@ func (s *Service) deleteCluster(c *core.Ctx, in *clusterInput) (any, error) {
 			delete(s.st.Tasks, k)
 		}
 	}
-	v.Status = "INACTIVE"
-	return snap(map[string]any{"cluster": v}), nil
+	v.Status, v.Tags = "INACTIVE", []Tag{}
+	gone := *cl
+	gone.Status, gone.Tags = "INACTIVE", nil
+	s.st.Gone[key(c.Account, c.Region, cl.ClusterName)] = &gone
+	return snap(map[string]any{"cluster": v, "clusterCount": 0}), nil
 }
 
 // updateCluster serves UpdateCluster and UpdateClusterSettings.
@@ -558,7 +667,11 @@ func (s *Service) updateCluster(c *core.Ctx, in *clusterInput) (any, error) {
 	if in.ServiceConnectDefaults != nil {
 		cl.ServiceConnectDefaults = in.ServiceConnectDefaults
 	}
-	return snap(map[string]any{"cluster": s.clusterView(cl, allIncludes)}), nil
+	inc := []string{"CONFIGURATIONS", "SETTINGS", "ATTACHMENTS"} // UpdateClusterSettings leaves tags out
+	if c.Op == "UpdateCluster" {
+		inc = append(slices.Clone(writeIncludes), "ATTACHMENTS")
+	}
+	return snap(map[string]any{"cluster": s.clusterView(cl, inc)}), nil
 }
 
 func (s *Service) putClusterCapacityProviders(c *core.Ctx, in *clusterInput) (any, error) {
@@ -577,7 +690,7 @@ func (s *Service) putClusterCapacityProviders(c *core.Ctx, in *clusterInput) (an
 		}
 	}
 	cl.CapacityProviders, cl.DefaultCapacityProviderStrategy = orEmpty(in.CapacityProviders), orEmpty(in.DefaultCapacityProviderStrategy)
-	return snap(map[string]any{"cluster": s.clusterView(cl, allIncludes)}), nil
+	return snap(map[string]any{"cluster": s.clusterView(cl, writeIncludes)}), nil
 }
 
 // ---- capacity providers ----
@@ -589,7 +702,7 @@ func fargate(name string) bool { return name == "FARGATE" || name == "FARGATE_SP
 func (s *Service) providersExist(c *core.Ctx, names []string) error {
 	for _, n := range names {
 		if !fargate(n) && s.st.Providers[key(c.Account, c.Region, last(n))] == nil {
-			return invalid("The specified capacity provider '%s' is not in an ACTIVE state. Specify a valid capacity provider and try again.", n)
+			return invalid("The specified capacity provider was not found. Specify a valid capacity provider and try again.")
 		}
 	}
 	return nil
@@ -601,13 +714,13 @@ func (s *Service) createCapacityProvider(c *core.Ctx, in *struct {
 	Tags                     []Tag
 }) (any, error) {
 	if l := strings.ToLower(in.Name); !nameRe.MatchString(in.Name) || strings.HasPrefix(l, "aws") || strings.HasPrefix(l, "ecs") || strings.HasPrefix(l, "fargate") {
-		return nil, invalid("The specified capacity provider name is invalid. Up to 255 letters, numbers, underscores and hyphens are allowed, and the name cannot begin with 'aws', 'ecs' or 'fargate'.")
+		return nil, clientErr("The specified capacity provider name is invalid. Up to 255 characters are allowed, including letters (upper and lowercase), numbers, underscores, and hyphens. The name cannot be prefixed with \"aws\", \"ecs\", or \"fargate\". Specify a valid name and try again.")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := key(c.Account, c.Region, in.Name)
 	if s.st.Providers[k] != nil {
-		return nil, invalid("The specified capacity provider already exists. To change the configuration of an existing capacity provider, update the capacity provider.")
+		return nil, clientErr("The specified capacity provider already exists. To change the configuration of an existing capacity provider, update the capacity provider.")
 	}
 	p := &Provider{CapacityProviderArn: c.ARN("ecs", "capacity-provider/"+in.Name), Name: in.Name, Status: "ACTIVE",
 		AutoScalingGroupProvider: in.AutoScalingGroupProvider, Tags: in.Tags}
@@ -623,7 +736,7 @@ func (s *Service) describeCapacityProviders(c *core.Ctx, in *struct {
 	defer s.mu.Unlock()
 	all := map[string]Provider{}
 	for _, n := range []string{"FARGATE", "FARGATE_SPOT"} {
-		all[n] = Provider{CapacityProviderArn: c.ARN("ecs", "capacity-provider/"+n), Name: n, Status: "ACTIVE"}
+		all[n] = Provider{CapacityProviderArn: c.ARN("ecs", "capacity-provider/"+n), Name: n, Status: "ACTIVE", Type: n}
 	}
 	for k, p := range s.st.Providers {
 		if strings.HasPrefix(k, scope(c)) {
@@ -648,11 +761,31 @@ func (s *Service) describeCapacityProviders(c *core.Ctx, in *struct {
 			continue
 		}
 		if !slices.Contains(in.Include, "TAGS") {
-			p.Tags = nil
+			p.Tags = []Tag{}
 		}
 		out.CapacityProviders = append(out.CapacityProviders, p)
 	}
 	return snap(out), nil
+}
+
+func (s *Service) updateCapacityProvider(c *core.Ctx, in *struct {
+	Name                     string
+	AutoScalingGroupProvider map[string]any
+}) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.st.Providers[key(c.Account, c.Region, last(in.Name))]
+	if p == nil {
+		return nil, clientErr("The specified capacity provider does not exist. Specify a valid name or ARN and try again.")
+	}
+	var cur map[string]any
+	json.Unmarshal(p.AutoScalingGroupProvider, &cur)
+	if cur == nil {
+		cur = map[string]any{}
+	}
+	maps.Copy(cur, in.AutoScalingGroupProvider) // the update names only the settings it changes
+	p.AutoScalingGroupProvider, p.UpdateStatus = snap(cur), "UPDATE_COMPLETE"
+	return snap(map[string]any{"capacityProvider": p}), nil
 }
 
 func (s *Service) deleteCapacityProvider(c *core.Ctx, in *struct{ CapacityProvider string }) (any, error) {
@@ -661,7 +794,7 @@ func (s *Service) deleteCapacityProvider(c *core.Ctx, in *struct{ CapacityProvid
 	k := key(c.Account, c.Region, last(in.CapacityProvider))
 	p := s.st.Providers[k]
 	if p == nil {
-		return nil, invalid("The specified capacity provider does not exist. Specify a valid name or ARN and try again.")
+		return nil, clientErr("Failed to get info for provided CapacityProvider")
 	}
 	for _, cl := range s.st.Clusters {
 		if slices.Contains(cl.CapacityProviders, p.Name) {
@@ -678,21 +811,29 @@ func (s *Service) deleteCapacityProvider(c *core.Ctx, in *struct{ CapacityProvid
 
 // containerDef is the part of a container definition pogi runs.
 type containerDef struct {
-	Name              string        `json:"name"`
-	Image             string        `json:"image"`
-	Command           []string      `json:"command"`
-	EntryPoint        []string      `json:"entryPoint"`
-	Environment       []KV          `json:"environment"`
-	WorkingDirectory  string        `json:"workingDirectory"`
-	Essential         *bool         `json:"essential"`
-	Memory            int           `json:"memory"`
-	MemoryReservation int           `json:"memoryReservation"`
-	Cpu               int           `json:"cpu"`
-	PortMappings      []portMapping `json:"portMappings"`
-	DependsOn         []dependency  `json:"dependsOn"`
-	MountPoints       []mountPoint  `json:"mountPoints"`
-	VolumesFrom       []volumeFrom  `json:"volumesFrom"`
-	Secrets           []struct {
+	Name              string   `json:"name"`
+	Image             string   `json:"image"`
+	Command           []string `json:"command"`
+	EntryPoint        []string `json:"entryPoint"`
+	Environment       []KV     `json:"environment"`
+	WorkingDirectory  string   `json:"workingDirectory"`
+	Essential         *bool    `json:"essential"`
+	Memory            int      `json:"memory"`
+	MemoryReservation int      `json:"memoryReservation"`
+	Cpu               int      `json:"cpu"`
+	Links             []string `json:"links"`
+	Ulimits           []struct {
+		Name      string `json:"name"`
+		SoftLimit int    `json:"softLimit"`
+		HardLimit int    `json:"hardLimit"`
+	} `json:"ulimits"`
+	LinuxParameters       map[string]any `json:"linuxParameters"`
+	FirelensConfiguration map[string]any `json:"firelensConfiguration"`
+	PortMappings          []portMapping  `json:"portMappings"`
+	DependsOn             []dependency   `json:"dependsOn"`
+	MountPoints           []mountPoint   `json:"mountPoints"`
+	VolumesFrom           []volumeFrom   `json:"volumesFrom"`
+	Secrets               []struct {
 		Name      string `json:"name"`
 		ValueFrom string `json:"valueFrom"`
 	} `json:"secrets"`
@@ -721,6 +862,7 @@ type mountPoint struct {
 }
 
 type portMapping struct {
+	Name          string `json:"name"`
 	ContainerPort int    `json:"containerPort"`
 	HostPort      int    `json:"hostPort"`
 	Protocol      string `json:"protocol"`
@@ -743,6 +885,7 @@ type defSpec struct {
 	Memory                  string         `json:"memory"`
 	RequiresCompatibilities []string       `json:"requiresCompatibilities"`
 	ContainerDefinitions    []containerDef `json:"containerDefinitions"`
+	InferenceAccelerators   []any          `json:"inferenceAccelerators"`
 	Volumes                 []struct {
 		Name string `json:"name"`
 		Host struct {
@@ -757,6 +900,15 @@ func (d *defSpec) validate() error {
 	}
 	if len(d.ContainerDefinitions) == 0 {
 		return clientErr("Container list cannot be empty.")
+	}
+	if len(d.ContainerDefinitions) > 10 {
+		return clientErr("Too many containers.")
+	}
+	if len(d.InferenceAccelerators) > 0 {
+		return clientErr("Unsupported field 'inferenceAccelerators'.")
+	}
+	if d.Cpu != "" && units(d.Cpu) < 128 {
+		return clientErr("Invalid 'cpu' setting for task. For more information, see the Troubleshooting section of the Amazon ECS Developer Guide.")
 	}
 	onFargate := slices.Contains(d.RequiresCompatibilities, "FARGATE")
 	if onFargate {
@@ -777,9 +929,9 @@ func (d *defSpec) validate() error {
 		case cd.Name == "":
 			return clientErr("Container.name should not be null or empty.")
 		case !nameRe.MatchString(cd.Name):
-			return clientErr("Container.name must be 1 to 255 letters, numbers, hyphens and underscores.")
+			return clientErr("Container.name contains invalid characters.")
 		case names[cd.Name]:
-			return clientErr("Container names must be unique: %s is used twice.", cd.Name)
+			return clientErr("Container names must be unique within a task definition.")
 		case cd.Image == "":
 			return clientErr("Container.image should not be null or empty.")
 		case d.Memory == "" && cd.Memory == 0 && cd.MemoryReservation == 0:
@@ -797,9 +949,9 @@ func (d *defSpec) validate() error {
 		}
 	}
 	if !essential {
-		return clientErr("Task definition must contain at least one essential container.")
+		return clientErr("Task definition doesn't have any essential container.")
 	}
-	return nil
+	return d.validateDetails(names)
 }
 
 // units parses task cpu ("256", "1 vCPU") or memory ("512", "2 GB") into CPU units or MiB.
@@ -854,20 +1006,17 @@ func (s *Service) registerTaskDefinition(c *core.Ctx, in *map[string]any) (any, 
 	fk := key(c.Account, c.Region, sp.Family)
 	s.st.Revisions[fk]++
 	rev := s.st.Revisions[fk]
-	compat := []string{"EC2"}
-	if sp.NetworkMode == "awsvpc" && sp.Cpu != "" && sp.Memory != "" {
-		compat = append(compat, "FARGATE")
-	}
-	for _, r := range sp.RequiresCompatibilities {
-		if !slices.Contains(compat, r) {
-			compat = append(compat, r)
-		}
-	}
+	compat := sp.compatibilities()
 	d := &TaskDef{Arn: c.ARN("ecs", "task-definition/"+sp.Family+":"+strconv.Itoa(rev)), Family: sp.Family, Revision: rev, Status: "ACTIVE", Def: def, Tags: tags}
 	def["taskDefinitionArn"], def["revision"], def["status"], def["compatibilities"] = d.Arn, rev, "ACTIVE", compat
 	def["registeredAt"], def["registeredBy"] = core.Time(time.Now()), c.Principal
+	fillDefaults(def, &sp)
 	s.st.Defs[key(fk+":"+strconv.Itoa(rev))] = d
-	return snap(map[string]any{"taskDefinition": def, "tags": orEmpty(tags)}), nil
+	out := map[string]any{"taskDefinition": def}
+	if len(tags) > 0 {
+		out["tags"] = tags
+	}
+	return snap(out), nil
 }
 
 // taskDef finds a revision by family:revision or ARN, or a family's latest
@@ -897,17 +1046,27 @@ func (s *Service) describeTaskDefinition(c *core.Ctx, in *struct {
 	if d == nil {
 		return nil, clientErr("Unable to describe task definition.")
 	}
-	out := map[string]any{"taskDefinition": d.Def}
-	if slices.Contains(in.Include, "TAGS") {
-		out["tags"] = orEmpty(d.Tags)
+	def := maps.Clone(d.Def)
+	for _, k := range []string{"cpu", "memory", "ipcMode", "pidMode", "proxyConfiguration", "requiresCompatibilities", "ephemeralStorage", "runtimePlatform"} {
+		if _, ok := def[k]; !ok {
+			def[k] = nil // AWS shows these as null when the definition has none
+		}
 	}
-	return snap(out), nil
+	return snap(map[string]any{"taskDefinition": def, "tags": orEmpty(d.Tags)}), nil
 }
 
 func (s *Service) listTaskDefinitions(c *core.Ctx, in *struct {
 	FamilyPrefix, Status, Sort, NextToken string
 	MaxResults                            int
 }) (any, error) {
+	if in.MaxResults != 0 {
+		if err := checkMax(&in.MaxResults); err != nil {
+			return nil, err
+		}
+	}
+	if in.NextToken != "" && !strings.Contains(in.NextToken, ":") {
+		return nil, core.Errorf(400, "ClientException", "Invalid nextToken.")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var defs []*TaskDef
@@ -932,6 +1091,11 @@ func (s *Service) listTaskDefinitionFamilies(c *core.Ctx, in *struct {
 	FamilyPrefix, Status, NextToken string
 	MaxResults                      int
 }) (any, error) {
+	if in.MaxResults != 0 {
+		if err := checkMax(&in.MaxResults); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	active := map[string]bool{}
@@ -962,12 +1126,15 @@ func (s *Service) deregisterTaskDefinition(c *core.Ctx, in *struct{ TaskDefiniti
 	defer s.mu.Unlock()
 	d := s.taskDef(c, in.TaskDefinition)
 	if d == nil {
-		return nil, clientErr("The specified task definition does not exist.")
+		return nil, clientErr("Unable to describe task definition.")
 	}
+	was := d.Status
 	if d.Status == "ACTIVE" {
 		d.Status, d.Def["status"], d.Def["deregisteredAt"] = "INACTIVE", "INACTIVE", core.Time(time.Now())
 	}
-	return snap(map[string]any{"taskDefinition": d.Def}), nil
+	def := maps.Clone(d.Def)
+	def["previousStatus"] = was // what it was before this call, as AWS shows
+	return snap(map[string]any{"taskDefinition": def}), nil
 }
 
 func (s *Service) deleteTaskDefinitions(c *core.Ctx, in *struct{ TaskDefinitions []string }) (any, error) {
@@ -996,8 +1163,11 @@ func (s *Service) deleteTaskDefinitions(c *core.Ctx, in *struct{ TaskDefinitions
 // ---- tags ----
 
 // tags finds the tags of any ECS resource by ARN; lock held.
-func (s *Service) tags(arn string) (*[]Tag, error) {
+func (s *Service) tags(c *core.Ctx, arn string) (*[]Tag, error) {
 	_, region, account, res, ok := core.ParseARN(arn)
+	if !ok || account != c.Account {
+		return nil, invalid("The ARN provided is invalid.")
+	}
 	kind, path, _ := strings.Cut(res, "/")
 	if ok {
 		switch p := strings.Split(path, "/"); kind {
@@ -1030,6 +1200,15 @@ func (s *Service) tags(arn string) (*[]Tag, error) {
 			}
 		}
 	}
+	switch kind {
+	case "cluster": // a deleted cluster is inactive; one that never was is not found
+		if s.st.Gone[key(account, region, path)] != nil {
+			return nil, invalid("The specified cluster is inactive. Specify an active cluster and try again.")
+		}
+		return nil, errCluster
+	case "task-definition":
+		return nil, clientErr("Unable to describe task definition.")
+	}
 	return nil, core.Errorf(400, "ResourceNotFoundException", "The specified resource wasn't found.")
 }
 
@@ -1037,9 +1216,12 @@ func (s *Service) tagResource(c *core.Ctx, in *struct {
 	ResourceArn string
 	Tags        []Tag
 }) (any, error) {
+	if err := checkTags(in.Tags); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tags, err := s.tags(in.ResourceArn)
+	tags, err := s.tags(c, in.ResourceArn)
 	if err != nil {
 		return nil, err
 	}
@@ -1053,7 +1235,7 @@ func (s *Service) untagResource(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tags, err := s.tags(in.ResourceArn)
+	tags, err := s.tags(c, in.ResourceArn)
 	if err != nil {
 		return nil, err
 	}
@@ -1064,7 +1246,7 @@ func (s *Service) untagResource(c *core.Ctx, in *struct {
 func (s *Service) listTagsForResource(c *core.Ctx, in *struct{ ResourceArn string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tags, err := s.tags(in.ResourceArn)
+	tags, err := s.tags(c, in.ResourceArn)
 	if err != nil {
 		return nil, err
 	}
@@ -1092,6 +1274,11 @@ func (s *Service) setting(c *core.Ctx, name string) string {
 func (s *Service) putAccountSetting(c *core.Ctx, in *struct{ Name, Value, PrincipalArn string }) (any, error) {
 	if _, ok := settingDefaults[in.Name]; !ok {
 		return nil, invalid("Invalid setting name: %s", in.Name)
+	}
+	if c.Op != "DeleteAccountSetting" {
+		if d := settingDefaults[in.Name]; (d == "enabled" || d == "disabled") && in.Value != "enabled" && in.Value != "disabled" && (in.Name != "containerInsights" || in.Value != "enhanced") {
+			return nil, invalid("Invalid setting 'value'")
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1141,7 +1328,9 @@ func (s *Service) registerContainerInstance(c *core.Ctx, in *struct {
 		return nil, err
 	}
 	var doc struct{ InstanceId string }
-	json.Unmarshal([]byte(in.InstanceIdentityDocument), &doc)
+	if json.Unmarshal([]byte(in.InstanceIdentityDocument), &doc) != nil || in.InstanceIdentityDocument == "" {
+		return nil, invalid("The identity document and identity document signature were not valid.")
+	}
 	id := core.NewID()
 	ci := &Instance{ContainerInstanceArn: c.ARN("ecs", "container-instance/"+cl.ClusterName+"/"+id), Ec2InstanceId: cmp.Or(doc.InstanceId, "i-"+core.RandHex(9)[:17]),
 		Status: "ACTIVE", AgentConnected: true, Version: 1, VersionInfo: in.VersionInfo, RegisteredResources: in.TotalResources,
@@ -1175,7 +1364,7 @@ func (s *Service) deregisterContainerInstance(c *core.Ctx, in *struct {
 	}
 	ci := s.instance(c, cl, in.ContainerInstance)
 	if ci == nil {
-		return nil, invalid("The referenced container instance %s was not found.", in.ContainerInstance)
+		return nil, invalid("Referenced container instance %s not found.", in.ContainerInstance)
 	}
 	delete(s.st.Instances, key(c.Account, c.Region, last(ci.ContainerInstanceArn)))
 	v := *ci
@@ -1201,7 +1390,7 @@ func (s *Service) describeContainerInstances(c *core.Ctx, in *struct {
 	for _, ref := range in.ContainerInstances {
 		ci := s.instance(c, cl, ref)
 		if ci == nil {
-			out.Failures = append(out.Failures, failure{Arn: ref, Reason: "MISSING"})
+			out.Failures = append(out.Failures, failure{Arn: c.ARN("ecs", "container-instance/"+cl.ClusterName+"/"+last(ref)), Reason: "MISSING"})
 			continue
 		}
 		v := *ci
@@ -1304,7 +1493,7 @@ func (s *Service) Inspect(table, id string) any {
 	case "Clusters":
 		for _, cl := range s.st.Clusters {
 			if cl.ClusterName == id {
-				return snap(s.clusterView(cl, allIncludes))
+				return snap(s.clusterView(cl, []string{"CONFIGURATIONS", "SETTINGS", "TAGS", "STATISTICS", "ATTACHMENTS"}))
 			}
 		}
 	case "Services":

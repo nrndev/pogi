@@ -299,8 +299,15 @@ func init() {
 				return nil, true, nil
 			}
 			name := lastSegment(phys)
+			attrs := queueAttrs(p)
+			delete(attrs, "FifoQueue") // the queue type is fixed at creation; SQS refuses to be told it again
+			for k, v := range map[string]string{"DelaySeconds": "0", "MaximumMessageSize": "262144", "MessageRetentionPeriod": "345600", "ReceiveMessageWaitTimeSeconds": "0", "VisibilityTimeout": "30"} {
+				if _, set := attrs[k]; !set { // a property left out of the update goes back to its default
+					attrs[k] = v
+				}
+			}
 			return map[string]any{"Arn": c.arn("sqs", name), "QueueName": name, "QueueUrl": phys}, false,
-				c.call("AmazonSQS", "SetQueueAttributes", map[string]any{"QueueUrl": phys, "Attributes": queueAttrs(p)}, nil)
+				c.call("AmazonSQS", "SetQueueAttributes", map[string]any{"QueueUrl": phys, "Attributes": attrs}, nil)
 		},
 		del: func(c *pctx, phys string, p map[string]any) error {
 			return c.call("AmazonSQS", "DeleteQueue", map[string]any{"QueueUrl": phys}, nil)
@@ -340,7 +347,7 @@ func init() {
 				}
 			}
 			var out struct{ TopicArn string }
-			if err := c.call("AmazonSimpleNotificationService", "CreateTopic", map[string]any{"Name": name, "Attributes": attrs, "Tags": tagList(p["Tags"])}, &out); err != nil {
+			if err := c.call("AmazonSimpleNotificationService", "CreateTopic", map[string]any{"Name": name, "Attributes": attrs, "Tags": tagMap(p["Tags"])}, &out); err != nil {
 				return "", nil, err
 			}
 			for _, sub := range listMaps(p["Subscription"]) {
@@ -788,7 +795,10 @@ func init() {
 			}
 			in := pick(p, "Type", "Value", "Description", "AllowedPattern", "Tier", "DataType")
 			in["Name"], in["Overwrite"] = phys, true
-			return map[string]any{"Type": p["Type"], "Value": p["Value"]}, false, c.call("AmazonSSM", "PutParameter", in, nil)
+			if err := c.call("AmazonSSM", "PutParameter", in, nil); err != nil {
+				return nil, false, err
+			}
+			return map[string]any{"Type": p["Type"], "Value": p["Value"]}, false, ssmTags(c, phys, tagMap(p["Tags"]))
 		},
 		del: func(c *pctx, phys string, p map[string]any) error {
 			return c.call("AmazonSSM", "DeleteParameter", map[string]any{"Name": phys}, nil)
@@ -998,14 +1008,31 @@ func init() {
 				name = c.name(64, false)
 			}
 			in := pick(p, "DeliveryStreamType", "S3DestinationConfiguration", "ExtendedS3DestinationConfiguration", "HttpEndpointDestinationConfiguration",
-				"KinesisStreamSourceConfiguration", "Tags")
+				"KinesisStreamSourceConfiguration", "DeliveryStreamEncryptionConfigurationInput", "Tags")
 			in["DeliveryStreamName"] = name
 			var out struct{ DeliveryStreamARN string }
-			err := c.call("Firehose_20150804", "CreateDeliveryStream", in, &out)
-			return name, map[string]any{"Arn": out.DeliveryStreamARN}, err
+			if err := c.call("Firehose_20150804", "CreateDeliveryStream", in, &out); err != nil {
+				return name, nil, err
+			}
+			// as on AWS, the resource is done once the stream has left CREATING, so the stack's users can put records
+			var d struct {
+				DeliveryStreamDescription struct{ DeliveryStreamStatus string }
+			}
+			waitFor(time.Minute, func() bool {
+				return c.call("Firehose_20150804", "DescribeDeliveryStream", map[string]any{"DeliveryStreamName": name}, &d) != nil ||
+					d.DeliveryStreamDescription.DeliveryStreamStatus != "CREATING"
+			})
+			return name, map[string]any{"Arn": out.DeliveryStreamARN}, nil
 		},
 		del: func(c *pctx, phys string, p map[string]any) error {
-			return c.call("Firehose_20150804", "DeleteDeliveryStream", map[string]any{"DeliveryStreamName": phys}, nil)
+			if err := c.call("Firehose_20150804", "DeleteDeliveryStream", map[string]any{"DeliveryStreamName": phys}, nil); err != nil {
+				return err
+			}
+			// and gone once the stream has left DELETING, so the name can be used again
+			waitFor(time.Minute, func() bool {
+				return c.call("Firehose_20150804", "DescribeDeliveryStream", map[string]any{"DeliveryStreamName": phys}, nil) != nil
+			})
+			return nil
 		},
 	})
 
@@ -1036,18 +1063,26 @@ func init() {
 			return c.call("AmazonEC2ContainerRegistry_V20150921", "DeleteRepository", map[string]any{"repositoryName": phys, "force": true}, nil)
 		},
 	})
+	putAlarm := func(c *pctx, name string, p map[string]any) error {
+		in := pick(p, "AlarmDescription", "ActionsEnabled", "OKActions", "AlarmActions", "InsufficientDataActions", "MetricName", "Namespace",
+			"Statistic", "ExtendedStatistic", "Dimensions", "Period", "Unit", "EvaluationPeriods", "DatapointsToAlarm", "Threshold",
+			"ComparisonOperator", "TreatMissingData", "Metrics")
+		in["AlarmName"] = name
+		return c.call("GraniteServiceVersion20100801", "PutMetricAlarm", in, nil)
+	}
 	register("AWS::CloudWatch::Alarm", &provider{
 		create: func(c *pctx, p map[string]any) (string, map[string]any, error) {
 			name := str(p["AlarmName"])
 			if name == "" {
 				name = c.name(255, false)
 			}
-			in := pick(p, "AlarmDescription", "ActionsEnabled", "OKActions", "AlarmActions", "InsufficientDataActions", "MetricName", "Namespace",
-				"Statistic", "ExtendedStatistic", "Dimensions", "Period", "Unit", "EvaluationPeriods", "DatapointsToAlarm", "Threshold",
-				"ComparisonOperator", "TreatMissingData", "Metrics")
-			in["AlarmName"] = name
-			err := c.call("GraniteServiceVersion20100801", "PutMetricAlarm", in, nil)
-			return name, map[string]any{"Arn": c.arn("cloudwatch", "alarm:"+name)}, err
+			return name, map[string]any{"Arn": c.arn("cloudwatch", "alarm:"+name)}, putAlarm(c, name, p)
+		},
+		update: func(c *pctx, phys string, old, p map[string]any) (map[string]any, bool, error) {
+			if n := str(p["AlarmName"]); n != "" && n != phys {
+				return nil, true, nil
+			}
+			return nil, false, putAlarm(c, phys, p) // PutMetricAlarm replaces the alarm of that name
 		},
 		del: func(c *pctx, phys string, p map[string]any) error {
 			return c.call("GraniteServiceVersion20100801", "DeleteAlarms", map[string]any{"AlarmNames": []string{phys}}, nil)
@@ -1848,3 +1883,26 @@ func tagList2(v any) []Tag {
 }
 
 var _ = time.Now
+
+// ssmTags makes the tags of a parameter the given ones: PutParameter does not change the tags of one that is there.
+func ssmTags(c *pctx, name string, want map[string]string) error {
+	var have struct{ TagList []struct{ Key, Value string } }
+	if err := c.call("AmazonSSM", "ListTagsForResource", map[string]any{"ResourceType": "Parameter", "ResourceId": name}, &have); err != nil {
+		return err
+	}
+	var drop []string
+	for _, t := range have.TagList {
+		if _, ok := want[t.Key]; !ok {
+			drop = append(drop, t.Key)
+		}
+	}
+	if len(drop) > 0 {
+		if err := c.call("AmazonSSM", "RemoveTagsFromResource", map[string]any{"ResourceType": "Parameter", "ResourceId": name, "TagKeys": drop}, nil); err != nil {
+			return err
+		}
+	}
+	if len(want) > 0 {
+		return c.call("AmazonSSM", "AddTagsToResource", map[string]any{"ResourceType": "Parameter", "ResourceId": name, "Tags": tagList(want)}, nil)
+	}
+	return nil
+}

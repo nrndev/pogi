@@ -124,7 +124,7 @@ func TestScalableTargets(t *testing.T) {
 		t.Fatalf("desired count = %d, want the max, 5", n)
 	}
 	acts := must(c.DescribeScalingActivities(ctx, &aas.DescribeScalingActivitiesInput{ServiceNamespace: ns, ResourceId: id})).ScalingActivities
-	if len(acts) != 2 || acts[0].StatusCode != types.ScalingActivityStatusCodeSuccessful || !strings.Contains(*acts[0].Cause, "busy") {
+	if len(acts) != 2 || acts[0].StatusCode != "InProgress" || acts[1].StatusCode != "Overridden" || !strings.Contains(*acts[0].Cause, "busy") {
 		t.Fatalf("activities = %+v", acts)
 	}
 

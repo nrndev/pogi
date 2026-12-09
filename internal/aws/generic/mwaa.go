@@ -38,6 +38,11 @@ const mwaaHostSuffix = ".airflow.localhost"
 
 // MWAA: an environment goes CREATING, AVAILABLE (UPDATING, AVAILABLE after an
 // update) and has a web server host; the CLI and web login tokens are made up.
+// defaultAirflow is the Airflow version of an environment that names none; `pogi pull --all` downloads its image.
+const defaultAirflow = "2.10.1"
+
+var _ = docker.RegisterImage("mwaa", "apache/airflow:"+defaultAirflow)
+
 // With Docker, CreateEnvironment runs the official apache/airflow image
 // (standalone mode, DAGs synced from the environment's S3 DagS3Path, plus its
 // requirements.txt, plugins.zip and startup script), the status follows it, and
@@ -82,7 +87,7 @@ func init() {
 		}
 		r := c.Res
 		r.Data["WebserverUrl"] = randHex(8) + "-vpce." + c.Region + ".airflow.localhost"
-		for k, v := range map[string]any{"AirflowVersion": "2.10.1", "EnvironmentClass": "mw1.small", "MaxWorkers": 10.0, "MinWorkers": 1.0, "Schedulers": 2.0, "WebserverAccessMode": "PRIVATE_ONLY"} {
+		for k, v := range map[string]any{"AirflowVersion": defaultAirflow, "EnvironmentClass": "mw1.small", "MaxWorkers": 10.0, "MinWorkers": 1.0, "Schedulers": 2.0, "WebserverAccessMode": "PRIVATE_ONLY"} {
 			if r.Data[k] == nil {
 				r.Data[k] = v
 			}

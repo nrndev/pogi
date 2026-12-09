@@ -91,7 +91,10 @@ func TestOverrideAndHook(t *testing.T) {
 	_, url := start(t, "backup")
 	ctx := context.Background()
 	c := backup.NewFromConfig(awstest.Config(t, url))
-	plan, err := c.CreateBackupPlan(ctx, &backup.CreateBackupPlanInput{BackupPlan: &backuptypes.BackupPlanInput{BackupPlanName: aws.String("p"), Rules: []backuptypes.BackupRuleInput{{RuleName: aws.String("r"), TargetBackupVaultName: aws.String("v")}}}})
+	if _, err := c.CreateBackupVault(ctx, &backup.CreateBackupVaultInput{BackupVaultName: aws.String("vv")}); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := c.CreateBackupPlan(ctx, &backup.CreateBackupPlanInput{BackupPlan: &backuptypes.BackupPlanInput{BackupPlanName: aws.String("p"), Rules: []backuptypes.BackupRuleInput{{RuleName: aws.String("r"), TargetBackupVaultName: aws.String("vv")}}}})
 	if err != nil {
 		t.Fatal(err)
 	}

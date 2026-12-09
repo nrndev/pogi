@@ -14,7 +14,7 @@ server error, that the new resource appears in the list, and that a get after th
 are part of the run, so the table shows what a client gets today, not what the model alone gives. Some of these services
 also have their own row on [Coverage](coverage.md), so this table is longer than the long-tail row on that page.
 
-118 services: 101 pass, 4 overridden (validated by their own tests), 0 fail, 13 where the test found no resource to drive ("no inferable resource").
+119 services: 101 pass, 4 overridden (validated by their own tests), 0 fail, 14 where the test found no resource to drive ("no inferable resource").
 
 | Service | Protocol | Resource | Result | Reason |
 |---|---|---|---|---|
@@ -31,11 +31,11 @@ also have their own row on [Coverage](coverage.md), so this table is longer than
 | bcm-pricing-calculator | json | BillScenario | pass |  |
 | bedrock | rest-json | AutomatedReasoningPolicy | pass |  |
 | bedrock-agent | rest-json | Agent | pass |  |
-| bedrock-agent-runtime | rest-json | Session | pass |  |
+| bedrock-agent-runtime | rest-json |  | no inferable resource | AWS refuses to delete an active session, so the walk ends it first (bedrockagentruntimesession_test.go) |
 | bedrock-agentcore | rest-json | PaymentSession | pass |  |
 | bedrock-agentcore-control | rest-json | ApiKeyCredentialProvider | pass |  |
 | bedrock-runtime | rest-json |  | no inferable resource | no type with create, delete and get or list operations |
-| budgets | json | Budget | overridden | CreateBudget: 400 {"__type":"InvalidParameterException","message":"BudgetLimit or PlannedBudgetLimits is required for a USAGE budget"} |
+| budgets | json | Budget | overridden | CreateBudget: 400 {"Message":"BudgetLimit or PlannedBudgetLimits is required for a USAGE budget","__type":"InvalidParameterException"} |
 | ce | json | CostCategoryDefinition | pass |  |
 | cleanrooms | rest-json | Membership | pass |  |
 | cloudcontrol | json |  | no inferable resource | provisions through other services (cloudcontrol_test.go) |
@@ -72,6 +72,7 @@ also have their own row on [Coverage](coverage.md), so this table is longer than
 | fsx | json | Backup | pass |  |
 | gamelift | json | Build | pass |  |
 | globalaccelerator | json | Accelerator | pass |  |
+| glue | json | Classifier | pass |  |
 | grafana | rest-json | Workspace | pass |  |
 | guardduty | rest-json | Detector | pass |  |
 | identitystore | json | Group | pass |  |
@@ -87,7 +88,7 @@ also have their own row on [Coverage](coverage.md), so this table is longer than
 | lightsail | json | DiskSnapshot | pass |  |
 | location | rest-json | GeofenceCollection | pass |  |
 | macie2 | rest-json | Member | pass |  |
-| marketplace-catalog | rest-json | ResourcePolicy | overridden | PutResourcePolicy: 404 {"Message":"Resource arn:dC6uwNiXUwODB5qz1vbBucsQOFhNMsFn:aws-marketplace::88155527141331822078150768888963:2NOvmDixWtkg58Vvdvwxfo9V0Hk9erwo was not found","Typ... |
+| marketplace-catalog | rest-json | ResourcePolicy | overridden | PutResourcePolicy: 404 {"Message":"Resource arn:k7cS78Njm6uHSbPfh2Wd0EKUUjJTYu3F:aws-marketplace::27138906846716820349997032460402:wZ1SqKBNOduBMCjKvd6mfO4byeh27G2x was not found","Typ... |
 | marketplace-entitlement | json |  | no inferable resource | no type with create, delete and get or list operations |
 | mediaconvert | rest-json | Queue | pass |  |
 | medialive | rest-json | Channel | pass |  |
@@ -132,7 +133,7 @@ also have their own row on [Coverage](coverage.md), so this table is longer than
 | transfer | json | Server | pass |  |
 | translate | json | ParallelData | pass |  |
 | vpc-lattice | rest-json | ResourceGateway | pass |  |
-| wafv2 | json | LoggingConfiguration | overridden | GetLoggingConfiguration: 400 {"__type":"WAFNonexistentItemException","message":"AWS WAF couldn't perform the operation because your resource doesn't exist: arn:aws:pogi:us-east-1:0000000000... |
+| wafv2 | json | LoggingConfiguration | overridden | PutLoggingConfiguration: 400 {"Message":"AWS WAF couldn’t perform the operation because your resource doesn’t exist.","__type":"WAFNonexistentItemException"} |
 | workspaces | json | WorkspaceDirectory | pass |  |
 | workspaces-web | rest-json | BrowserSetting | pass |  |
 | xray | rest-json | Group | pass |  |

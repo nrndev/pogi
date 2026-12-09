@@ -52,7 +52,7 @@ func rulePayload(r *http.Request) (*Rule, error) {
 	if json.Unmarshal(in.Actions, &actions) != nil {
 		return nil, invalid("Actions must be a list of actions.")
 	}
-	return &Rule{RuleName: name, Sql: in.Sql, Description: in.Description, Actions: in.Actions, RuleDisabled: in.RuleDisabled,
+	return &Rule{RuleName: name, Sql: in.Sql, Description: nstr(in.Description), Actions: in.Actions, RuleDisabled: in.RuleDisabled,
 		AwsIotSqlVersion: cmp.Or(in.AwsIotSqlVersion, "2015-10-08"), ErrorAction: in.ErrorAction}, nil
 }
 
@@ -77,7 +77,7 @@ func (s *Service) createRule(c *core.Ctx, r *http.Request) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.st.Rules[key(c, rule.RuleName)] != nil {
-		return nil, exists("Rule %s already exists.", rule.RuleName)
+		return nil, exists("Topic Rule '%s' already exists for account", rule.RuleName)
 	}
 	rule.CreatedAt = core.Time(time.Now())
 	s.st.Rules[key(c, rule.RuleName)] = rule
@@ -96,7 +96,11 @@ func (s *Service) getRule(c *core.Ctx, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ruleArn": c.ARN("iot", "rule/"+rule.RuleName), "rule": rule}, nil
+	return map[string]any{"ruleArn": c.ARN("iot", "rule/"+rule.RuleName),
+		"rule": struct {
+			*Rule
+			Properties []string `json:"properties"` // always empty; AWS sends it
+		}{rule, []string{}}}, nil
 }
 
 func (s *Service) replaceRule(c *core.Ctx, r *http.Request) (any, error) {
@@ -539,14 +543,15 @@ func (p *parser) is(kind byte, text string) bool {
 }
 
 func parse(sql string) (*query, error) {
+	if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sql)), "SELECT") {
+		return nil, fmt.Errorf("Expected 'SELECT'\n\n%s\n^ at 1:1", sql)
+	}
 	toks, err := lex(sql)
 	if err != nil {
 		return nil, err
 	}
 	p, q := &parser{toks: toks}, &query{}
-	if !p.is('w', "SELECT") {
-		return nil, errors.New("the statement must start with SELECT")
-	}
+	p.is('w', "SELECT")
 	for {
 		if p.is('p', "*") {
 			q.items = append(q.items, selected{star: true})

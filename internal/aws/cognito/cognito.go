@@ -15,6 +15,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"math"
 	"math/big"
@@ -36,45 +37,57 @@ type Service struct {
 	mu      sync.Mutex
 	st      state
 	pending map[string]*challenge // sign-ins waiting for a challenge response
+	spent   map[string]bool       // sessions already answered, so a second answer says so
 	grants  map[string]*authCode  // OAuth2 authorization codes
 }
 
 type state struct {
-	Pools map[string]*Pool `json:"pools"` // by pool id
-	Codes []Code           `json:"codes"` // outbox, oldest first
+	Pools  map[string]*Pool `json:"pools"`            // by pool id
+	Codes  []Code           `json:"codes"`            // outbox, oldest first
+	Limits map[string]int   `json:"limits,omitempty"` // provisioned request rates changed by UpdateProvisionedLimit
 }
 
 // Pool is one user pool and everything in it.
 type Pool struct {
-	ID        string                       `json:"id"`
-	Name      string                       `json:"name"`
-	Account   string                       `json:"account"`
-	Region    string                       `json:"region"`
-	Created   time.Time                    `json:"created"`
-	Modified  time.Time                    `json:"modified"`
-	Settings  Settings                     `json:"settings"`
-	Schema    []SchemaAttribute            `json:"schema,omitempty"` // custom attributes and overridden standard ones
-	Mfa       mfaConfig                    `json:"mfa"`
-	Tags      map[string]string            `json:"tags,omitempty"`
-	Domain    string                       `json:"domain,omitempty"`
-	Custom    any                          `json:"customDomain,omitempty"` // CustomDomainConfig
-	Clients   map[string]*Client           `json:"clients"`
-	Users     map[string]*User             `json:"users"` // by key(username)
-	Groups    map[string]*Group            `json:"groups"`
-	Servers   map[string]*ResourceServer   `json:"resourceServers"`
-	Providers map[string]*IdentityProvider `json:"identityProviders,omitempty"`
-	Sessions  map[string]*Session          `json:"sessions"` // by origin_jti
-	Key       []byte                       `json:"key"`      // PKCS#1 RSA signing key
-	Kid       string                       `json:"kid"`
-	priv      *rsa.PrivateKey
+	ID         string                       `json:"id"`
+	Name       string                       `json:"name"`
+	Account    string                       `json:"account"`
+	Region     string                       `json:"region"`
+	Created    time.Time                    `json:"created"`
+	Modified   time.Time                    `json:"modified"`
+	Settings   Settings                     `json:"settings"`
+	Schema     []SchemaAttribute            `json:"schema,omitempty"` // custom attributes and overridden standard ones
+	Mfa        mfaConfig                    `json:"mfa"`
+	Tags       map[string]string            `json:"tags,omitempty"`
+	Domain     string                       `json:"domain,omitempty"`
+	Custom     any                          `json:"customDomain,omitempty"` // CustomDomainConfig
+	Clients    map[string]*Client           `json:"clients"`
+	Users      map[string]*User             `json:"users"` // by key(username)
+	Groups     map[string]*Group            `json:"groups"`
+	Servers    map[string]*ResourceServer   `json:"resourceServers"`
+	Providers  map[string]*IdentityProvider `json:"identityProviders,omitempty"`
+	Terms      map[string]*Terms            `json:"terms,omitempty"`
+	Imports    map[string]*ImportJob        `json:"imports,omitempty"`
+	Secrets    map[string][]ClientSecret    `json:"secrets,omitempty"` // by client id
+	UI         map[string]*UICustomization  `json:"ui,omitempty"`      // by client id, or ALL
+	Risk       map[string]map[string]any    `json:"risk,omitempty"`    // by client id, or ALL
+	LogConfigs []map[string]any             `json:"logConfigs,omitempty"`
+	Revoked    map[string]string            `json:"revoked,omitempty"`  // revoked refresh token session → user
+	UIImages   map[string][]byte            `json:"uiImages,omitempty"` // hosted-page logos by client id or ALL
+	Branding   map[string]*Branding         `json:"branding,omitempty"`
+	Links      []Link                       `json:"links,omitempty"`
+	Sessions   map[string]*Session          `json:"sessions"` // by origin_jti
+	Key        []byte                       `json:"key"`      // PKCS#1 RSA signing key
+	Kid        string                       `json:"kid"`
+	priv       *rsa.PrivateKey
 }
 
 // Settings are the pool members CreateUserPool and UpdateUserPool take and
 // DescribeUserPool returns, in the API shape.
 type Settings struct {
-	Policies                    *Policies                     `json:",omitempty"`
-	DeletionProtection          string                        `json:",omitempty"`
-	LambdaConfig                map[string]any                `json:",omitempty"`
+	Policies                    *Policies `json:",omitempty"`
+	DeletionProtection          string    `json:",omitempty"`
+	LambdaConfig                map[string]any
 	AutoVerifiedAttributes      []string                      `json:",omitempty"`
 	AliasAttributes             []string                      `json:",omitempty"`
 	UsernameAttributes          []string                      `json:",omitempty"`
@@ -165,13 +178,13 @@ type clientSettings struct {
 	DefaultRedirectURI                       string              `json:",omitempty"`
 	AllowedOAuthFlows                        []string            `json:",omitempty"`
 	AllowedOAuthScopes                       []string            `json:",omitempty"`
-	AllowedOAuthFlowsUserPoolClient          bool                `json:",omitempty"`
-	AnalyticsConfiguration                   any                 `json:",omitempty"`
-	PreventUserExistenceErrors               string              `json:",omitempty"`
-	EnableTokenRevocation                    *bool               `json:",omitempty"`
-	EnablePropagateAdditionalUserContextData bool                `json:",omitempty"`
-	AuthSessionValidity                      int                 `json:",omitempty"`
-	RefreshTokenRotation                     any                 `json:",omitempty"`
+	AllowedOAuthFlowsUserPoolClient          bool
+	AnalyticsConfiguration                   any    `json:",omitempty"`
+	PreventUserExistenceErrors               string `json:",omitempty"`
+	EnableTokenRevocation                    *bool  `json:",omitempty"`
+	EnablePropagateAdditionalUserContextData bool
+	AuthSessionValidity                      int `json:",omitempty"`
+	RefreshTokenRotation                     any `json:",omitempty"`
 }
 
 // TokenValidityUnits (API shape): seconds, minutes, hours or days.
@@ -208,22 +221,28 @@ type Scope struct {
 
 // User is one user. Passwords are kept only as a PBKDF2 hash and an SRP verifier.
 type User struct {
-	Username  string              `json:"username"`
-	Attrs     map[string]string   `json:"attrs"`
-	Status    string              `json:"status"`
-	Enabled   bool                `json:"enabled"`
-	Created   time.Time           `json:"created"`
-	Modified  time.Time           `json:"modified"`
-	Salt      string              `json:"salt,omitempty"`     // hex
-	Hash      string              `json:"hash,omitempty"`     // hex PBKDF2-SHA256
-	Verifier  string              `json:"verifier,omitempty"` // hex SRP verifier
-	History   []pwHash            `json:"history,omitempty"`  // earlier passwords, oldest first (PasswordHistorySize)
-	Groups    []string            `json:"groups,omitempty"`
-	MFA       []string            `json:"mfa,omitempty"` // enabled methods
-	Preferred string              `json:"preferredMfa,omitempty"`
-	Codes     map[string]*Pending `json:"codes,omitempty"`   // purpose → code
-	TOTP      string              `json:"totp,omitempty"`    // base32 secret of the verified software token
-	TOTPNew   string              `json:"totpNew,omitempty"` // secret from AssociateSoftwareToken, not yet verified
+	Username     string                `json:"username"`
+	Attrs        map[string]string     `json:"attrs"`
+	Status       string                `json:"status"`
+	Enabled      bool                  `json:"enabled"`
+	Created      time.Time             `json:"created"`
+	Modified     time.Time             `json:"modified"`
+	Salt         string                `json:"salt,omitempty"`     // hex
+	Hash         string                `json:"hash,omitempty"`     // hex PBKDF2-SHA256
+	Verifier     string                `json:"verifier,omitempty"` // hex SRP verifier
+	History      []pwHash              `json:"history,omitempty"`  // earlier passwords, oldest first (PasswordHistorySize)
+	Groups       []string              `json:"groups,omitempty"`
+	MFA          []string              `json:"mfa,omitempty"` // enabled methods
+	Preferred    string                `json:"preferredMfa,omitempty"`
+	Codes        map[string]*Pending   `json:"codes,omitempty"`   // purpose → code
+	TOTP         string                `json:"totp,omitempty"`    // base32 secret of the verified software token
+	TOTPNew      string                `json:"totpNew,omitempty"` // secret from AssociateSoftwareToken, not yet verified
+	MFAOpts      []MFAOption           `json:"mfaOptions,omitempty"`
+	Devices      map[string]*Device    `json:"devices,omitempty"`
+	Events       []AuthEvent           `json:"events,omitempty"`       // sign-in history, kept only under the advanced security add-on
+	SignupMisses int                   `json:"signupMisses,omitempty"` // wrong ConfirmSignUp codes since the last code was sent
+	Passkeys     []Passkey             `json:"passkeys,omitempty"`
+	Challenges   map[string]*Challenge `json:"challenges,omitempty"` // WebAuthn registration challenges
 }
 
 // pwHash is a salted password hash.
@@ -359,13 +378,50 @@ func New(hub *core.Hub) *Service {
 		"ListIdentityProviders":           core.H(s.listIdentityProviders),
 		"GetIdentityProviderByIdentifier": core.H(s.getIdentityProviderByIdentifier),
 
-		"AssociateSoftwareToken": core.H(s.associateSoftwareToken),
-		"VerifySoftwareToken":    core.H(s.verifySoftwareToken),
+		"AssociateSoftwareToken":   core.H(s.associateSoftwareToken),
+		"VerifySoftwareToken":      core.H(s.verifySoftwareToken),
+		"AdminDeleteSoftwareToken": core.H(s.adminDeleteSoftwareToken),
 
 		"InitiateAuth":                core.H(s.initiateAuth),
 		"AdminInitiateAuth":           core.H(s.adminInitiateAuth),
 		"RespondToAuthChallenge":      core.H(s.respondToAuthChallenge),
 		"AdminRespondToAuthChallenge": core.H(s.adminRespondToAuthChallenge),
+
+		"CreateTerms": core.H(s.createTerms), "DescribeTerms": core.H(s.describeTerms), "DescribeTermsByClient": core.H(s.describeTermsByClient),
+		"UpdateTerms": core.H(s.updateTerms), "DeleteTerms": core.H(s.deleteTerms), "ListTerms": core.H(s.listTerms),
+
+		"CreateUserImportJob": core.H(s.createUserImportJob), "DescribeUserImportJob": core.H(s.describeUserImportJob),
+		"ListUserImportJobs": core.H(s.listUserImportJobs), "StartUserImportJob": core.H(s.startUserImportJob),
+		"StopUserImportJob": core.H(s.stopUserImportJob), "GetCSVHeader": core.H(s.getCSVHeader),
+
+		"ListUserPoolClientSecrets": core.H(s.listUserPoolClientSecrets), "AddUserPoolClientSecret": core.H(s.addUserPoolClientSecret),
+		"DeleteUserPoolClientSecret": core.H(s.deleteUserPoolClientSecret),
+
+		"GetUICustomization": core.H(s.getUICustomization), "SetUICustomization": core.H(s.setUICustomization),
+		"SetRiskConfiguration": core.H(s.setRiskConfiguration), "DescribeRiskConfiguration": core.H(s.describeRiskConfiguration),
+		"GetLogDeliveryConfiguration": core.H(s.getLogDeliveryConfiguration), "SetLogDeliveryConfiguration": core.H(s.setLogDeliveryConfiguration),
+
+		"ListUserPoolReplicas": core.H(s.listUserPoolReplicas), "CreateUserPoolReplica": core.H(s.createUserPoolReplica),
+		"UpdateUserPoolReplica": core.H(s.updateUserPoolReplica), "DeleteUserPoolReplica": core.H(s.deleteUserPoolReplica),
+		"GetProvisionedLimit": core.H(s.getProvisionedLimit), "UpdateProvisionedLimit": core.H(s.updateProvisionedLimit),
+
+		"CreateManagedLoginBranding": core.H(s.createManagedLoginBranding), "DescribeManagedLoginBranding": core.H(s.describeManagedLoginBranding),
+		"DescribeManagedLoginBrandingByClient": core.H(s.describeManagedLoginBrandingByClient),
+		"UpdateManagedLoginBranding":           core.H(s.updateManagedLoginBranding), "DeleteManagedLoginBranding": core.H(s.deleteManagedLoginBranding),
+
+		"SetUserSettings": core.H(s.setUserSettings), "AdminSetUserSettings": core.H(s.adminSetUserSettings),
+		"GetUserAuthFactors": core.H(s.getUserAuthFactors), "AdminGetUserAuthFactors": core.H(s.adminGetUserAuthFactors),
+		"AdminListUserAuthEvents": core.H(s.adminListUserAuthEvents), "AdminUpdateAuthEventFeedback": core.H(s.adminUpdateAuthEventFeedback),
+		"UpdateAuthEventFeedback":   core.H(s.updateAuthEventFeedback),
+		"StartWebAuthnRegistration": core.H(s.startWebAuthnRegistration), "CompleteWebAuthnRegistration": core.H(s.completeWebAuthnRegistration),
+		"ListWebAuthnCredentials": core.H(s.listWebAuthnCredentials), "DeleteWebAuthnCredential": core.H(s.deleteWebAuthnCredential),
+		"AdminLinkProviderForUser": core.H(s.adminLinkProviderForUser), "AdminDisableProviderForUser": core.H(s.adminDisableProviderForUser),
+		"GetClientToken": core.H(s.getClientToken),
+
+		"ConfirmDevice": core.H(s.confirmDevice), "GetDevice": core.H(s.getDevice), "ListDevices": core.H(s.listDevices),
+		"UpdateDeviceStatus": core.H(s.updateDeviceStatus), "ForgetDevice": core.H(s.forgetDevice),
+		"AdminGetDevice": core.H(s.getDevice), "AdminListDevices": core.H(s.listDevices), "AdminUpdateDeviceStatus": core.H(s.updateDeviceStatus),
+		"AdminForgetDevice": core.H(s.forgetDevice),
 	}}
 	if hub != nil {
 		hub.Mount("/_aws/cognito/codes", http.HandlerFunc(s.codesHandler))
@@ -467,7 +523,11 @@ func (s *Service) pool(id string) (*Pool, error) {
 	if p := s.st.Pools[id]; p != nil {
 		return p, nil
 	}
-	return nil, core.Errorf(400, "ResourceNotFoundException", "User pool %s does not exist.", id)
+	return nil, errNoPool(id)
+}
+
+func errNoPool(id string) error {
+	return core.Errorf(400, "ResourceNotFoundException", "User pool %s does not exist.", id)
 }
 
 func errNoClient(id string) error {
@@ -492,7 +552,16 @@ func (s *Service) poolClient(poolID, clientID string) (*Pool, *Client, error) {
 	if cl := p.Clients[clientID]; cl != nil {
 		return p, cl, nil
 	}
-	return nil, nil, errNoClient(clientID)
+	return nil, nil, s.noClient(clientID, poolID)
+}
+
+// noClient words a missing client: one that belongs to another pool is named with the pool asked, one that
+// exists nowhere is not.
+func (s *Service) noClient(clientID, poolID string) error {
+	if _, _, err := s.client(clientID); err == nil {
+		return noClientIn(clientID, poolID)
+	}
+	return errNoClient(clientID)
 }
 
 func (s *Service) poolUser(poolID, name string) (*Pool, *User, error) {
@@ -601,22 +670,38 @@ type poolView struct {
 	LastModifiedDate       core.Time
 	EstimatedNumberOfUsers int
 	SchemaAttributes       []SchemaAttribute
-	UserPoolTags           map[string]string `json:",omitempty"`
+	UserPoolTags           any `json:",omitempty"`
+	AcrConfiguration       map[string]any
+	IssuerConfiguration    map[string]string
+	KeyConfiguration       map[string]string
 	Settings
 }
 
-func (p *Pool) describe() poolView {
+// describe is the pool as DescribeUserPool shows it. CreateUserPool answers without the identities
+// attribute and without empty tags, as AWS does.
+func (p *Pool) describe(created ...bool) poolView {
 	return poolView{Id: p.ID, Name: p.Name, Arn: p.arn(), Domain: p.Domain, CreationDate: core.Time(p.Created),
-		LastModifiedDate: core.Time(p.Modified), EstimatedNumberOfUsers: len(p.Users), SchemaAttributes: p.schema(),
-		UserPoolTags: p.Tags, Settings: p.Settings}
+		LastModifiedDate: core.Time(p.Modified), EstimatedNumberOfUsers: len(p.Users), SchemaAttributes: p.schema(len(created) == 0),
+		UserPoolTags: orMap(p.Tags), Settings: p.Settings,
+		AcrConfiguration:    map[string]any{"Level1": acr(1), "Level2": acr(2), "Level3": acr(3), "Level4": acr(4)},
+		IssuerConfiguration: map[string]string{"Type": "ORIGINAL"}, KeyConfiguration: map[string]string{"KeyType": "AWS_OWNED_KEY"}}
+}
+
+func acr(n int) map[string]string {
+	return map[string]string{"AcrValue": fmt.Sprintf("urn:cognito:loa:%d", n)}
 }
 
 // schema is the standard attributes (with overrides) followed by custom ones.
-func (p *Pool) schema() []SchemaAttribute {
+func (p *Pool) schema(identities bool) []SchemaAttribute {
 	var out []SchemaAttribute
 	for _, n := range standardAttrs {
+		if n == "identities" && !identities { // a federated-user attribute AWS leaves out of the pool schema
+			continue
+		}
 		a := SchemaAttribute{Name: n, AttributeDataType: "String", Mutable: n != "sub", Required: n == "sub"}
 		switch n { // AWS's exact defaults: Terraform drops attributes that match them
+		case "identities":
+			a.StringAttributeConstraints = map[string]string{}
 		case "email_verified", "phone_number_verified":
 			a.AttributeDataType = "Boolean"
 		case "updated_at":
@@ -625,8 +710,6 @@ func (p *Pool) schema() []SchemaAttribute {
 			a.StringAttributeConstraints = map[string]string{"MinLength": "1", "MaxLength": "2048"}
 		case "birthdate":
 			a.StringAttributeConstraints = map[string]string{"MinLength": "10", "MaxLength": "10"}
-		case "identities":
-			a.StringAttributeConstraints = map[string]string{}
 		default:
 			a.StringAttributeConstraints = map[string]string{"MinLength": "0", "MaxLength": "2048"}
 		}
@@ -656,14 +739,46 @@ func (p *Pool) def(name string) *SchemaAttribute {
 
 // addAttr adds a schema attribute: a standard name overrides its defaults, anything else is custom:name.
 func (p *Pool) addAttr(a SchemaAttribute, custom bool) error {
+	raw := strings.TrimPrefix(a.Name, "custom:")
 	if custom || !slices.Contains(standardAttrs, a.Name) {
-		a.Name = "custom:" + strings.TrimPrefix(a.Name, "custom:")
+		a.Name = "custom:" + raw
+		if a.Required {
+			return invalid("Required custom attributes are not supported currently.")
+		}
+		if c, ok := a.StringAttributeConstraints.(map[string]any); ok {
+			if n, _ := strconv.Atoi(fmt.Sprint(c["MaxLength"])); n > 2048 {
+				return invalid("Attribute %s cannot have a length longer than 2048", a.Name)
+			}
+		}
 	}
 	a.AttributeDataType = cmp.Or(a.AttributeDataType, "String")
 	if p.def(a.Name) != nil {
-		return invalid("Existing attribute already has name %s.", a.Name)
+		return invalid("Entity Type: USER, Message: AttributeName: %s, DataType: %s, Error: Attribute name is not unique", raw, strings.ToUpper(a.AttributeDataType))
 	}
 	p.Schema = append(p.Schema, a)
+	return nil
+}
+
+// checkSettings rejects pool settings AWS refuses: a recovery list with repeated priorities or names, or
+// admin_only beside another way, and phone verification without an SMS configuration.
+func checkSettings(st Settings) error {
+	if m, ok := st.AccountRecoverySetting.(map[string]any); ok {
+		prios, names := map[any]bool{}, map[any]bool{}
+		list, _ := m["RecoveryMechanisms"].([]any)
+		for _, x := range list {
+			mech, _ := x.(map[string]any)
+			if prios[mech["Priority"]] || names[mech["Name"]] {
+				return invalid("Invalid account recovery setting parameter. Account Recovery Setting cannot have duplicate priorities or recovery mechanisms.")
+			}
+			prios[mech["Priority"]], names[mech["Name"]] = true, true
+		}
+		if names["admin_only"] && len(list) > 1 {
+			return invalid("Invalid account recovery setting parameter. Account Recovery Setting cannot use admin_only setting with any other recovery mechanisms.")
+		}
+	}
+	if slices.Contains(st.AutoVerifiedAttributes, "phone_number") && st.SmsConfiguration == nil {
+		return invalid("SMS configuration is required when phone_number is selected for auto verification")
+	}
 	return nil
 }
 
@@ -672,10 +787,39 @@ func (p *Pool) configure(st Settings) {
 		st.Policies = &Policies{PasswordPolicy: PasswordPolicy{MinimumLength: 8, RequireUppercase: true, RequireLowercase: true,
 			RequireNumbers: true, RequireSymbols: true, TemporaryPasswordValidityDays: 7}}
 	}
+	if st.Policies.PasswordPolicy.TemporaryPasswordValidityDays == 0 {
+		st.Policies.PasswordPolicy.TemporaryPasswordValidityDays = 7
+	}
 	if st.Policies.PasswordPolicy.MinimumLength == 0 {
 		st.Policies.PasswordPolicy.MinimumLength = 8
 	}
 	st.MfaConfiguration = cmp.Or(st.MfaConfiguration, "OFF")
+	if st.Policies.SignInPolicy == nil {
+		st.Policies.SignInPolicy = map[string]any{"AllowedFirstAuthFactors": []any{"PASSWORD"}}
+	}
+	if st.AccountRecoverySetting == nil {
+		st.AccountRecoverySetting = map[string]any{"RecoveryMechanisms": []map[string]any{
+			{"Name": "verified_email", "Priority": 1}, {"Name": "verified_phone_number", "Priority": 2}}}
+	}
+	if st.AdminCreateUserConfig == nil {
+		st.AdminCreateUserConfig = &AdminCreateUserConfig{}
+	}
+	if st.AdminCreateUserConfig.UnusedAccountValidityDays == 0 {
+		st.AdminCreateUserConfig.UnusedAccountValidityDays = 7
+	}
+	if st.EmailConfiguration == nil {
+		st.EmailConfiguration = map[string]any{"EmailSendingAccount": "COGNITO_DEFAULT"}
+	}
+	if st.LambdaConfig == nil {
+		st.LambdaConfig = map[string]any{}
+	}
+	if st.UserAttributeUpdateSettings == nil {
+		st.UserAttributeUpdateSettings = map[string]any{"AttributesRequireVerificationBeforeUpdate": []string{}}
+	}
+	if st.VerificationMessageTemplate == nil {
+		st.VerificationMessageTemplate = map[string]any{"DefaultEmailOption": "CONFIRM_WITH_CODE"}
+	}
+	st.UserPoolTier = cmp.Or(st.UserPoolTier, "ESSENTIALS")
 	st.DeletionProtection = cmp.Or(st.DeletionProtection, "INACTIVE")
 	p.Settings = st
 }
@@ -691,12 +835,15 @@ func (s *Service) createUserPool(c *core.Ctx, in *poolInput) (any, error) {
 		return nil, invalid("PoolName is required.")
 	}
 	if len(in.UsernameAttributes) > 0 && len(in.AliasAttributes) > 0 {
-		return nil, invalid("Only one of the aliasAttributes or usernameAttributes can be set in a User Pool.")
+		return nil, invalid("Only one of the aliasAttributes or usernameAttributes can be set in a User pool.")
 	}
 	for _, a := range in.UsernameAttributes {
 		if a != "email" && a != "phone_number" {
 			return nil, invalid("Username attributes must be email or phone_number.")
 		}
+	}
+	if err := checkSettings(in.Settings); err != nil {
+		return nil, err
 	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -715,10 +862,17 @@ func (s *Service) createUserPool(c *core.Ctx, in *poolInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.st.Pools[p.ID] = p
-	return map[string]any{"UserPool": p.describe()}, nil
+	v := p.describe(true)
+	if len(p.Tags) == 0 {
+		v.UserPoolTags = nil
+	}
+	return map[string]any{"UserPool": v}, nil
 }
 
 func (s *Service) describeUserPool(c *core.Ctx, in *poolInput) (any, error) {
+	if in.UserPoolId == "" {
+		return nil, invalid("UserPoolId must not be null")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, err := s.pool(in.UserPoolId)
@@ -764,6 +918,12 @@ func (s *Service) updateUserPool(c *core.Ctx, in *poolInput) (any, error) {
 	}
 	old := p.Settings
 	st := in.Settings
+	if err := checkSettings(st); err != nil {
+		return nil, err
+	}
+	if st.MfaConfiguration == "ON" && old.MfaConfiguration != "ON" {
+		return nil, invalid("Cannot turn MFA functionality ON, once the user pool has been created.")
+	}
 	st.AliasAttributes, st.UsernameAttributes, st.UsernameConfiguration = old.AliasAttributes, old.UsernameAttributes, old.UsernameConfiguration
 	p.configure(st)
 	p.Name = cmp.Or(in.PoolName, p.Name)
@@ -816,12 +976,28 @@ func (s *Service) setUserPoolMfaConfig(c *core.Ctx, in *mfaConfig) (any, error) 
 	if err != nil {
 		return nil, err
 	}
+	if err := in.check(); err != nil {
+		return nil, err
+	}
 	p.Mfa = *in
 	p.Mfa.UserPoolId, p.Mfa.MfaConfiguration = "", ""
 	if in.MfaConfiguration != "" {
 		p.Settings.MfaConfiguration = in.MfaConfiguration
 	}
 	return p.mfaView(), nil
+}
+
+// check refuses an MFA configuration that turns MFA on with no way to deliver a code, or an SMS one without a role.
+func (m *mfaConfig) check() error {
+	sms, hasSms := m.SmsMfaConfiguration.(map[string]any)
+	if hasSms && sms["SmsConfiguration"] == nil {
+		return invalid("Invalid SMS MFA configuration given, external id and a valid caller arn are required.")
+	}
+	soft, _ := m.SoftwareTokenMfaConfiguration.(map[string]any)
+	if m.MfaConfiguration == "ON" && !hasSms && m.EmailMfaConfiguration == nil && soft["Enabled"] != true {
+		return invalid("Invalid MFA Configuration given. SMS MFA, Email MFA, or Software Token MFA must be enabled.")
+	}
+	return nil
 }
 
 func (s *Service) getUserPoolMfaConfig(c *core.Ctx, in *mfaConfig) (any, error) {
@@ -869,12 +1045,30 @@ func (s *Service) tagged(arn string) (*Pool, error) {
 }
 
 // Tags are replaced, never edited in place: describe output may still be encoding the old map.
+// checkTagKeys refuses the aws: prefix, which AWS keeps for its own tags.
+func checkTagKeys(keys []string) error {
+	for _, k := range keys {
+		if strings.HasPrefix(strings.ToLower(k), "aws:") {
+			return invalid("Caller is an end user and not allowed to mutate system tags")
+		}
+	}
+	return nil
+}
+
 func (s *Service) tagResource(c *core.Ctx, in *tagInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, err := s.tagged(in.ResourceArn)
 	if err != nil {
 		return nil, err
+	}
+	if err := checkTagKeys(slices.Collect(maps.Keys(in.Tags))); err != nil {
+		return nil, err
+	}
+	for k, v := range in.Tags {
+		if len(k) > 128 {
+			return nil, invalid("1 validation error detected: Value '{%s=%s}' at 'tags' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1]", k, v)
+		}
 	}
 	t := map[string]string{}
 	maps.Copy(t, p.Tags)
@@ -888,6 +1082,9 @@ func (s *Service) untagResource(c *core.Ctx, in *tagInput) (any, error) {
 	defer s.mu.Unlock()
 	p, err := s.tagged(in.ResourceArn)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkTagKeys(in.TagKeys); err != nil {
 		return nil, err
 	}
 	t := maps.Clone(p.Tags)
@@ -957,6 +1154,9 @@ func (p *Pool) prepare(cl *Client) error {
 	if err := p.checkProviders(cl); err != nil {
 		return err
 	}
+	if cl.TokenValidityUnits == nil {
+		cl.TokenValidityUnits = &TokenValidityUnits{}
+	}
 	cl.RefreshTokenValidity = cmp.Or(cl.RefreshTokenValidity, 30)
 	cl.AuthSessionValidity = cmp.Or(cl.AuthSessionValidity, 3)
 	cl.PreventUserExistenceErrors = cmp.Or(cl.PreventUserExistenceErrors, "LEGACY")
@@ -980,9 +1180,6 @@ func (s *Service) createUserPoolClient(c *core.Ctx, in *clientInput) (any, error
 	if in.GenerateSecret {
 		cl.ClientSecret = core.RandString(51, lowerNum)
 	}
-	if len(cl.ExplicitAuthFlows) == 0 { // AWS spells out the flows a new client gets
-		cl.ExplicitAuthFlows = slices.Clone(defaultFlows)
-	}
 	if err := p.prepare(cl); err != nil {
 		return nil, err
 	}
@@ -991,9 +1188,17 @@ func (s *Service) createUserPoolClient(c *core.Ctx, in *clientInput) (any, error
 }
 
 func (s *Service) describeUserPoolClient(c *core.Ctx, in *clientInput) (any, error) {
+	if in.UserPoolId == "" {
+		return nil, invalid("UserPoolId must not be null")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, cl, err := s.poolClient(in.UserPoolId, in.ClientId)
+	if e, ok := err.(*core.Error); ok && strings.HasPrefix(e.Msg, "User pool client ") { // a client of no pool is worded without its id
+		if _, _, found := s.client(in.ClientId); found != nil {
+			return nil, core.Errorf(400, "ResourceNotFoundException", "User pool client does not exist.")
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1047,8 +1252,9 @@ func (s *Service) deleteUserPoolClient(c *core.Ctx, in *clientInput) (any, error
 // ---- domains ----
 
 type domainInput struct {
-	Domain, UserPoolId string
-	CustomDomainConfig any
+	Domain, UserPoolId  string
+	CustomDomainConfig  any
+	ManagedLoginVersion int
 }
 
 func (s *Service) createUserPoolDomain(c *core.Ctx, in *domainInput) (any, error) {
@@ -1057,6 +1263,9 @@ func (s *Service) createUserPoolDomain(c *core.Ctx, in *domainInput) (any, error
 	p, err := s.pool(in.UserPoolId)
 	if err != nil {
 		return nil, err
+	}
+	if p.Domain == in.Domain {
+		return nil, invalid("Domain already exists.")
 	}
 	if p.Domain != "" {
 		return nil, invalid("User pool already has a domain configured.")
@@ -1067,10 +1276,11 @@ func (s *Service) createUserPoolDomain(c *core.Ctx, in *domainInput) (any, error
 		}
 	}
 	p.Domain, p.Custom = in.Domain, in.CustomDomainConfig
+	out := map[string]any{"ManagedLoginVersion": cmp.Or(in.ManagedLoginVersion, 1)}
 	if in.CustomDomainConfig != nil {
-		return map[string]string{"CloudFrontDomain": "d" + core.RandString(13, lowerNum) + ".cloudfront.net"}, nil
+		out["CloudFrontDomain"] = "d" + core.RandString(13, lowerNum) + ".cloudfront.net"
 	}
-	return nil, nil
+	return out, nil
 }
 
 // describeUserPoolDomain returns an empty description for unknown domains, as AWS does.
@@ -1129,7 +1339,7 @@ func (s *Service) server(in *ResourceServer) (*Pool, *ResourceServer, error) {
 	if rs := p.Servers[in.Identifier]; rs != nil {
 		return p, rs, nil
 	}
-	return nil, nil, core.Errorf(400, "ResourceNotFoundException", "Resource server %s does not exist.", in.Identifier)
+	return nil, nil, core.Errorf(400, "ResourceNotFoundException", "%s does not exist in user pool %s.", in.Identifier, p.ID)
 }
 
 func (s *Service) describeResourceServer(c *core.Ctx, in *ResourceServer) (any, error) {
@@ -1197,7 +1407,7 @@ func (s *Service) createGroup(c *core.Ctx, in *groupInput) (any, error) {
 		return nil, err
 	}
 	if p.Groups[in.GroupName] != nil {
-		return nil, core.Errorf(400, "GroupExistsException", "A group with the name %s already exists.", in.GroupName)
+		return nil, core.Errorf(400, "GroupExistsException", "A group with the name already exists.")
 	}
 	now := core.Time(time.Now())
 	g := &Group{GroupName: in.GroupName, UserPoolId: p.ID, Description: in.Description, RoleArn: in.RoleArn, Precedence: in.Precedence,
@@ -1264,6 +1474,9 @@ func (s *Service) listGroups(c *core.Ctx, in *listInput) (any, error) {
 	p, err := s.pool(in.UserPoolId)
 	if err != nil {
 		return nil, err
+	}
+	if _, ok := p.Groups[in.NextToken]; in.NextToken != "" && !ok {
+		return nil, invalid("Provided pagination token is invalid. Check the token and try your request again.")
 	}
 	names, next := page(slices.Collect(maps.Keys(p.Groups)), in.NextToken, in.Limit)
 	return withNext(map[string]any{"Groups": p.groupList(names)}, "NextToken", next), nil
@@ -1423,6 +1636,9 @@ func (u *User) detail(admin bool) map[string]any {
 	if u.Preferred != "" {
 		m["PreferredMfaSetting"] = u.Preferred
 	}
+	if len(u.MFAOpts) > 0 {
+		m["MFAOptions"] = u.MFAOpts
+	}
 	if admin {
 		m["UserCreateDate"], m["UserLastModifiedDate"], m["Enabled"], m["UserStatus"] = core.Time(u.Created), core.Time(u.Modified), u.Enabled, u.Status
 	}
@@ -1433,7 +1649,7 @@ var emailFormat = regexp.MustCompile(`^[^\s@]+@[^\s@]+$`)
 
 // checkAttrs rejects attributes the schema does not know, sub, and an email
 // that is not an address.
-func (p *Pool) checkAttrs(attrs []Attr) error {
+func (p *Pool) checkAttrs(attrs []Attr, update bool) error {
 	for _, a := range attrs {
 		switch {
 		case a.Name == "sub":
@@ -1441,7 +1657,48 @@ func (p *Pool) checkAttrs(attrs []Attr) error {
 		case a.Name == "email" && a.Value != "" && !emailFormat.MatchString(a.Value):
 			return invalid("Invalid email address format.")
 		case !slices.Contains(standardAttrs, a.Name) && p.def(a.Name) == nil:
+			if update {
+				return invalid("user.%s: Attribute does not exist in the schema.\n", a.Name)
+			}
 			return invalid("Attributes did not conform to the schema: %s: Attribute does not exist in the schema.", a.Name)
+		}
+		if d := p.def(a.Name); d != nil && a.Value != "" {
+			if err := d.check(a.Value, update); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// check holds a value to the bounds of its schema attribute. SignUp and AdminCreateUser word a refusal
+// differently from the update calls.
+func (d *SchemaAttribute) check(v string, update bool) error {
+	n := strings.TrimPrefix(d.Name, "custom:")
+	fail := func(rule, short string) error {
+		if update {
+			return invalid("user.%s: %s\n", d.Name, short)
+		}
+		return invalid("Attributes did not conform to the schema: Custom.User.%s: This attribute does not satisfy the %s validation defined in the schema.", n, rule)
+	}
+	if c, ok := d.StringAttributeConstraints.(map[string]any); ok && d.AttributeDataType == "String" {
+		if m, err := strconv.Atoi(fmt.Sprint(c["MaxLength"])); err == nil && len(v) > m {
+			return fail("MAX_LENGTH_VALIDATION", fmt.Sprintf("String must be no longer than %d characters", m))
+		}
+		if m, err := strconv.Atoi(fmt.Sprint(c["MinLength"])); err == nil && len(v) < m {
+			return fail("MIN_LENGTH_VALIDATION", fmt.Sprintf("String must be no shorter than %d characters", m))
+		}
+	}
+	if c, ok := d.NumberAttributeConstraints.(map[string]any); ok && d.AttributeDataType == "Number" {
+		x, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return invalid(`Attributes did not conform to the schema: 1 validation error detected: Value at 'Custom.User.%s' failed to satisfy constraint: Member must satisfy regular expression pattern: $|^[+-]?((\p{Nd}+(\.\p{Nd}*)?)|(\.\p{Nd}+))([eE][+-]?\p{Nd}+)?`, n)
+		}
+		if m, err := strconv.ParseFloat(fmt.Sprint(c["MaxValue"]), 64); err == nil && x > m {
+			return fail("MAX_VALUE_VALIDATION", fmt.Sprintf("Number must be less than %s", fmt.Sprint(c["MaxValue"])))
+		}
+		if m, err := strconv.ParseFloat(fmt.Sprint(c["MinValue"]), 64); err == nil && x < m {
+			return fail("MIN_VALUE_VALIDATION", fmt.Sprintf("Number must be greater than %s", fmt.Sprint(c["MinValue"])))
 		}
 	}
 	return nil
@@ -1453,7 +1710,7 @@ func (p *Pool) newUser(name string, attrs []Attr) (*User, error) {
 	if name == "" {
 		return nil, invalid("Username cannot be empty.")
 	}
-	if err := p.checkAttrs(attrs); err != nil {
+	if err := p.checkAttrs(attrs, false); err != nil {
 		return nil, err
 	}
 	m := attrMap(attrs)
@@ -1500,8 +1757,13 @@ func (p *Pool) unique(u *User) error {
 // unverified unless the same call verifies it, and gets a code when the pool
 // auto-verifies it.
 func (p *Pool) setAttrs(u *User, attrs []Attr, client string, meta map[string]string) ([]send, error) {
-	if err := p.checkAttrs(attrs); err != nil {
+	if err := p.checkAttrs(attrs, true); err != nil {
 		return nil, err
+	}
+	for _, a := range attrs {
+		if d := p.def(a.Name); d != nil && !d.Mutable {
+			return nil, invalid("user.%s: Attribute cannot be updated.\n", a.Name)
+		}
 	}
 	given := attrMap(attrs)
 	for _, a := range p.uniqueAttrs() {
@@ -1530,8 +1792,11 @@ func (p *Pool) setAttrs(u *User, attrs []Attr, client string, meta map[string]st
 
 func (p *Pool) deleteAttrs(u *User, names []string) error {
 	for _, n := range names {
-		if n == "sub" || p.def(n) != nil && p.def(n).Required {
-			return invalid("Cannot delete the required attribute %s", n)
+		switch d := p.def(n); {
+		case n == "sub" || d != nil && d.Required:
+			return invalid("Invalid user attributes: %s: The attribute %s is required", cmp.Or(map[string]string{"name": "name.formatted"}[n], n), cmp.Or(map[string]string{"name": "name.formatted"}[n], n))
+		case d == nil && !slices.Contains(standardAttrs, n):
+			return invalid("Invalid user attributes: Type for attribute {%s} could not be determined", n)
 		}
 	}
 	for _, n := range names {
@@ -1589,9 +1854,12 @@ func (s *Service) adminCreateUser(c *core.Ctx, in *userInput) (any, error) {
 	var u *User
 	if err == nil {
 		u, err = p.newUser(in.Username, in.UserAttributes)
+		if e, ok := err.(*core.Error); ok && e.Code == "UsernameExistsException" && strings.HasPrefix(e.Msg, "User already") {
+			err = core.Errorf(400, "UsernameExistsException", "User account already exists") // AdminCreateUser's own wording
+		}
 	}
 	if err == nil && in.TemporaryPassword != "" {
-		err = p.checkPolicy(in.TemporaryPassword)
+		err = rewordPolicy(p.checkPolicy(in.TemporaryPassword), "did not conform with password policy")
 	}
 	var pre *trig
 	if err == nil {
@@ -1657,6 +1925,9 @@ func (s *Service) adminDeleteUserAttributes(c *core.Ctx, in *userInput) (any, er
 }
 
 func (s *Service) adminSetUserPassword(c *core.Ctx, in *userInput) (any, error) {
+	if err := passwordShape("password", in.Password); err != nil {
+		return nil, err
+	}
 	return s.withUser(in, func(p *Pool, u *User) (any, error) {
 		if err := p.checkPolicy(in.Password); err != nil {
 			return nil, err
@@ -1724,13 +1995,30 @@ func (s *Service) adminUserGlobalSignOut(c *core.Ctx, in *userInput) (any, error
 
 func (s *Service) adminSetUserMFAPreference(c *core.Ctx, in *userInput) (any, error) {
 	return s.withUser(in, func(p *Pool, u *User) (any, error) {
-		u.setMFA(in)
-		return nil, nil
+		return nil, u.setMFA(in)
 	})
 }
 
-func (u *User) setMFA(in *userInput) {
-	for name, m := range map[string]*mfaSetting{"SMS_MFA": in.SMSMfaSettings, "SOFTWARE_TOKEN_MFA": in.SoftwareTokenMfaSettings} {
+func (u *User) setMFA(in *userInput) error {
+	sms, soft := in.SMSMfaSettings, in.SoftwareTokenMfaSettings
+	for _, m := range []*mfaSetting{sms, soft} {
+		if m != nil && m.PreferredMfa && !m.Enabled {
+			return invalid("Can't mark a disabled mfa as preferred")
+		}
+	}
+	if sms != nil && sms.PreferredMfa && soft != nil && soft.PreferredMfa {
+		return invalid("Two MFA types marked as preferred, only one is allowed.")
+	}
+	if sms != nil && sms.Enabled && u.Attrs["phone_number"] == "" {
+		return invalid("User does not have delivery config set to turn on SMS_MFA")
+	}
+	if soft != nil && soft.Enabled && u.TOTP == "" {
+		if u.TOTPNew != "" {
+			return invalid("User has not verified software token mfa")
+		}
+		return invalid("User does not have delivery config set to turn on SOFTWARE_TOKEN_MFA")
+	}
+	for name, m := range map[string]*mfaSetting{"SMS_MFA": sms, "SOFTWARE_TOKEN_MFA": soft} {
 		if m == nil {
 			continue
 		}
@@ -1746,13 +2034,14 @@ func (u *User) setMFA(in *userInput) {
 		}
 	}
 	slices.Sort(u.MFA)
+	return nil
 }
 
 // signOut revokes every session (refresh token and the tokens derived from it) of a user.
 func (p *Pool) signOut(username string) {
 	for k, x := range p.Sessions {
 		if x.Username == username {
-			delete(p.Sessions, k)
+			p.revoke(k, x.Username)
 		}
 	}
 }
@@ -1772,7 +2061,7 @@ func userFilter(f string) (func(*User) bool, error) {
 		return nil, invalid("Error while parsing filter.")
 	}
 	if !slices.Contains(filterable, m[1]) {
-		return nil, invalid("Invalid search attribute")
+		return nil, invalid("Input fails to satisfy the constraints.")
 	}
 	attr, prefix, want := m[1], m[2] == "^=", strings.ReplaceAll(m[3], `\"`, `"`)
 	return func(u *User) bool {
@@ -1784,6 +2073,9 @@ func userFilter(f string) (func(*User) bool, error) {
 			v = u.Status
 		case "status":
 			v = map[bool]string{true: "Enabled", false: "Disabled"}[u.Enabled]
+		}
+		if attr == "cognito:user_status" { // the status value is matched without regard to case
+			v, want = strings.ToLower(v), strings.ToLower(want)
 		}
 		if prefix {
 			return strings.HasPrefix(v, want)

@@ -9,6 +9,8 @@ import (
 	"bytes"
 	"cmp"
 	"compress/gzip"
+	crand "crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,10 +54,12 @@ type Stream struct {
 	Dest       map[string]any    `json:"dest"` // its configuration as sent, plus defaults
 	Version    int               `json:"version"`
 	Created    time.Time         `json:"created"`
+	Deleted    time.Time         `json:"deleted,omitzero"` // set by DeleteDeliveryStream: the stream reads DELETING for a moment
 	Updated    time.Time         `json:"updated,omitzero"`
 	Tags       map[string]string `json:"tags,omitempty"`
 	KeyType    string            `json:"keyType,omitempty"` // set while server-side encryption is on
 	KeyARN     string            `json:"keyArn,omitempty"`
+	KeyAt      time.Time         `json:"keyAt,omitzero"` // when encryption was last started: it reads ENABLING for a moment
 	Buf        [][]byte          `json:"buf,omitempty"`
 	BufSize    int               `json:"bufSize,omitempty"`
 	BufAt      time.Time         `json:"bufAt,omitzero"`       // arrival of the oldest buffered record
@@ -149,18 +154,51 @@ func (ds *Stream) arn() string {
 	return core.ARN("firehose", ds.Region, ds.Account, "deliverystream/"+ds.Name)
 }
 
-// stream finds the caller's stream; lock held.
-func (s *Service) stream(c *core.Ctx, name string) (*Stream, error) {
-	if ds := s.st.Streams[key(c.Account, c.Region, name)]; ds != nil {
-		return ds, nil
+// A new stream reads CREATING for this long, and a deleted one DELETING, as in AWS (which takes tens of
+// seconds; a few are enough for a caller to see the state).
+var (
+	creatingFor = 5 * time.Second
+	deletingFor = 3 * time.Second
+)
+
+// encStatus is ENABLING for a moment after encryption starts, then ENABLED.
+func (ds *Stream) encStatus() string {
+	if time.Since(ds.KeyAt) < creatingFor {
+		return "ENABLING"
 	}
-	return nil, core.Errorf(400, "ResourceNotFoundException", "Firehose stream %s under account %s not found.", name, c.Account)
+	return "ENABLED"
+}
+
+func (ds *Stream) status() string {
+	switch {
+	case !ds.Deleted.IsZero():
+		return "DELETING"
+	case time.Since(ds.Created) < creatingFor:
+		return "CREATING"
+	}
+	return "ACTIVE"
+}
+
+// stream finds the caller's stream; lock held. Operations that name the stream in the request say "Firehose
+// under account N not found."; put says "Firehose not found under account N." (putMsg).
+func (s *Service) stream(c *core.Ctx, name string) (*Stream, error) {
+	return s.find(c, name, "Firehose under account %s not found.")
+}
+
+func (s *Service) find(c *core.Ctx, name, msg string) (*Stream, error) {
+	if ds := s.st.Streams[key(c.Account, c.Region, name)]; ds != nil {
+		if ds.Deleted.IsZero() || time.Since(ds.Deleted) < deletingFor {
+			return ds, nil
+		}
+		delete(s.st.Streams, ds.key())
+	}
+	return nil, core.Errorf(400, "ResourceNotFoundException", msg, c.Account)
 }
 
 func (ds *Stream) encrypt(e *encryption) {
-	ds.KeyType, ds.KeyARN = "", ""
+	ds.KeyType, ds.KeyARN, ds.KeyAt = "", "", time.Time{}
 	if e != nil {
-		ds.KeyType, ds.KeyARN = cmp.Or(e.KeyType, "AWS_OWNED_CMK"), e.KeyARN
+		ds.KeyType, ds.KeyARN, ds.KeyAt = cmp.Or(e.KeyType, "AWS_OWNED_CMK"), e.KeyARN, time.Now()
 	}
 }
 
@@ -184,6 +222,7 @@ type target struct {
 	Prefix                string
 	CompressionFormat     string
 	FileExtension         string
+	CustomTimeZone        string
 	BufferingHints        struct{ SizeInMBs, IntervalInSeconds int }
 	EndpointConfiguration struct{ Url, AccessKey string }
 }
@@ -208,6 +247,7 @@ type streamInput struct {
 	DeliveryStreamEncryptionConfigurationInput *encryption
 	Tags                                       []tag
 	CurrentDeliveryStreamVersionId             string
+	DestinationId                              string
 	raw                                        map[string]any
 }
 
@@ -219,58 +259,77 @@ func (in *streamInput) UnmarshalJSON(b []byte) error {
 	return json.Unmarshal(b, &in.raw)
 }
 
-// destination finds the request's single "<Kind><suffix>" member.
-func destination(raw map[string]any, suffix string) (string, map[string]any, error) {
-	kind, cfg := "", map[string]any(nil)
+// destination finds the request's single "<Kind><suffix>" member and says which member it was.
+func destination(raw map[string]any, suffix string) (kind, member string, cfg map[string]any, err error) {
+	var kinds []string
 	for k, v := range raw {
 		if m, ok := v.(map[string]any); ok && strings.HasSuffix(k, suffix) {
-			if cfg != nil {
-				return "", nil, invalid("Only one destination can be configured.")
-			}
-			kind, cfg = strings.TrimSuffix(k, suffix), m
+			kind, member, cfg = strings.TrimSuffix(k, suffix), k, m
+			kinds = append(kinds, kind)
 		}
 	}
-	if cfg == nil {
-		return "", nil, invalid("Exactly one destination %s is required.", suffix)
+	switch {
+	case len(kinds) == 2 && slices.Contains(kinds, "S3") && slices.Contains(kinds, "ExtendedS3"):
+		return "", "", nil, invalid("Exactly one of S3%s or ExtendedS3%s must be specified.", suffix, suffix)
+	case len(kinds) != 1:
+		return "", "", nil, invalid("Exactly one destination %s is supported for a Firehose", strings.ToLower(strings.TrimPrefix(suffix, "Destination")))
 	}
-	return kind, cfg, nil
+	return kind, member, cfg, nil
 }
 
-// prepare checks what delivery needs and fills AWS's defaults (5 MiB, 300 s).
-// Only GZIP compression is applied; other formats are stored as given.
-func prepare(kind string, cfg map[string]any) error {
-	t := parse(cfg)
+// fill adds what AWS fills in a destination: buffering hints, compression, logging and encryption options, retry
+// options and the backup mode. Only GZIP compression is applied on delivery; other formats are stored as given.
+func fill(kind string, cfg map[string]any) {
 	switch kind {
 	case "S3", "ExtendedS3":
-		if !strings.HasPrefix(t.BucketARN, "arn:") {
-			return invalid("BucketARN must be an S3 bucket ARN, got %q.", t.BucketARN)
+		s3Like(cfg, enabled(cfg, "DynamicPartitioningConfiguration") || enabled(cfg, "DataFormatConversionConfiguration"))
+		if kind == "ExtendedS3" {
+			if cfg["S3BackupMode"] == nil {
+				cfg["S3BackupMode"] = "Disabled"
+			}
+			if dp := sub(cfg, "DynamicPartitioningConfiguration"); dp != nil && dp["Enabled"] == true && dp["RetryOptions"] == nil {
+				dp["RetryOptions"] = map[string]any{"DurationInSeconds": 300}
+			}
+			normalizeProcessors(cfg)
 		}
-		if cfg["CompressionFormat"] == nil {
-			cfg["CompressionFormat"] = "UNCOMPRESSED"
+		if bk := sub(cfg, "S3BackupConfiguration"); bk != nil {
+			s3Like(bk, false)
 		}
-	case "HttpEndpoint":
-		if t.EndpointConfiguration.Url == "" {
-			return invalid("EndpointConfiguration.Url is required.")
+	case "HttpEndpoint", "Iceberg":
+		bufferingDefaults(cfg, false)
+		if cfg["CloudWatchLoggingOptions"] == nil {
+			cfg["CloudWatchLoggingOptions"] = map[string]any{"Enabled": false}
 		}
-	default:
-		return nil
+		if cfg["RetryOptions"] == nil {
+			cfg["RetryOptions"] = map[string]any{"DurationInSeconds": 300}
+		}
+		if cfg["S3BackupMode"] == nil {
+			cfg["S3BackupMode"] = "FailedDataOnly"
+		}
+		if kind == "Iceberg" && cfg["AppendOnly"] == nil {
+			cfg["AppendOnly"] = false
+		}
+		if kind == "HttpEndpoint" {
+			rc := sub(cfg, "RequestConfiguration")
+			if rc == nil {
+				rc = map[string]any{}
+				cfg["RequestConfiguration"] = rc
+			}
+			if rc["ContentEncoding"] == nil {
+				rc["ContentEncoding"] = "NONE"
+			}
+			if rc["CommonAttributes"] == nil {
+				rc["CommonAttributes"] = []any{}
+			}
+		}
+		if s3 := sub(cfg, "S3Configuration"); s3 != nil {
+			s3Like(s3, false)
+		}
 	}
-	bh, _ := cfg["BufferingHints"].(map[string]any)
-	if bh == nil {
-		bh = map[string]any{}
-		cfg["BufferingHints"] = bh
-	}
-	if bh["SizeInMBs"] == nil {
-		bh["SizeInMBs"] = 5
-	}
-	if bh["IntervalInSeconds"] == nil {
-		bh["IntervalInSeconds"] = 300
-	}
-	return nil
 }
 
 // merge copies src into dst recursively, renaming …Update members to the
-// stored names (S3Update → S3Configuration).
+// stored names (S3Update → S3Configuration). Lists replace what was there.
 func merge(dst, src map[string]any) {
 	for k, v := range src {
 		switch k {
@@ -303,6 +362,9 @@ func asDescription(cfg map[string]any) map[string]any {
 			continue
 		case "S3Configuration":
 			k = "S3DestinationDescription"
+			if m, ok := v.(map[string]any); ok {
+				v = s3Compat(m)
+			}
 		case "S3BackupConfiguration":
 			k = "S3BackupDescription"
 		}
@@ -316,25 +378,28 @@ func asDescription(cfg map[string]any) map[string]any {
 
 func (ds *Stream) describe() map[string]any {
 	desc := asDescription(ds.Dest)
-	dest := map[string]any{"DestinationId": "destinationId-000000000001", ds.Kind + "DestinationDescription": desc}
+	dest := map[string]any{"DestinationId": destinationID, ds.Kind + "DestinationDescription": desc}
 	if ds.Kind == "S3" || ds.Kind == "ExtendedS3" { // AWS reports S3 destinations in both shapes
 		ext := maps.Clone(desc)
 		if _, set := ext["S3BackupMode"]; !set && ds.Kind == "ExtendedS3" {
 			ext["S3BackupMode"] = "Disabled"
 		}
-		dest["S3DestinationDescription"], dest["ExtendedS3DestinationDescription"] = desc, ext
+		dest["S3DestinationDescription"], dest["ExtendedS3DestinationDescription"] = s3Compat(desc), ext
 	}
 	enc := map[string]any{"Status": "DISABLED"}
 	if ds.KeyType != "" {
-		enc = map[string]any{"Status": "ENABLED", "KeyType": ds.KeyType}
+		enc = map[string]any{"Status": ds.encStatus(), "KeyType": ds.KeyType}
 		if ds.KeyARN != "" {
 			enc["KeyARN"] = ds.KeyARN
 		}
 	}
 	d := map[string]any{
-		"DeliveryStreamName": ds.Name, "DeliveryStreamARN": ds.arn(), "DeliveryStreamStatus": "ACTIVE", "DeliveryStreamType": ds.Type,
+		"DeliveryStreamName": ds.Name, "DeliveryStreamARN": ds.arn(), "DeliveryStreamStatus": ds.status(), "DeliveryStreamType": ds.Type,
 		"VersionId": strconv.Itoa(ds.Version), "CreateTimestamp": core.Unix(ds.Created), "Destinations": []any{dest},
-		"HasMoreDestinations": false, "DeliveryStreamEncryptionConfiguration": enc,
+		"HasMoreDestinations": false,
+	}
+	if ds.Source == nil { // encryption belongs to the direct put path: a Kinesis-sourced stream reports none
+		d["DeliveryStreamEncryptionConfiguration"] = enc
 	}
 	if !ds.Updated.IsZero() {
 		d["LastUpdateTimestamp"] = core.Unix(ds.Updated)
@@ -346,27 +411,212 @@ func (ds *Stream) describe() map[string]any {
 	return d
 }
 
+// destinationID is the id of a stream's one destination; AWS keeps it across updates.
+const destinationID = "destinationId-000000000001"
+
 // ---- operations ----
 
-var streamName = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,64}$`)
+func checkNameOnly(name string) error {
+	v := &verr{}
+	v.checkName("deliveryStreamName", name)
+	return v.err()
+}
+
+// iamRoles is what IAM offers: a role's trust policy.
+type iamRoles interface {
+	RoleTrust(account, name string) (trust string, maxSession int, ok bool)
+}
+
+// checkRole refuses a role Firehose cannot assume: a malformed ARN, a role that does not exist, or one whose
+// trust policy does not name firehose.amazonaws.com. Without IAM in the emulator it accepts any role.
+func (s *Service) checkRole(arn string) error {
+	if !roleRe.MatchString(arn) {
+		return core.Errorf(400, "InvalidParameterValueException", "Invalid role ARN.")
+	}
+	r, ok := s.hub.Service("iam").(iamRoles)
+	if !ok {
+		return nil
+	}
+	_, _, account, res, _ := core.ParseARN(arn)
+	trust, _, found := r.RoleTrust(account, res[strings.LastIndex(res, "/")+1:])
+	if !found || !strings.Contains(trust, "firehose.amazonaws.com") {
+		return invalid("Firehose is unable to assume role %s. Please check the role provided.", arn)
+	}
+	return nil
+}
+
+// checkEncryption checks a server-side encryption request.
+func (s *Service) checkEncryption(e *encryption) error {
+	if e == nil {
+		return nil
+	}
+	switch e.KeyType {
+	case "CUSTOMER_MANAGED_CMK":
+		if e.KeyARN == "" {
+			return invalid("KeyARN has to be specified when KeyType is CUSTOMER_MANAGED_CMK")
+		}
+		if k, ok := s.hub.Service("kms").(interface{ KeyEnabled(string) (bool, bool) }); ok {
+			if exists, on := k.KeyEnabled(e.KeyARN); !exists || !on {
+				return core.Errorf(400, "InvalidKMSResourceException", "AccessDenied by KMS while using the CMK. Check the key policy to ensure that the KMS grant related apis are allowed. Try again after the key policy has the right permissions.")
+			}
+		}
+	case "AWS_OWNED_CMK":
+		if e.KeyARN != "" {
+			return invalid("KeyARN must not be specified when KeyType is AWS_OWNED_CMK")
+		}
+	}
+	return nil
+}
+
+// checkDest applies the rules AWS enforces on a destination beyond its shape; roles lists the role ARNs to
+// try to assume. create is false for an update, whose cfg is the merged result and old the stored one.
+func (s *Service) checkDest(c *core.Ctx, kind string, raw, cfg map[string]any) error {
+	switch kind {
+	case "S3", "ExtendedS3":
+		if err := checkPrefixes(str(cfg, "Prefix"), str(cfg, "ErrorOutputPrefix")); err != nil {
+			return err
+		}
+		if enabled(cfg, "DynamicPartitioningConfiguration") {
+			bh := sub(cfg, "BufferingHints")
+			if n, ok := bh["SizeInMBs"].(float64); ok && n < 64 {
+				return invalid("BufferingHints.SizeInMBs must be at least 64 when Dynamic Partitioning is enabled.")
+			}
+			if n, ok := bh["IntervalInSeconds"].(float64); ok && n < 60 {
+				return invalid("BufferingHints.IntervalInSeconds must be at least 60 seconds when Dynamic Partitioning is enabled.")
+			}
+		}
+		if cf, _ := raw["CompressionFormat"].(string); enabled(cfg, "DataFormatConversionConfiguration") && cf != "" && cf != "UNCOMPRESSED" {
+			return invalid("The S3 destination's compression format must be set to UNCOMPRESSED when data format conversion is enabled. To enable compression within the converted output format, set the appropriate serialization option in the output format configuration.")
+		}
+	}
+	if list, _ := sub(cfg, "ProcessingConfiguration")["Processors"].([]any); len(list) > 0 {
+		for _, p := range list {
+			pm, _ := p.(map[string]any)
+			if str(pm, "Type") != "Lambda" {
+				continue
+			}
+			params, _ := pm["Parameters"].([]any)
+			if !slices.ContainsFunc(params, func(e any) bool { return str(e.(map[string]any), "ParameterName") == "LambdaArn" }) {
+				return invalid("LambdaArn is required when Lambda processor is used.")
+			}
+		}
+	}
+	switch kind {
+	case "Iceberg":
+		if str(cfg, "S3BackupMode") == "AllData" {
+			return invalid("S3BackupMode.AllData is not supported for Iceberg as destination.")
+		}
+		list, _ := cfg["DestinationTableConfigurationList"].([]any)
+		if len(list) != 1 && !hasProcessor(cfg, "Lambda", "MetadataExtraction") {
+			return invalid("A single default destination table configuration must be provided when both Lambda and MetadataExtraction processors are not provided")
+		}
+	}
+	return nil
+}
+
+func hasProcessor(cfg map[string]any, types ...string) bool {
+	list, _ := sub(cfg, "ProcessingConfiguration")["Processors"].([]any)
+	for _, p := range list {
+		if pm, ok := p.(map[string]any); ok && slices.Contains(types, str(pm, "Type")) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkIceberg makes sure every table an Iceberg destination writes to exists in Glue (when Glue runs).
+func (s *Service) checkIceberg(c *core.Ctx, cfg map[string]any) error {
+	role := str(cfg, "RoleARN")
+	deny := invalid("Role %s is not authorized to perform: glue:GetTable for the given table or the table does not exist.", role)
+	_, region, _, _, _ := core.ParseARN(str(sub(cfg, "CatalogConfiguration"), "CatalogARN"))
+	if region != "" && region != c.Region {
+		return deny
+	}
+	list, _ := cfg["DestinationTableConfigurationList"].([]any)
+	for _, e := range list {
+		em, _ := e.(map[string]any)
+		in := map[string]any{"DatabaseName": str(em, "DestinationDatabaseName"), "Name": str(em, "DestinationTableName")}
+		if err := s.hub.Call(c.Account, c.Region, "AWSGlue", "GetTable", in, nil); err != nil {
+			var ce *core.Error
+			if errors.As(err, &ce) && ce.Code == "ServiceNotEnabled" {
+				return nil
+			}
+			return deny
+		}
+	}
+	return nil
+}
 
 func (s *Service) createDeliveryStream(c *core.Ctx, in *streamInput) (any, error) {
-	if !streamName.MatchString(in.DeliveryStreamName) {
-		return nil, invalid("Firehose stream name %q must match [a-zA-Z0-9_.-]{1,64}.", in.DeliveryStreamName)
+	typ := cmp.Or(in.DeliveryStreamType, "DirectPut")
+	v := &verr{}
+	v.checkName("deliveryStreamName", in.DeliveryStreamName)
+	if !inSet("[DirectPut, KinesisStreamAsSource, MSKAsSource, DatabaseAsSource]", typ) { // AWS words this one without the count
+		return nil, core.Errorf(400, "ValidationException", "Value at 'deliveryStreamType' failed to satisfy constraint: Member must satisfy enum value set: [DirectPut, KinesisStreamAsSource, MSKAsSource, DatabaseAsSource]")
 	}
-	kind, cfg, err := destination(in.raw, "DestinationConfiguration")
-	if err != nil {
-		return nil, err
+	if src := in.KinesisStreamSourceConfiguration; src != nil && typ == "KinesisStreamAsSource" {
+		v.pattern("kinesisStreamSourceConfiguration.kinesisStreamARN", src.KinesisStreamARN, kinesisRe, `arn:.*:kinesis:[a-zA-Z0-9\-]+:\d{12}:stream/[a-zA-Z0-9_.-]+`)
 	}
-	if err := prepare(kind, cfg); err != nil {
-		return nil, err
-	}
-	ds := &Stream{Name: in.DeliveryStreamName, Account: c.Account, Region: c.Region, Type: cmp.Or(in.DeliveryStreamType, "DirectPut"),
-		Kind: kind, Dest: cfg, Version: 1, Created: time.Now().UTC(), Tags: map[string]string{}}
-	if ds.Type == "KinesisStreamAsSource" {
-		if in.KinesisStreamSourceConfiguration == nil || in.KinesisStreamSourceConfiguration.KinesisStreamARN == "" {
-			return nil, invalid("KinesisStreamSourceConfiguration.KinesisStreamARN is required for KinesisStreamAsSource.")
+	var userTags []tag
+	for _, t := range in.Tags {
+		if !strings.HasPrefix(t.Key, "aws:") {
+			userTags = append(userTags, t)
 		}
+	}
+	v.checkTags("tags", userTags)
+	kind, member, cfg, derr := destination(in.raw, "DestinationConfiguration")
+	if derr == nil {
+		v.checkDestination(kind, member, cfg, true)
+	}
+	if err := v.err(); err != nil {
+		return nil, err
+	}
+	if typ == "KinesisStreamAsSource" && (in.KinesisStreamSourceConfiguration == nil || in.KinesisStreamSourceConfiguration.KinesisStreamARN == "") {
+		return nil, invalid("KinesisSourceStreamConfig is mandatory for KinesisStreamAsSource stream type.")
+	}
+	if derr != nil {
+		return nil, derr
+	}
+	if len(userTags) != len(in.Tags) {
+		return nil, invalid("Some tag keys in the request started with 'aws:'. System tags cannot be modified.")
+	}
+	if err := s.checkDest(c, kind, cfg, cfg); err != nil {
+		return nil, err
+	}
+	// The roles Firehose must assume: the destination's, its S3 configuration's and the Kinesis source's.
+	roles := []string{str(cfg, "RoleARN"), str(sub(cfg, "S3Configuration"), "RoleARN")}
+	if typ == "KinesisStreamAsSource" {
+		roles = append(roles, in.KinesisStreamSourceConfiguration.RoleARN)
+	}
+	for _, r := range roles {
+		if r == "" {
+			continue
+		}
+		if err := s.checkRole(r); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.checkEncryption(in.DeliveryStreamEncryptionConfigurationInput); err != nil {
+		return nil, err
+	}
+	if typ == "KinesisStreamAsSource" {
+		arn := in.KinesisStreamSourceConfiguration.KinesisStreamARN
+		_, region, account, res, _ := core.ParseARN(arn)
+		err := s.hub.Call(account, region, "Kinesis_20131202", "DescribeStreamSummary", map[string]any{"StreamARN": arn}, nil)
+		var ce *core.Error
+		if errors.As(err, &ce) && ce.Code == "ResourceNotFoundException" {
+			return nil, invalid("Stream %s under account %s not found.", strings.TrimPrefix(res, "stream/"), account)
+		}
+	}
+	if kind == "Iceberg" {
+		if err := s.checkIceberg(c, cfg); err != nil {
+			return nil, err
+		}
+	}
+	fill(kind, cfg)
+	ds := &Stream{Name: in.DeliveryStreamName, Account: c.Account, Region: c.Region, Type: typ,
+		Kind: kind, Dest: cfg, Version: 1, Created: time.Now().UTC(), Tags: map[string]string{}}
+	if typ == "KinesisStreamAsSource" {
 		ds.Source = in.KinesisStreamSourceConfiguration
 	}
 	ds.encrypt(in.DeliveryStreamEncryptionConfigurationInput)
@@ -375,14 +625,17 @@ func (s *Service) createDeliveryStream(c *core.Ctx, in *streamInput) (any, error
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.st.Streams[ds.key()] != nil {
-		return nil, core.Errorf(400, "ResourceInUseException", "Firehose stream %s under account %s already exists.", ds.Name, ds.Account)
+	if old := s.st.Streams[ds.key()]; old != nil && (old.Deleted.IsZero() || time.Since(old.Deleted) < deletingFor) {
+		return nil, core.Errorf(400, "ResourceInUseException", "Firehose %s under accountId %s already exists", ds.Name, ds.Account)
 	}
 	s.st.Streams[ds.key()] = ds
 	return map[string]string{"DeliveryStreamARN": ds.arn()}, nil
 }
 
 func (s *Service) describeDeliveryStream(c *core.Ctx, in *struct{ DeliveryStreamName string }) (any, error) {
+	if err := checkNameOnly(in.DeliveryStreamName); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ds, err := s.stream(c, in.DeliveryStreamName)
@@ -395,43 +648,78 @@ func (s *Service) describeDeliveryStream(c *core.Ctx, in *struct{ DeliveryStream
 func (s *Service) listDeliveryStreams(c *core.Ctx, in *struct {
 	DeliveryStreamType               string
 	ExclusiveStartDeliveryStreamName string
-	Limit                            int
+	Limit                            *int
 }) (any, error) {
+	v := &verr{}
+	if in.ExclusiveStartDeliveryStreamName != "" {
+		v.checkName("exclusiveStartDeliveryStreamName", in.ExclusiveStartDeliveryStreamName)
+	}
+	if in.Limit != nil {
+		if *in.Limit < 1 {
+			v.add("limit", "Member must have value greater than or equal to 1")
+		}
+		if *in.Limit > 10000 {
+			v.add("limit", "Member must have value less than or equal to 10000")
+		}
+	}
+	if err := v.err(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	names := []string{}
 	for _, ds := range s.st.Streams {
 		if ds.Account == c.Account && ds.Region == c.Region && ds.Name > in.ExclusiveStartDeliveryStreamName &&
+			(ds.Deleted.IsZero() || time.Since(ds.Deleted) < deletingFor) &&
 			(in.DeliveryStreamType == "" || in.DeliveryStreamType == ds.Type) {
 			names = append(names, ds.Name)
 		}
 	}
 	sort.Strings(names)
-	limit := cmp.Or(in.Limit, 10)
-	if limit < 1 {
-		return nil, invalid("Limit must be at least 1.")
+	limit := 10
+	if in.Limit != nil {
+		limit = *in.Limit
 	}
 	more := len(names) > limit
 	return map[string]any{"DeliveryStreamNames": names[:min(len(names), limit)], "HasMoreDeliveryStreams": more}, nil
 }
 
 func (s *Service) deleteDeliveryStream(c *core.Ctx, in *struct{ DeliveryStreamName string }) (any, error) {
+	if err := checkNameOnly(in.DeliveryStreamName); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ds, err := s.stream(c, in.DeliveryStreamName)
 	if err != nil {
 		return nil, err
 	}
-	delete(s.st.Streams, ds.key()) // unflushed records go with it, as AWS gives no guarantee
+	if st := ds.status(); st == "CREATING" {
+		return nil, core.Errorf(400, "ResourceInUseException", "Firehose %s under account %s cannot be deleted in %s state", ds.Name, c.Account, st)
+	}
+	// The stream reads DELETING for a moment, then goes. Unflushed records go with it, as AWS gives no guarantee.
+	ds.Deleted, ds.Buf, ds.BufSize = time.Now().UTC(), nil, 0
 	return nil, nil
 }
+
+// esKinds are the destinations that cannot be switched to or from another type.
+var esKinds = []string{"Elasticsearch", "Amazonopensearchservice", "AmazonOpenSearchServerless"}
 
 // updateDestination merges into the current destination when the type is the
 // same (S3 and ExtendedS3 count as one) and replaces it otherwise.
 func (s *Service) updateDestination(c *core.Ctx, in *streamInput) (any, error) {
-	kind, upd, err := destination(in.raw, "DestinationUpdate")
-	if err != nil {
+	v := &verr{}
+	v.checkName("deliveryStreamName", in.DeliveryStreamName)
+	v.pattern("currentDeliveryStreamVersionId", in.CurrentDeliveryStreamVersionId, versionRe, "[0-9]+")
+	kind, member, upd, derr := destination(in.raw, "DestinationUpdate")
+	if derr == nil {
+		v.checkDestination(kind, member, upd, false)
+	}
+	if err := v.err(); err != nil {
 		return nil, err
+	}
+	if derr != nil {
+		return nil, derr
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -439,21 +727,60 @@ func (s *Service) updateDestination(c *core.Ctx, in *streamInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if st := ds.status(); st != "ACTIVE" {
+		return nil, core.Errorf(400, "ResourceInUseException", "Cannot update firehose: %s when it is in %s status", ds.Name, st)
+	}
 	if in.CurrentDeliveryStreamVersionId != strconv.Itoa(ds.Version) {
-		return nil, core.Errorf(400, "ConcurrentModificationException", "Version %q is not the current version %d of Firehose stream %s.", in.CurrentDeliveryStreamVersionId, ds.Version, ds.Name)
+		return nil, core.Errorf(400, "ConcurrentModificationException", "Cannot update firehose: %s since the current version id: %d and specified version id: %s do not match", ds.Name, ds.Version, in.CurrentDeliveryStreamVersionId)
+	}
+	if in.DestinationId != destinationID {
+		return nil, invalid("Destination Id %s not found", in.DestinationId)
 	}
 	isS3 := func(k string) bool { return k == "S3" || k == "ExtendedS3" }
+	same := kind == ds.Kind || isS3(kind) && isS3(ds.Kind)
+	switch {
+	case same:
+	case slices.Contains(esKinds, kind) || slices.Contains(esKinds, ds.Kind):
+		return nil, invalid("Changing the destination type to/from Elasticsearch/Amazonopensearchservice/AmazonOpenSearchServerless from/to other destinations is not supported at this time.")
+	case kind == "HttpEndpoint" || ds.Kind == "HttpEndpoint":
+		return nil, invalid("Changing the destination type to or from HttpEndpoint is not supported at this time.")
+	case kind == "Iceberg" || ds.Kind == "Iceberg":
+		return nil, invalid("Changing the destination type to or from Iceberg is not supported at this time.")
+	}
 	dest := map[string]any{}
-	if kind == ds.Kind || isS3(kind) && isS3(ds.Kind) {
+	if same {
 		merge(dest, ds.Dest) // deep copy, so a failed update leaves the stream alone
 		if kind != ds.Kind {
 			kind = "ExtendedS3"
 		}
+		if dp, ok := sub(upd, "DynamicPartitioningConfiguration")["Enabled"].(bool); ok && dp != enabled(ds.Dest, "DynamicPartitioningConfiguration") {
+			return nil, invalid("Enabling or disabling Dynamic Partitioning is not supported at the moment")
+		}
+		if str(upd, "S3BackupMode") == "Disabled" && str(ds.Dest, "S3BackupMode") == "Enabled" {
+			return nil, invalid("Disabling S3 backup is not currently supported.")
+		}
 	}
 	merge(dest, upd)
-	if err := prepare(kind, dest); err != nil {
+	if pc := sub(upd, "ProcessingConfiguration"); pc != nil && pc["Processors"] == nil { // an update that names no processors clears them
+		sub(dest, "ProcessingConfiguration")["Processors"] = []any{}
+	}
+	if err := s.checkDest(c, kind, upd, dest); err != nil {
 		return nil, err
 	}
+	for _, r := range []string{str(upd, "RoleARN"), str(sub(upd, "S3Update"), "RoleARN")} {
+		if r == "" {
+			continue
+		}
+		if err := s.checkRole(r); err != nil {
+			return nil, err
+		}
+	}
+	if kind == "Iceberg" {
+		if err := s.checkIceberg(c, dest); err != nil {
+			return nil, err
+		}
+	}
+	fill(kind, dest)
 	ds.Kind, ds.Dest = kind, dest
 	ds.Version++
 	ds.Updated = time.Now().UTC()
@@ -462,24 +789,58 @@ func (s *Service) updateDestination(c *core.Ctx, in *streamInput) (any, error) {
 
 func (s *Service) putRecord(c *core.Ctx, in *struct {
 	DeliveryStreamName string
-	Record             struct{ Data []byte }
+	Record             *struct{ Data []byte }
 }) (any, error) {
-	ids, enc, err := s.put(c, in.DeliveryStreamName, [][]byte{in.Record.Data})
+	v := &verr{}
+	v.checkName("deliveryStreamName", in.DeliveryStreamName)
+	if in.Record == nil {
+		v.add("record", "Member must not be null")
+	} else if len(in.Record.Data) > maxRecord {
+		v.add("record.data", "Member must have length less than or equal to 1024000")
+	}
+	if err := v.err(); err != nil {
+		return nil, err
+	}
+	ids, enc, err := s.put(c, in.DeliveryStreamName, [][]byte{in.Record.Data}, true)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"RecordId": ids[0], "Encrypted": enc}, nil
 }
 
+const (
+	maxRecord = 1000 << 10 // 1,024,000 bytes: Firehose's record size limit
+	maxBatch  = 4 << 20    // PutRecordBatch's total size limit
+)
+
 func (s *Service) putRecordBatch(c *core.Ctx, in *struct {
 	DeliveryStreamName string
 	Records            []struct{ Data []byte }
 }) (any, error) {
+	v := &verr{}
+	v.checkName("deliveryStreamName", in.DeliveryStreamName)
+	switch {
+	case len(in.Records) < 1:
+		v.add("records", "Member must have length greater than or equal to 1")
+	case len(in.Records) > 500:
+		v.add("records", "Member must have length less than or equal to 500")
+	}
+	total := 0
 	recs := make([][]byte, len(in.Records))
 	for i, r := range in.Records {
 		recs[i] = r.Data
+		total += len(r.Data)
+		if len(r.Data) > maxRecord {
+			v.add(fmt.Sprintf("records.%d.member.data", i+1), "Member must have length less than or equal to 1024000")
+		}
 	}
-	ids, enc, err := s.put(c, in.DeliveryStreamName, recs)
+	if err := v.err(); err != nil {
+		return nil, err
+	}
+	if total > maxBatch {
+		return nil, invalid("Records size exceeds 4 MB limit")
+	}
+	ids, enc, err := s.put(c, in.DeliveryStreamName, recs, true)
 	if err != nil {
 		return nil, err
 	}
@@ -490,36 +851,44 @@ func (s *Service) putRecordBatch(c *core.Ctx, in *struct {
 	return map[string]any{"FailedPutCount": 0, "Encrypted": enc, "RequestResponses": res}, nil
 }
 
-// put buffers records on a Direct PUT stream.
-func (s *Service) put(c *core.Ctx, name string, recs [][]byte) (ids []string, encrypted bool, err error) {
-	if len(recs) < 1 || len(recs) > 500 {
-		return nil, false, invalid("A batch must have between 1 and 500 records, got %d.", len(recs))
-	}
-	for _, r := range recs {
-		if len(r) > 1000<<10 {
-			return nil, false, invalid("Record size %d exceeds the 1000 KiB limit.", len(r))
-		}
-	}
+// put buffers records on a Direct PUT stream. api is true for a PutRecord call from a client; records
+// another service hands over (EventBridge, SNS, CloudWatch Logs…) skip the checks made on clients.
+func (s *Service) put(c *core.Ctx, name string, recs [][]byte, api bool) (ids []string, encrypted bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ds, err := s.stream(c, name)
+	ds, err := s.find(c, name, "Firehose not found under account %s.")
 	if err != nil {
 		return nil, false, err
 	}
-	if ds.Type == "KinesisStreamAsSource" {
-		return nil, false, invalid("This operation is not permitted on KinesisStreamAsSource delivery stream type.")
+	if api {
+		if ds.status() == "CREATING" {
+			return nil, false, core.Errorf(400, "ResourceNotFoundException", "Firehose %s is not active in %s account.", ds.Name, c.Account)
+		}
+		if ds.Type == "KinesisStreamAsSource" {
+			return nil, false, invalid("This operation is not permitted on KinesisStreamAsSource delivery stream type.")
+		}
+		if hasProcessor(ds.Dest, "Decompression") && enabled(ds.Dest, "ProcessingConfiguration") {
+			return nil, false, core.Errorf(400, "InvalidSourceException", "Put to Firehose failed for AccountId: %s, FirehoseName: %s because the request is not originating from CloudWatch.", c.Account, ds.Name)
+		}
 	}
 	ds.add(recs)
 	for range recs {
-		ids = append(ids, core.NewID())
+		ids = append(ids, recordID())
 	}
 	return ids, ds.KeyType != "", nil
+}
+
+// recordID is an opaque id like AWS's: 64 random bytes in standard base64.
+func recordID() string {
+	b := make([]byte, 64)
+	crand.Read(b)
+	return base64.StdEncoding.EncodeToString(b)
 }
 
 // deliver takes one record from another service (EventBridge, SNS, IoT…).
 func (s *Service) deliver(arn string, m *core.Message) error {
 	_, region, account, res, _ := core.ParseARN(arn)
-	_, _, err := s.put(&core.Ctx{Account: account, Region: region}, strings.TrimPrefix(res, "deliverystream/"), [][]byte{[]byte(m.Body)})
+	_, _, err := s.put(&core.Ctx{Account: account, Region: region}, strings.TrimPrefix(res, "deliverystream/"), [][]byte{[]byte(m.Body)}, false)
 	return err
 }
 
@@ -528,8 +897,39 @@ func (s *Service) tags(c *core.Ctx, in *struct {
 	Tags                 []tag
 	TagKeys              []string
 	ExclusiveStartTagKey string
-	Limit                int
+	Limit                *int
 }) (any, error) {
+	v := &verr{}
+	v.checkName("deliveryStreamName", in.DeliveryStreamName)
+	switch c.Op {
+	case "TagDeliveryStream":
+		if in.Tags == nil {
+			v.add("tags", "Member must not be null")
+		}
+		v.checkTags("tags", in.Tags)
+	case "UntagDeliveryStream":
+		if len(in.TagKeys) > 50 {
+			v.add("tagKeys", "Member must have length less than or equal to 50")
+		}
+		for _, k := range in.TagKeys {
+			if k == "" || len(k) > 128 || !tagKeyRe.MatchString(k) || strings.HasPrefix(k, "aws:") {
+				v.add("tagKeys", "Member must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: "+tagKeyShown+"]")
+				break
+			}
+		}
+	default:
+		if in.Limit != nil {
+			if *in.Limit < 1 {
+				v.add("limit", "Member must have value greater than or equal to 1")
+			}
+			if *in.Limit > 50 {
+				v.add("limit", "Member must have value less than or equal to 50")
+			}
+		}
+	}
+	if err := v.err(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ds, err := s.stream(c, in.DeliveryStreamName)
@@ -540,6 +940,17 @@ func (s *Service) tags(c *core.Ctx, in *struct {
 	case "TagDeliveryStream":
 		if ds.Tags == nil {
 			ds.Tags = map[string]string{}
+		}
+		if len(ds.Tags) > 50 || len(ds.Tags)+len(in.Tags) > 50 {
+			n := 0
+			for _, t := range in.Tags {
+				if _, have := ds.Tags[t.Key]; !have {
+					n++
+				}
+			}
+			if len(ds.Tags)+n > 50 {
+				return nil, core.Errorf(400, "LimitExceededException", "You have exceeded the limit of 50 tags per delivery stream.")
+			}
 		}
 		for _, t := range in.Tags {
 			ds.Tags[t.Key] = t.Value
@@ -557,9 +968,9 @@ func (s *Service) tags(c *core.Ctx, in *struct {
 			list = append(list, tag{k, ds.Tags[k]})
 		}
 	}
-	limit := cmp.Or(in.Limit, 50)
-	if limit < 1 {
-		return nil, invalid("Limit must be at least 1.")
+	limit := 50
+	if in.Limit != nil {
+		limit = *in.Limit
 	}
 	return map[string]any{"Tags": list[:min(len(list), limit)], "HasMoreTags": len(list) > limit}, nil
 }
@@ -569,13 +980,35 @@ func (s *Service) encryption(c *core.Ctx, in *struct {
 	DeliveryStreamName                         string
 	DeliveryStreamEncryptionConfigurationInput *encryption
 }) (any, error) {
+	if err := checkNameOnly(in.DeliveryStreamName); err != nil {
+		return nil, err
+	}
+	start := c.Op == "StartDeliveryStreamEncryption"
+	if start {
+		if err := s.checkEncryption(in.DeliveryStreamEncryptionConfigurationInput); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ds, err := s.stream(c, in.DeliveryStreamName)
+	ds, err := s.find(c, in.DeliveryStreamName, "Firehose under accountId %s not found")
 	if err != nil {
 		return nil, err
 	}
-	if c.Op == "StopDeliveryStreamEncryption" {
+	if start && ds.Source != nil {
+		return nil, invalid("Cannot enable encryption for a delivery stream %s with delivery stream type KinesisStreamAsSource", ds.Name)
+	}
+	verb := map[bool]string{true: "enable", false: "disable"}[start]
+	if st := ds.status(); st != "ACTIVE" {
+		return nil, core.Errorf(400, "ResourceInUseException", "Cannot %s encryption on firehose: %s when it is in %s status", verb, ds.Name, st)
+	}
+	if ds.KeyType != "" && ds.encStatus() == "ENABLING" {
+		return nil, core.Errorf(400, "ResourceInUseException", "Cannot %s encryption on firehose: %s when encryption is in ENABLING status", verb, ds.Name)
+	}
+	if !start {
+		if ds.KeyType == "" {
+			return nil, invalid("Cannot disable encryption on firehose: %s when encryption is already disabled", ds.Name)
+		}
 		ds.encrypt(nil)
 	} else {
 		ds.encrypt(cmp.Or(in.DeliveryStreamEncryptionConfigurationInput, &encryption{}))
@@ -650,8 +1083,85 @@ func (s *Service) send(b *batch) error {
 	return nil
 }
 
-// javaTime turns the Java date pattern of !{timestamp:…} into a Go layout (the letters Firehose docs use).
-var javaTime = strings.NewReplacer("yyyy", "2006", "yy", "06", "MM", "01", "dd", "02", "HH", "15", "mm", "04", "ss", "05")
+// javaFormat formats t with the Java DateTimeFormatter pattern of !{timestamp:…}: runs of the letters
+// y M d D H h m s S a E, and 'quoted text' copied as it is (” is one quote). Other letters stay as written.
+func javaFormat(layout string, t time.Time) string {
+	var out strings.Builder
+	rs := []rune(layout)
+	for i := 0; i < len(rs); {
+		c := rs[i]
+		if c == '\'' {
+			i++
+			if i < len(rs) && rs[i] == '\'' {
+				out.WriteRune('\'')
+				i++
+				continue
+			}
+			for i < len(rs) {
+				if rs[i] == '\'' {
+					if i+1 < len(rs) && rs[i+1] == '\'' {
+						out.WriteRune('\'')
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				out.WriteRune(rs[i])
+				i++
+			}
+			continue
+		}
+		n := 1
+		for i+n < len(rs) && rs[i+n] == c {
+			n++
+		}
+		i += n
+		num := func(v int) string { return fmt.Sprintf("%0*d", n, v) }
+		switch c {
+		case 'y', 'u':
+			if n == 2 {
+				fmt.Fprintf(&out, "%02d", t.Year()%100)
+			} else {
+				out.WriteString(num(t.Year()))
+			}
+		case 'M':
+			switch {
+			case n == 3:
+				out.WriteString(t.Month().String()[:3])
+			case n >= 4:
+				out.WriteString(t.Month().String())
+			default:
+				out.WriteString(num(int(t.Month())))
+			}
+		case 'd':
+			out.WriteString(num(t.Day()))
+		case 'D':
+			out.WriteString(num(t.YearDay()))
+		case 'H':
+			out.WriteString(num(t.Hour()))
+		case 'h':
+			out.WriteString(num((t.Hour()+11)%12 + 1))
+		case 'm':
+			out.WriteString(num(t.Minute()))
+		case 's':
+			out.WriteString(num(t.Second()))
+		case 'S':
+			out.WriteString(fmt.Sprintf("%09d", t.Nanosecond())[:min(n, 9)])
+		case 'a':
+			out.WriteString(t.Format("PM"))
+		case 'E':
+			if n <= 3 {
+				out.WriteString(t.Weekday().String()[:3])
+			} else {
+				out.WriteString(t.Weekday().String())
+			}
+		default:
+			out.WriteString(strings.Repeat(string(c), n))
+		}
+	}
+	return out.String()
+}
 
 var prefixExpr = regexp.MustCompile(`!\{(timestamp:[^}]*|firehose:random-string)\}`)
 
@@ -664,7 +1174,7 @@ func expandPrefix(prefix string, at time.Time) (string, bool) {
 	}
 	return prefixExpr.ReplaceAllStringFunc(prefix, func(e string) string {
 		if layout, ok := strings.CutPrefix(e[2:len(e)-1], "timestamp:"); ok {
-			return at.Format(javaTime.Replace(layout))
+			return javaFormat(layout, at)
 		}
 		const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 		r := make([]byte, 11)
@@ -690,6 +1200,11 @@ func (s *Service) toS3(b *batch) error {
 		data, ext = buf.Bytes(), cmp.Or(ext, ".gz")
 	}
 	at := b.at.UTC()
+	if tz := b.t.CustomTimeZone; tz != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			at = at.In(loc)
+		}
+	}
 	prefix, custom := expandPrefix(b.t.Prefix, at)
 	dated := at.Format("2006/01/02/15/")
 	if custom {

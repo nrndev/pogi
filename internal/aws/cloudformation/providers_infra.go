@@ -229,6 +229,42 @@ func init() {
 		},
 	})
 
+	// a report group and a fleet are named by their ARN
+	register("AWS::CodeBuild::ReportGroup", &provider{
+		create: func(c *pctx, p map[string]any) (string, map[string]any, error) {
+			in := camel(pick(p, "Type", "ExportConfig"), false).(map[string]any)
+			in["name"] = or(str(p["Name"]), c.name(128, false))
+			if t := tagList(p["Tags"]); len(t) > 0 {
+				in["tags"] = camel(any(toAny(t)), false)
+			}
+			var out struct{ ReportGroup struct{ Arn string } }
+			if err := c.call(buildT, "CreateReportGroup", in, &out); err != nil {
+				return "", nil, err
+			}
+			return out.ReportGroup.Arn, map[string]any{"Arn": out.ReportGroup.Arn}, nil
+		},
+		del: func(c *pctx, phys string, p map[string]any) error {
+			return c.call(buildT, "DeleteReportGroup", map[string]any{"arn": phys, "deleteReports": p["DeleteReports"] == true}, nil)
+		},
+	})
+	register("AWS::CodeBuild::Fleet", &provider{
+		create: func(c *pctx, p map[string]any) (string, map[string]any, error) {
+			in := camel(pick(p, "BaseCapacity", "EnvironmentType", "ComputeType", "ComputeConfiguration", "ScalingConfiguration", "OverflowBehavior", "VpcConfig", "ImageId", "FleetServiceRole"), false).(map[string]any)
+			in["name"] = or(str(p["Name"]), c.name(128, false))
+			if t := tagList(p["Tags"]); len(t) > 0 {
+				in["tags"] = camel(any(toAny(t)), false)
+			}
+			var out struct{ Fleet struct{ Arn string } }
+			if err := c.call(buildT, "CreateFleet", in, &out); err != nil {
+				return "", nil, err
+			}
+			return out.Fleet.Arn, map[string]any{"Arn": out.Fleet.Arn}, nil
+		},
+		del: func(c *pctx, phys string, p map[string]any) error {
+			return c.call(buildT, "DeleteFleet", map[string]any{"arn": phys}, nil)
+		},
+	})
+
 	// ---- CodePipeline ----
 	pipelineBody := func(p map[string]any, name string) map[string]any {
 		pl := camel(pick(p, "RoleArn", "ArtifactStore", "ArtifactStores", "Stages", "RestartExecutionOnUpdate", "Variables", "Triggers"), false).(map[string]any)

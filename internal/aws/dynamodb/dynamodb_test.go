@@ -91,7 +91,7 @@ func TestTables(t *testing.T) {
 	in := def("users", "id", "")
 	in.Tags = []types.Tag{{Key: aws.String("team"), Value: aws.String("core")}}
 	created := must(c.CreateTable(ctx, in)).TableDescription
-	if created.TableStatus != types.TableStatusActive || *created.TableArn != "arn:aws:dynamodb:us-east-1:000000000000:table/users" ||
+	if created.TableStatus != types.TableStatusCreating || *created.TableArn != "arn:aws:dynamodb:us-east-1:000000000000:table/users" ||
 		created.BillingModeSummary.BillingMode != types.BillingModePayPerRequest || created.TableId == nil || created.CreationDateTime == nil {
 		t.Fatalf("created = %+v", created)
 	}
@@ -104,7 +104,7 @@ func TestTables(t *testing.T) {
 	bad := def("bad", "id", "")
 	bad.KeySchema[0].AttributeName = aws.String("other")
 	_, err := c.CreateTable(ctx, bad)
-	wantValidation(t, err, "AttributeDefinitions")
+	wantValidation(t, err, "no definition")
 
 	prov := def("orders", "id", "n")
 	prov.BillingMode = ""
@@ -267,8 +267,10 @@ func TestItems(t *testing.T) {
 		{&dynamodb.PutItemInput{Item: av{"id": N("1")}}, "Type mismatch for key id"},
 		{&dynamodb.PutItemInput{Item: av{"x": S("1")}}, "Missing the key id"},
 		{&dynamodb.PutItemInput{Item: av{"id": S("")}}, "cannot contain an empty string value"},
-		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("12abc")}}, "cannot be converted into a number"},
-		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e999999999")}}, "cannot be converted into a number"},
+		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("12abc")}}, "cannot be converted to a numeric value"},
+		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e999999999")}}, "Number overflow"},
+		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e-99999")}}, "Number underflow"},
+		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e99999999999")}}, "cannot be converted to a numeric value: 1e99999999999"},
 		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e126")}}, "Number overflow"},
 		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e-131")}}, "Number underflow"},
 		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1234567890123456789012345678901234567890")}}, "38 significant digits"},
@@ -338,7 +340,7 @@ func TestUpdateExpressions(t *testing.T) {
 		"SET x = nope + :one":         "does not exist in the item",
 		"ADD tags :one":               "incorrect data type",
 		"SET x = :s SET y = :s":       "can only be used once",
-		"SET x = :s REMOVE #c, x":     "Two document paths conflict",
+		"SET x = :s REMOVE #c, x":     "Two document paths overlap",
 		"SET x = list_append(:s, :s)": "list_append",
 	} {
 		names := map[string]string{"#c": "count"}
@@ -1013,8 +1015,8 @@ func TestMultiAttributeGSI(t *testing.T) {
 			GlobalSecondaryIndexes: []types.GlobalSecondaryIndex{{IndexName: aws.String("gsi"), KeySchema: k, Projection: &types.Projection{ProjectionType: types.ProjectionTypeAll}}}})
 		return err
 	}
-	wantValidation(t, mk("toomanyhash", ks(types.KeyTypeHash, "tenant", "region", "state", "created", "h5")), "Invalid KeySchema")
-	wantValidation(t, mk("toomanyrange", append(ks(types.KeyTypeHash, "tenant"), ks(types.KeyTypeRange, "region", "state", "created", "h5", "h6")...)), "Invalid KeySchema")
+	wantValidation(t, mk("toomanyhash", ks(types.KeyTypeHash, "tenant", "region", "state", "created", "h5")), "maximum allowed number of HASH")
+	wantValidation(t, mk("toomanyrange", append(ks(types.KeyTypeHash, "tenant"), ks(types.KeyTypeRange, "region", "state", "created", "h5", "h6")...)), "maximum allowed number of RANGE")
 	wantValidation(t, mk("rangefirst", append(ks(types.KeyTypeRange, "state"), ks(types.KeyTypeHash, "tenant")...)), "Invalid KeySchema")
 	if err := mk("multikey", append(ks(types.KeyTypeHash, "tenant", "region"), ks(types.KeyTypeRange, "state", "created")...)); err != nil {
 		t.Fatal(err)
@@ -1089,4 +1091,34 @@ func TestKeyLimitsAndQueryChecks(t *testing.T) {
 	_, err = c.Query(ctx, &dynamodb.QueryInput{TableName: tn, KeyConditionExpression: aws.String("id = :p"), FilterExpression: aws.String("n > :z"),
 		ExpressionAttributeValues: av{":p": S("a"), ":z": N("0")}})
 	wantValidation(t, err, "non-primary key")
+}
+
+func TestResourcePolicy(t *testing.T) {
+	c, svc, _ := setup(t)
+	arn := *must(c.CreateTable(ctx, def("pol", "id", ""))).TableDescription.TableArn
+	doc := `{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::111111111111:root"}, "Action": "dynamodb:GetItem", "Resource": "` + arn + `"}]}`
+	if _, err := c.GetResourcePolicy(ctx, &dynamodb.GetResourcePolicyInput{ResourceArn: aws.String(arn)}); !errors.As(err, new(*types.PolicyNotFoundException)) {
+		t.Fatalf("get without a policy: %v", err)
+	}
+	put := must(c.PutResourcePolicy(ctx, &dynamodb.PutResourcePolicyInput{ResourceArn: aws.String(arn), Policy: aws.String(doc)}))
+	got := must(c.GetResourcePolicy(ctx, &dynamodb.GetResourcePolicyInput{ResourceArn: aws.String(arn)}))
+	if strings.Contains(*got.Policy, " ") || *got.RevisionId != *put.RevisionId {
+		t.Fatalf("policy = %q rev %v, put rev %v", *got.Policy, *got.RevisionId, *put.RevisionId)
+	}
+	if d, _ := svc.ResourcePolicy(arn); d != *got.Policy {
+		t.Errorf("IAM sees %q", d)
+	}
+	_, err := c.DeleteResourcePolicy(ctx, &dynamodb.DeleteResourcePolicyInput{ResourceArn: aws.String(arn), ExpectedRevisionId: aws.String("stale")})
+	if _, msg := apiErr(err); !errors.As(err, new(*types.PolicyNotFoundException)) || !strings.Contains(msg, "has revision id "+*put.RevisionId) {
+		t.Fatalf("stale revision: %v", err)
+	}
+	must(c.DeleteResourcePolicy(ctx, &dynamodb.DeleteResourcePolicyInput{ResourceArn: aws.String(arn), ExpectedRevisionId: put.RevisionId}))
+	if d, ok := svc.ResourcePolicy(arn); d != "" || !ok {
+		t.Errorf("after delete: %q %v", d, ok)
+	}
+	for arn, want := range map[string]string{"pol": "ARNs must start with 'arn:'", "arn:aws:s3:::pol": "Invalid resource Arn",
+		"arn:aws:dynamodb:us-east-1:000000000000:table/pol/index/x": "only table or stream is accepted"} {
+		_, err := c.GetResourcePolicy(ctx, &dynamodb.GetResourcePolicyInput{ResourceArn: aws.String(arn)})
+		wantValidation(t, err, want)
+	}
 }
