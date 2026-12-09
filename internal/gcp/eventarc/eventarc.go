@@ -343,7 +343,11 @@ func (s *Service) ListTriggers(_ context.Context, req *pb.ListTriggersRequest) (
 		}
 	}
 	out := &pb.ListTriggersResponse{}
-	out.Triggers, out.NextPageToken = gapi.Page(all, req.PageSize, req.PageToken)
+	var err error
+	out.Triggers, out.NextPageToken, err = gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -435,7 +439,11 @@ func (s *Service) ListChannels(_ context.Context, req *pb.ListChannelsRequest) (
 		}
 	}
 	out := &pb.ListChannelsResponse{}
-	out.Channels, out.NextPageToken = gapi.Page(all, req.PageSize, req.PageToken)
+	var err error
+	out.Channels, out.NextPageToken, err = gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -501,7 +509,11 @@ func (s *Service) ListChannelConnections(_ context.Context, req *pb.ListChannelC
 		}
 	}
 	out := &pb.ListChannelConnectionsResponse{}
-	out.ChannelConnections, out.NextPageToken = gapi.Page(all, req.PageSize, req.PageToken)
+	var err error
+	out.ChannelConnections, out.NextPageToken, err = gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -545,7 +557,11 @@ func (s *Service) GetProvider(_ context.Context, req *pb.GetProviderRequest) (*p
 
 func (s *Service) ListProviders(_ context.Context, req *pb.ListProvidersRequest) (*pb.ListProvidersResponse, error) {
 	out := &pb.ListProvidersResponse{}
-	out.Providers, out.NextPageToken = gapi.Page(providers(req.Parent), req.PageSize, req.PageToken)
+	var err error
+	out.Providers, out.NextPageToken, err = gapi.Page(providers(req.Parent), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 

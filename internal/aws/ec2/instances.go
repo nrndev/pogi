@@ -107,6 +107,7 @@ type Instance struct {
 	PlatformDetails       string            `xml:"platformDetails"`
 	UsageOperation        string            `xml:"usageOperation"`
 	NetworkInterfaces     []InstanceNic     `xml:"networkInterfaceSet>item" json:"-"` // made when described, see nics
+	CapacityReservation   *CRSpec           `xml:"capacityReservationSpecification"`  // see capres.go
 
 	ReservationId         string    `xml:"-"`
 	UserData              string    `xml:"-"` // base64, as given
@@ -433,7 +434,7 @@ func (s *Service) runInstances(c *core.Ctx, in *runInput) (any, error) {
 			Architecture: img.Architecture, RootDeviceType: "ebs", RootDeviceName: img.RootDeviceName, VirtualizationType: "hvm",
 			ClientToken: in.ClientToken, Hypervisor: "xen", IamInstanceProfile: prof, EnaSupport: true,
 			CpuOptions: CpuOptions{max(vcpus/2, 1), min(vcpus, 2)}, MetadataOptions: meta, PlatformDetails: "Linux/UNIX",
-			UsageOperation: "RunInstances", ReservationId: resv.ReservationId, UserData: in.UserData, Role: role,
+			CapacityReservation: &CRSpec{Preference: "open"}, UsageOperation: "RunInstances", ReservationId: resv.ReservationId, UserData: in.UserData, Role: role,
 			ShutdownBehavior: cmp.Or(in.InstanceInitiatedShutdownBehavior, "stop"), Ports: r.ports(groups)}
 		i.Monitoring.State = "disabled"
 		if in.Monitoring != nil && in.Monitoring.Enabled {

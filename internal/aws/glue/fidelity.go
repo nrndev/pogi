@@ -229,7 +229,10 @@ func (s *Service) listJobs(c *core.Ctx, in *struct {
 			names = append(names, str(j["Name"]))
 		}
 	}
-	items, next := page(names, in.NextToken, in.MaxResults)
+	items, next, err := page(names, in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("JobNames", items, next), nil
 }
 
@@ -322,7 +325,10 @@ func (s *Service) listCrawlers(c *core.Ctx, in *struct {
 			names = append(names, str(cr["Name"]))
 		}
 	}
-	items, next := page(names, in.NextToken, in.MaxResults)
+	items, next, err := page(names, in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("CrawlerNames", items, next), nil
 }
 

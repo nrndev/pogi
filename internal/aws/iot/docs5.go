@@ -145,6 +145,9 @@ func (s *Service) listDomains(c *core.Ctx, r *http.Request) (any, error) {
 		}
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	items, next, err := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"domainConfigurations": items, "nextMarker": next}, nil
 }

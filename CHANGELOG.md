@@ -7,6 +7,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-10
+
+### Added
+
+- **EC2: IPAM, route servers, transit gateway route tables, capacity reservations and VPN.** IPAM keeps IPAMs, scopes, pools, allocations, discoveries and resolvers. Transit gateway route tables keep associations, propagations and routes. Capacity reservations can be split and moved, and fleets and capacity blocks can be read. Customer gateways, VPN gateways and VPN connections keep state. All of them answer with EC2's errors. Nothing routes traffic, and `RunInstances` does not use up a capacity reservation.
+- **IAM: SAML encryption and more of policy simulation.** SAML providers take private keys (up to 10) and an assertion encryption mode. `SimulateCustomPolicy` and `SimulatePrincipalPolicy` report the permissions boundary's decision, and `ListEntitiesForPolicy` takes a usage filter.
+
+### Changed
+
+- **S3 answers bad requests as S3 does.** Copy, range, checksum, multipart, ACL, Block Public Access, object lock and delete calls return S3's errors and headers.
+  - New buckets keep S3's defaults, Block Public Access on and ACLs off, and now enforce them. A public bucket policy or a public ACL on a new bucket is refused with `AccessDenied`, as on AWS. Call `DeletePublicAccessBlock` first.
+  - A write to a bucket with ACLs off may carry only an owner-only canned ACL: `private`, `bucket-owner-full-control` or `bucket-owner-read`.
+- **DynamoDB answers as DynamoDB does.** Expression errors use DynamoDB's wording and quote the text near the bad token. `Query`, `Scan` and `GetItem` check their expressions in AWS's order, before the table lookup. `Select`, `Segment`, key conditions and `ExclusiveStartKey` are checked with AWS's text, for tables and indexes. Transactions and PartiQL return DynamoDB's errors, and PartiQL reports capacity per item read. A wrong JSON type is reported before any limit, and a string in a boolean field or a decimal in an integer field is read the way DynamoDB reads it.
+- **IAM checks more, with AWS's wording.** Policy syntax errors and trust policy principals are checked as AWS checks them. Policies under `aws-service-role/` can't be attached. `ListPolicies` no longer returns tags or descriptions, and inline policy names match whatever their case.
+
 ## [0.4.2] - 2026-12-10
 
 ### Added
@@ -488,7 +503,8 @@ at idle ([how we measured](docs/reference/benchmarks.md)).
   for Linux, macOS and Windows on amd64 and arm64. The checksums and the image are signed with
   cosign, and the archives and packages carry GitHub build attestations ([how to check a download](docs/how-to/install.md)).
 
-[Unreleased]: https://github.com/nrndev/pogi/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/nrndev/pogi/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/nrndev/pogi/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/nrndev/pogi/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/nrndev/pogi/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/nrndev/pogi/compare/v0.3.0...v0.4.0

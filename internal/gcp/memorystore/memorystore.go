@@ -317,7 +317,10 @@ func (s *Service) ListInstances(_ context.Context, r *redispb.ListInstancesReque
 			all = append(all, s.instances[n].view())
 		}
 	}
-	items, next := gapi.Page(all, r.PageSize, r.PageToken)
+	items, next, err := gapi.Page(all, r.PageSize, r.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &redispb.ListInstancesResponse{Instances: items, NextPageToken: next}, nil
 }
 

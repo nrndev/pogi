@@ -445,20 +445,26 @@ func (c *call) bundle(o *Object, v *Version, value bool) map[string]any {
 }
 
 // page returns one page of items; nextLink carries the next offset.
-func (c *call) page(items []any) map[string]any {
-	skip, _ := strconv.Atoi(c.query.Get("$skiptoken"))
+func (c *call) page(items []any) (map[string]any, error) {
+	skip := 0
+	if t := c.query.Get("$skiptoken"); t != "" {
+		var err error
+		if skip, err = strconv.Atoi(t); err != nil || skip < 0 {
+			return nil, badParameter("The $skiptoken %q is not valid.", t)
+		}
+	}
+	skip = min(skip, len(items)) // past the end: the list shrank since pogi issued the token
 	size, _ := strconv.Atoi(c.query.Get("maxresults"))
 	if size < 1 || size > 25 {
 		size = 25
 	}
-	skip = max(0, min(skip, len(items)))
 	end := min(skip+size, len(items))
 	out := map[string]any{"value": items[skip:end], "nextLink": nil}
 	if end < len(items) {
 		q := url.Values{"api-version": {c.query.Get("api-version")}, "$skiptoken": {strconv.Itoa(end)}, "maxresults": {strconv.Itoa(size)}}
 		out["nextLink"] = c.base + c.path + "?" + q.Encode()
 	}
-	return out
+	return out, nil
 }
 
 // list pages a collection's live (or soft-deleted) objects by name.
@@ -471,7 +477,7 @@ func (s *Service) list(deleted bool) func(*call) (any, error) {
 				items = append(items, c.item(o, o.latest(), false))
 			}
 		}
-		return c.page(items), nil
+		return c.page(items)
 	}
 }
 
@@ -482,7 +488,7 @@ func (s *Service) versions(c *call) (any, error) {
 			items = append(items, c.item(o, v, true))
 		}
 	}
-	return c.page(items), nil
+	return c.page(items)
 }
 
 func (s *Service) get(c *call) (any, error) {

@@ -270,7 +270,7 @@ func TestItems(t *testing.T) {
 		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("12abc")}}, "cannot be converted to a numeric value"},
 		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e999999999")}}, "Number overflow"},
 		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e-99999")}}, "Number underflow"},
-		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e99999999999")}}, "cannot be converted to a numeric value: 1e99999999999"},
+		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e99999999999")}}, "Number overflow. Attempting to store a number with magnitude larger than supported range"},
 		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e126")}}, "Number overflow"},
 		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1e-131")}}, "Number underflow"},
 		{&dynamodb.PutItemInput{Item: av{"id": S("1"), "n": N("1234567890123456789012345678901234567890")}}, "38 significant digits"},
@@ -841,7 +841,7 @@ func TestDocumentsAndSets(t *testing.T) {
 		"m = :m": true, "l = :l": true, "l = :l2": false, "l <> :l2": true, "ss = :ss": true, "ns = :ns": true, "flag = :t": true,
 		"#n = :null": true, "contains(l, :x)": true, "contains(ns, :one)": true, "contains(bs, :b)": true, "contains(ss, :x)": false,
 		"size(m) = :two": true, "size(ss) = :three": true, "m.b[1] = :x": true, "m.b[5] = :x": false, "attribute_type(m, :M)": true,
-		"ss > :ss": false, "nope <> :x": true,
+		"ss > :x": false, "nope <> :x": true,
 	} {
 		used := av{}
 		for _, k := range regexp.MustCompile(`:\w+`).FindAllString(cond, -1) {

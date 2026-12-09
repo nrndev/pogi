@@ -401,6 +401,12 @@ func New(hub *core.Hub) *Service {
 	maps.Copy(s.ops, s.imageOps())
 	maps.Copy(s.ops, s.snapshotOps())
 	maps.Copy(s.ops, s.sgRuleOps())
+	maps.Copy(s.ops, s.tgwRouteOps())
+	maps.Copy(s.ops, s.ipamOps())
+	maps.Copy(s.ops, s.ipamOps2())
+	maps.Copy(s.ops, s.routeServerOps())
+	maps.Copy(s.ops, crOps(s))
+	maps.Copy(s.ops, vpnOps(s))
 	hub.Mount("/_aws/imds/", http.HandlerFunc(s.imds))
 	return s
 }
@@ -504,7 +510,11 @@ var volumeSize = map[string][2]int{
 // checkNumbers refuses a MaxResults or a volume Size that is not a whole number in range, with EC2's
 // InvalidParameterValue. It runs for every request, so each Describe call and each volume call gets it.
 func checkNumbers(op string, form url.Values) error {
-	if v := form.Get("MaxResults"); v != "" {
+	if v := form.Get("MaxResults"); v != "" && op == "DescribeTransitGatewayRouteTables" {
+		if n, err := strconv.Atoi(v); err != nil || n < 5 || n > 1000 {
+			return core.Errorf(400, "InvalidParameterValue", "Value (%s) for parameter MaxResults is invalid. ", v)
+		}
+	} else if v != "" {
 		lo, hi := 1, math.MaxInt32
 		if r, ok := maxResults[op]; ok {
 			lo, hi = r[0], r[1]
@@ -989,7 +999,27 @@ func (s *Service) createVpc(c *core.Ctx, in *struct {
 	CidrBlock       string
 	InstanceTenancy string
 	TagSpecs        []tagSpec `query:"TagSpecification"`
+
+	Ipv4IpamPoolId    string
+	Ipv4NetmaskLength *int
 }) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.reg(c)
+	var pool *IpamPool
+	var allocID string
+	if in.Ipv4IpamPoolId != "" { // the CIDR comes from an IPAM pool
+		var err error
+		if in.CidrBlock, pool, allocID, err = r.vpcFromPool(in.Ipv4IpamPoolId, in.CidrBlock, in.Ipv4NetmaskLength, in.TagSpecs); err != nil {
+			return nil, err
+		}
+	}
+	done := false
+	defer func() { // a VPC that is refused gives its pool CIDR back
+		if pool != nil && !done {
+			pool.Allocs = slices.DeleteFunc(pool.Allocs, func(a PoolAlloc) bool { return a.IpamPoolAllocationId == allocID })
+		}
+	}()
 	_, n, err := net.ParseCIDR(in.CidrBlock)
 	if err != nil || n.IP.To4() == nil {
 		return nil, invalid("Value (%s) for parameter cidrBlock is invalid. This is not a valid CIDR block.", in.CidrBlock)
@@ -997,10 +1027,15 @@ func (s *Service) createVpc(c *core.Ctx, in *struct {
 	if ones, _ := n.Mask.Size(); ones < 16 || ones > 28 {
 		return nil, core.Errorf(400, "InvalidVpc.Range", "The CIDR '%s' is invalid.", in.CidrBlock)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r := s.reg(c)
 	v := r.newVpc(n.String(), false)
+	if pool != nil {
+		for k := range pool.Allocs {
+			if pool.Allocs[k].IpamPoolAllocationId == allocID {
+				pool.Allocs[k].ResourceId = v.VpcId
+			}
+		}
+	}
+	done = true
 	v.InstanceTenancy = cmp.Or(in.InstanceTenancy, "default")
 	r.tag(v.VpcId, in.TagSpecs)
 	return &struct {
@@ -1049,6 +1084,9 @@ func (s *Service) deleteVpc(c *core.Ctx, in *struct{ VpcId string }) (any, error
 			delete(r.Acls, id)
 			delete(r.Tags, id)
 		}
+	}
+	for _, p := range r.x().ipam().Pools { // the VPC's CIDR goes back to its pool
+		p.Allocs = slices.DeleteFunc(p.Allocs, func(a PoolAlloc) bool { return a.ResourceType == "vpc" && a.ResourceId == v.VpcId })
 	}
 	delete(r.Vpcs, v.VpcId)
 	delete(r.Tags, v.VpcId)
@@ -1458,14 +1496,19 @@ func empty(*core.Ctx, *struct{}) (any, error) { return &struct{ Header }{}, nil 
 
 var resourceTypes = map[string]string{"vpc": "vpc", "subnet": "subnet", "sg": "security-group", "igw": "internet-gateway",
 	"rtb": "route-table", "sgr": "security-group-rule", "acl": "network-acl", "key": "key-pair", "ami": "image", "i": "instance", "vol": "volume", "lt": "launch-template",
-	"tgw": "transit-gateway", "tgw-attach": "transit-gateway-attachment", "fl": "vpc-flow-log", "h": "dedicated-host", "dopt": "dhcp-options", "snap": "snapshot", "pcx": "vpc-peering-connection"}
+	"tgw": "transit-gateway", "tgw-attach": "transit-gateway-attachment", "fl": "vpc-flow-log", "h": "dedicated-host", "dopt": "dhcp-options", "snap": "snapshot", "pcx": "vpc-peering-connection",
+	"tgw-rtb": "transit-gateway-route-table", "tgw-rtb-announce": "transit-gateway-route-table-announcement",
+	"ipam": "ipam", "ipam-scope": "ipam-scope", "ipam-pool": "ipam-pool", "ipam-pool-alloc": "ipam-pool-allocation", "ipam-res-disco": "ipam-resource-discovery",
+	"ipam-res-disco-assoc": "ipam-resource-discovery-association", "ipam-policy": "ipam-policy", "ipam-ira": "ipam-internet-registry-association",
+	"ipam-ext-res-ver-token": "ipam-external-resource-verification-token", "ipam-plr": "ipam-prefix-list-resolver", "ipam-plrt": "ipam-prefix-list-resolver-target",
+	"cgw": "customer-gateway", "vgw": "vpn-gateway", "vpn": "vpn-connection", "vcn": "vpn-concentrator", "cr": "capacity-reservation", "crf": "capacity-reservation-fleet", "rs": "route-server", "rse": "route-server-endpoint", "rsp": "route-server-peer"}
 
+// resourceType maps an id (prefix-hex) to its resource type: the prefix is all but the last dash part.
 func resourceType(id string) string {
-	p, rest, _ := strings.Cut(id, "-")
-	if q, _, _ := strings.Cut(rest, "-"); resourceTypes[p+"-"+q] != "" { // tgw-attach-…
-		return resourceTypes[p+"-"+q]
+	if i := strings.LastIndex(id, "-"); i > 0 {
+		return resourceTypes[id[:i]]
 	}
-	return resourceTypes[p]
+	return ""
 }
 
 // exists reports whether a taggable resource exists; lock held.

@@ -169,8 +169,11 @@ func (s *Service) listAnnotations(w http.ResponseWriter, r *http.Request, c *cor
 	}
 	if v := q.Get("max-annotation-results"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 32)
-		if err != nil || n < 0 {
+		if err != nil {
 			return argErr("max-annotation-results", v, "Provided max-annotation-results not an integer or within integer range")
+		}
+		if n < 1 {
+			return argErr("max-annotation-results", v, "Argument max-annotation-results must be an integer between 1 and 1000")
 		}
 		limit = min(int(n), 1000)
 	}

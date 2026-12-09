@@ -187,6 +187,32 @@ func New(hub *core.Hub) *Service {
 	return s
 }
 
+// ShapeError checks a request body for members of the wrong JSON type. DynamoDB decodes the body
+// before it checks any limit, so the generic limit check asks this first (generic.CheckInput).
+func (s *Service) ShapeError(op string, body []byte) error {
+	h := s.ops[op]
+	if h == nil || len(body) == 0 {
+		return nil
+	}
+	if op == "CreateTable" { // an absent TableName has its own wording; an empty or null one is checked later
+		var m map[string]json.RawMessage
+		if json.Unmarshal(body, &m) == nil {
+			if _, ok := m["TableName"]; !ok {
+				return errVal("The parameter 'TableName' is required but was not present in the request")
+			}
+		}
+	}
+	var bad error
+	h(&core.Ctx{}, func(v any) error {
+		_, bad = checkShape(body, v)
+		return errors.New("stop")
+	})
+	if bad == nil {
+		return nil
+	}
+	return core.Errorf(400, "SerializationException", "%s", bad.Error())
+}
+
 // Close stops the TTL sweeper.
 func (s *Service) Close() error { s.stop(); return nil }
 
@@ -249,15 +275,23 @@ func (s *Service) call(c *core.Ctx, body []byte) (any, error) {
 	if err := c.Intercept(); err != nil {
 		return nil, err
 	}
-	out, err := h(c, func(v any) error {
-		if len(body) == 0 {
-			return nil
-		}
-		if err := checkShape(body, v); err != nil {
-			return err
-		}
-		return json.Unmarshal(body, v)
-	})
+	var out any
+	err := emptyExpression(body)
+	if err == nil {
+		out, err = h(c, func(v any) error {
+			if len(body) == 0 {
+				return nil
+			}
+			fixed, err := checkShape(body, v)
+			if err != nil {
+				return err
+			}
+			if fixed != nil {
+				return json.Unmarshal(fixed, v)
+			}
+			return json.Unmarshal(body, v)
+		})
+	}
 	// The single-item writes word a bad number, expression or legacy parameter as a validation error;
 	// other operations leave it bare.
 	if e := new(core.Error); errors.As(err, &e) && (c.Op == "PutItem" || c.Op == "UpdateItem" || c.Op == "DeleteItem") && (isNumErr(e) || wrapped(e.Msg)) {
@@ -396,8 +430,12 @@ func errNoTable(op, name string) error {
 }
 
 // checkTableName rejects a table name that cannot exist, before the lookup, the way DynamoDB words it.
-func checkTableName(name string) error {
-	const lead = "1 validation error detected: Value '%s' at 'tableName' failed to satisfy constraint: Member must "
+func checkTableName(name string) error { return checkTableNameAt(name, "tableName") }
+
+// checkTableNameAt is checkTableName for a table name found at the given path of the request
+// (a transaction names it "transactItems.1.member.put.tableName").
+func checkTableNameAt(name, at string) error {
+	lead := "1 validation error detected: Value '%s' at '" + at + "' failed to satisfy constraint: Member must "
 	switch {
 	case len(name) < 3:
 		return errVal(lead+"have length greater than or equal to 3", name)
@@ -411,16 +449,35 @@ func checkTableName(name string) error {
 
 // table finds a table by name or ARN for the caller; lock held.
 func (s *Service) table(c *core.Ctx, name string) (*Table, error) {
-	account, region := c.Account, c.Region
+	account, region, arn := c.Account, c.Region, name
 	if _, r, a, res, ok := core.ParseARN(name); ok {
 		account, region, name = a, r, strings.TrimPrefix(res, "table/")
 	} else if err := checkTableName(name); err != nil {
 		return nil, err
+	} else {
+		arn = ""
 	}
 	if t := s.st.Tables[tkey(account, region, name)]; t != nil {
 		return t, nil
 	}
+	if arn != "" && region != c.Region { // an ARN for another region than the endpoint's
+		if dataOps[c.Op] {
+			return nil, errVal("1 validation error detected: Value '%s' at 'tableName' failed to satisfy constraint: Invalid AWS region", arn)
+		}
+		return nil, errVal("1 validation error detected: Invalid AWS region in '%s'", arn)
+	}
 	return nil, errNoTable(c.Op, name)
+}
+
+// scalarKeys rejects a document path that reaches into a key attribute of the table or of the index in use.
+func (t *Table) scalarKeys(ps []path, ix ...keyElem) error {
+	keys := slices.Concat(keyNames(t.Keys), keyNames(ix))
+	for _, p := range ps {
+		if len(p) > 1 && slices.Contains(keys, p[0].(string)) {
+			return errVal("Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key: %s", p[0])
+		}
+	}
+	return nil
 }
 
 func (t *Table) arn() string { return core.ARN("dynamodb", t.Region, t.Account, "table/"+t.Name) }
@@ -558,7 +615,7 @@ func (t *Table) fits(it Item) error {
 			case v.kind() != want:
 				return errVal("One or more parameter values were invalid: Type mismatch for Index Key %s Expected: %s Actual: %s IndexName: %s", k.AttributeName, want, v.kind(), ix.IndexName)
 			case scalar(v) == "":
-				return errVal("One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty string value. IndexName: %s, IndexKey: %s", ix.IndexName, k.AttributeName)
+				return errVal("One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty %s value. IndexName: %s, IndexKey: %s", map[string]string{"S": "string", "B": "binary"}[v.kind()], ix.IndexName, k.AttributeName)
 			}
 		}
 	}

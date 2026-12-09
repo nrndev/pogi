@@ -152,7 +152,7 @@ func TestPartiQLErrors(t *testing.T) {
 		{"INSERT INTO mmm VALUE 5", nil, "VALUE must be a map"},
 		{"SELECT * FROM mmm ORDER BY n", nil, "WHERE clause"},
 		{"SELECT * FROM mmm WHERE n = 1 ORDER BY n", nil, "hash key condition"},
-		{"SELECT * FROM mmm WHERE id = 'a' ORDER BY id", nil, "sort key"},
+		{"SELECT * FROM mmm WHERE id = 'a' ORDER BY id", nil, "must be part of the primary key"},
 		{"SELECT * FROM mmm.nope", nil, "does not have the specified index"},
 		{"SELECT * FROM mmm WHERE id = 'a' AND n = 1 AND begins_with(id)", nil, "wasn't well formed"},
 		{"EXISTS(SELECT * FROM mmm WHERE id = 'a' AND n = 1)", nil, "ExecuteTransaction"},

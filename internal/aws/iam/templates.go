@@ -54,6 +54,9 @@ var templateArn = regexp.MustCompile(`^arn:aws[a-z-]*:iam::aws:role-template/([^
 func findTemplate(arn string, notFound string) (*roleTemplate, error) {
 	m := templateArn.FindStringSubmatch(arn)
 	if m == nil {
+		if _, _, acct, res, ok := core.ParseARN(arn); ok && acct != "aws" && strings.HasPrefix(res, "role-template/") {
+			return nil, core.Errorf(400, "ValidationError", "The specified role template ARN is not valid. The ARN must use 'aws' as the account field (e.g., arn:aws:iam::aws:role-template/...).")
+		}
 		return nil, core.Errorf(400, "ValidationError", "The specified role template ARN is not valid. Expected format is: arn:{partition}:iam::aws:role-template/{servicePrincipal}/{templateName}:{majorVersion} (majorVersion must be a positive integer with no leading zeros).")
 	}
 	for i := range roleTemplates {
@@ -270,7 +273,7 @@ func (s *Service) getServiceLastAccessedDetailsWithEntities(c *core.Ctx, in *str
 	j, ok := s.jobs[in.JobId]
 	s.mu.Unlock()
 	if !ok {
-		return nil, core.Errorf(404, "NoSuchEntity", "The job %s cannot be found.", in.JobId)
+		return nil, core.Errorf(404, "NoSuchEntity", "Job %s does not exist.", in.JobId)
 	}
 	type entityInfo struct{ Arn, Id, Name, Path, Type string }
 	type entity struct{ EntityInfo entityInfo }

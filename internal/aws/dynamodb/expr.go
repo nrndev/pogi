@@ -93,7 +93,10 @@ func errVal(format string, a ...any) error {
 }
 
 // check validates a value from a request and canonicalizes its numbers.
-func (v *Value) check() error {
+func (v *Value) check() error { return v.checkAs(canonAPI) }
+
+// checkAs checks a value, reading numbers with conv (PartiQL words an out-of-range exponent differently).
+func (v *Value) checkAs(conv func(string) (string, error)) error {
 	n := 0
 	if v != nil {
 		for _, set := range [...]bool{v.S != nil, v.N != nil, v.B != nil, v.BOOL != nil, v.NULL, v.M != nil, v.L != nil, v.SS != nil, v.NS != nil, v.BS != nil} {
@@ -108,13 +111,13 @@ func (v *Value) check() error {
 	case n > 1:
 		return errVal("Supplied AttributeValue has more than one datatypes set, must contain exactly one of the supported datatypes")
 	case v.N != nil:
-		c, err := canon(*v.N)
+		c, err := conv(*v.N)
 		v.N = &c
 		return err
 	case v.NS != nil:
 		for i, x := range v.NS {
 			var err error
-			if v.NS[i], err = canon(x); err != nil {
+			if v.NS[i], err = conv(x); err != nil {
 				return err
 			}
 		}
@@ -129,12 +132,12 @@ func (v *Value) check() error {
 		return checkSet("binary", members(v), quoted(enc, ",")+"of type BS")
 	}
 	for _, x := range v.M {
-		if err := x.check(); err != nil {
+		if err := x.checkAs(conv); err != nil {
 			return err
 		}
 	}
 	for _, x := range v.L {
-		if err := x.check(); err != nil {
+		if err := x.checkAs(conv); err != nil {
 			return err
 		}
 	}
@@ -189,16 +192,28 @@ func isNumErr(err error) bool {
 }
 
 // canon returns a number the way DynamoDB stores it: "01.50" → "1.5", "1e2" → "100".
-func canon(n string) (string, error) {
+func canon(n string) (string, error) { return canonExp(n, false) }
+
+// canonAPI is canon for the JSON API: an exponent beyond int32 is an overflow or underflow, not an unreadable number.
+func canonAPI(n string) (string, error) { return canonExp(n, true) }
+
+func canonExp(n string, wide bool) (string, error) {
 	m := numRe.FindStringSubmatch(n)
+	if m == nil && n == "" {
+		return "", errVal("The parameter cannot be converted to a numeric value")
+	}
 	if m == nil {
 		return "", errVal("The parameter cannot be converted to a numeric value: %s", n)
 	}
 	exp, ok := new(big.Int).SetString(m[2], 10)
-	if m[2] != "" && (!ok || !exp.IsInt64() || exp.Int64() > math.MaxInt32 || exp.Int64() < math.MinInt32) {
+	huge := m[2] != "" && (!ok || !exp.IsInt64() || exp.Int64() > math.MaxInt32 || exp.Int64() < math.MinInt32)
+	if huge && !wide {
 		return "", errVal("The parameter cannot be converted to a numeric value: %s", n)
 	}
-	if m[2] != "" && (exp.Int64() > 1000 || exp.Int64() < -1000) { // too far to build; only the sign of the exponent matters
+	if !wide && ok && exp.Int64() == math.MaxInt32 && strings.Trim(n[:strings.IndexAny(n, "eE")], "+-.0") != "" { // PartiQL answers an exponent at the int32 limit with an underflow
+		return "", errVal("Number underflow. Attempting to store a number with magnitude smaller than supported range")
+	}
+	if m[2] != "" && (huge || exp.Int64() > 1000 || exp.Int64() < -1000) { // too far to build; only the sign of the exponent matters
 		if strings.Trim(n[:strings.IndexAny(n, "eE")], "+-.0") == "" {
 			return "0", nil
 		}
@@ -566,12 +581,36 @@ type exprs struct {
 	used   map[string]bool
 }
 
+// mapKey checks a key of ExpressionAttributeNames (#...) or ExpressionAttributeValues (:...).
+func mapKey(what, k string, lead byte) error {
+	switch {
+	case len(k) > 255:
+		return errVal("%s contains invalid key: The expression attribute map contains a key that is too long; size of key: %d", what, len(k))
+	case len(k) < 2 || k[0] != lead:
+		return errVal("%s contains invalid key: Syntax error; key: %q", what, k)
+	}
+	return nil
+}
+
 func newExprs(names map[string]string, values map[string]*Value) (*exprs, error) {
 	switch {
 	case names != nil && len(names) == 0:
 		return nil, errVal("ExpressionAttributeNames must not be empty")
 	case values != nil && len(values) == 0:
 		return nil, errVal("ExpressionAttributeValues must not be empty")
+	}
+	for _, k := range core.SortedKeys(names) {
+		if err := mapKey("ExpressionAttributeNames", k, '#'); err != nil {
+			return nil, err
+		}
+		if names[k] == "" {
+			return nil, errVal("ExpressionAttributeNames contains invalid value: Empty attribute name for key %s", k)
+		}
+	}
+	for _, k := range core.SortedKeys(values) {
+		if err := mapKey("ExpressionAttributeValues", k, ':'); err != nil {
+			return nil, err
+		}
 	}
 	for k, v := range values {
 		if err := v.check(); err != nil {
@@ -624,8 +663,8 @@ func catch(err *error) {
 	}
 }
 
-func lex(src string) []string {
-	var toks []string
+// lex splits an expression into tokens; ends holds each token's start and end offset in src.
+func lex(src string) (toks []string, spans [][2]int) {
 	for i := 0; i < len(src); {
 		j := i + 1
 		switch c := src[i]; {
@@ -640,9 +679,10 @@ func lex(src string) []string {
 			}
 		}
 		toks = append(toks, src[i:j])
+		spans = append(spans, [2]int{i, j})
 		i = j
 	}
-	return toks
+	return toks, spans
 }
 
 func word(c byte) bool {
@@ -660,6 +700,20 @@ func (n *node) uses(name string) bool {
 	return slices.ContainsFunc(n.args, func(a *node) bool { return a.uses(name) })
 }
 
+// paths lists every document path the expression names.
+func (n *node) paths() (out []path) {
+	if n == nil {
+		return nil
+	}
+	if n.op == "path" {
+		out = append(out, n.path)
+	}
+	for _, a := range n.args {
+		out = append(out, a.paths()...)
+	}
+	return out
+}
+
 // node is a parsed condition, operand or update value.
 type node struct {
 	op   string // or and not = <> < <= > >= between in, a function name, path, value, + -
@@ -670,10 +724,27 @@ type node struct {
 
 type parser struct {
 	toks  []string
+	spans [][2]int
+	src   string
 	pos   int
 	x     *exprs
 	what  string          // expression kind, for error messages
 	funcs map[string]bool // functions allowed as operands
+	late  error           // first name or value error: DynamoDB reports it only after the syntax is right
+}
+
+// later records an error to raise once the whole expression has parsed.
+func (p *parser) later(format string, a ...any) {
+	if p.late == nil {
+		p.late = errVal("Invalid "+p.what+": "+format, a...)
+	}
+}
+
+// flush raises the error recorded by later, if any.
+func (p *parser) flush() {
+	if p.late != nil {
+		fail(p.late)
+	}
 }
 
 func (x *exprs) parser(src, what string) *parser {
@@ -681,7 +752,8 @@ func (x *exprs) parser(src, what string) *parser {
 	if what == "UpdateExpression" {
 		funcs = map[string]bool{"if_not_exists": true, "list_append": true}
 	}
-	return &parser{toks: lex(src), x: x, what: what, funcs: funcs}
+	toks, spans := lex(src)
+	return &parser{toks: toks, spans: spans, src: src, x: x, what: what, funcs: funcs}
 }
 
 func (p *parser) peek(i int) string {
@@ -716,7 +788,11 @@ func (p *parser) syntax() {
 		tok = "<EOF>"
 	}
 	lo, hi := min(max(p.pos-1, 0), len(p.toks)), min(p.pos+2, len(p.toks))
-	p.fail("Syntax error; token: \"%s\", near: \"%s\"", tok, strings.Join(p.toks[lo:hi], " "))
+	near := ""
+	if lo < hi {
+		near = p.src[p.spans[lo][0]:p.spans[hi-1][1]] // the text as written, not re-spaced
+	}
+	p.fail("Syntax error; token: \"%s\", near: \"%s\"", tok, near)
 }
 
 func (p *parser) end() {
@@ -732,7 +808,7 @@ func (p *parser) name() string {
 	case strings.HasPrefix(t, "#"):
 		n, ok := p.x.names[t]
 		if !ok {
-			p.fail("An expression attribute name used in the document path is not defined; attribute name: %s", t)
+			p.later("An expression attribute name used in the document path is not defined; attribute name: %s", t)
 		}
 		p.x.used[t] = true
 		return n
@@ -740,7 +816,7 @@ func (p *parser) name() string {
 		p.pos--
 		p.syntax()
 	case reserved[strings.ToUpper(t)]:
-		p.fail("Attribute name is a reserved keyword; reserved keyword: %s", t)
+		p.later("Attribute name is a reserved keyword; reserved keyword: %s", t)
 	}
 	return t
 }
@@ -773,12 +849,19 @@ func (p *parser) operand() *node {
 		p.pos++
 		v, ok := p.x.values[t]
 		if !ok {
-			p.fail("An expression attribute value used in expression is not defined; attribute value: %s", t)
+			p.later("An expression attribute value used in expression is not defined; attribute value: %s", t)
 		}
 		p.x.used[t] = true
 		return &node{op: "value", val: v}
+	case t == "(":
+		p.pos++
+		n := p.operand()
+		p.expect(")")
+		return n
 	case p.funcs[t] && p.peek(1) == "(":
 		return p.call()
+	case p.peek(1) == "(" && t != "" && word(t[0]) && !strings.HasPrefix(t, "#"):
+		p.badFunc(t)
 	}
 	return &node{op: "path", path: p.path()}
 }
@@ -791,6 +874,21 @@ func (p *parser) list() []*node {
 		out = append(out, p.operand())
 	}
 	return out
+}
+
+var knownFuncs = []string{"attribute_exists", "attribute_not_exists", "attribute_type", "begins_with", "contains", "size", "if_not_exists", "list_append"}
+
+// badFunc rejects a function that cannot stand where it was written.
+func (p *parser) badFunc(name string) {
+	switch {
+	case !slices.Contains(knownFuncs, name):
+		p.fail("Invalid function name; function: %s", name)
+	case p.what == "UpdateExpression":
+		p.fail("The function is not allowed in an update expression; function: %s", name)
+	case name == "if_not_exists" || name == "list_append":
+		p.fail("The function is not allowed in a condition expression; function: %s", name)
+	}
+	p.fail("The function is not allowed to be used this way in an expression; function: %s", name)
 }
 
 var arity = map[string]int{"attribute_exists": 1, "attribute_not_exists": 1, "attribute_type": 2, "begins_with": 2,
@@ -806,10 +904,17 @@ func (p *parser) call() *node {
 	switch t := n.args[len(n.args)-1].val; {
 	case len(n.args) != arity[n.op]:
 		p.fail("Incorrect number of operands for operator or function; operator or function: %s, number of operands: %d", n.op, len(n.args))
+	case n.op == "begins_with" && p.what == "KeyConditionExpression" && n.args[0].op != "path":
+		fail(errVal("Invalid condition in KeyConditionExpression: begins_with operator must have the key attribute as its first operand"))
 	case n.op != "list_append" && n.args[0].op != "path":
 		p.fail("Operator or function requires a document path; operator or function: %s", n.op)
+	case n.op == "attribute_type" && t != nil && t.S == nil,
+		n.op == "begins_with" && t != nil && t.S == nil && t.B == nil:
+		p.fail("Incorrect operand type for operator or function; operator or function: %s, operand type: %s", n.op, t.kind())
+	case n.op == "contains" && n.args[0].op == "path" && n.args[1].op == "path" && n.args[0].path.String() == n.args[1].path.String():
+		p.fail("The first operand must be distinct from the remaining operands for this operator or function; operator: contains, first operand: %s", n.args[0].path)
 	case n.op == "attribute_type" && t != nil && (t.S == nil || !slices.Contains(types, *t.S)):
-		p.fail("Invalid attribute type name found; type: %s, valid types: { B,NULL,SS,BOOL,L,BS,N,NS,S,M }", scalar(t))
+		p.fail("Invalid attribute type name found; type: %s, valid types: {S,SS,N,NS,B,BS,BOOL,NULL,L,M}", scalar(t))
 	}
 	return n
 }
@@ -845,25 +950,33 @@ func (p *parser) not() *node {
 
 func (p *parser) cond() *node {
 	if p.peek(0) == "(" {
-		p.pos++
-		n := p.or()
-		p.expect(")")
+		if n, err := p.group(); err == nil {
+			return n
+		} else if !p.parenOperand() {
+			fail(err)
+		}
+	}
+	var n *node
+	if t := p.peek(0); condFuncs[t] && p.peek(1) == "(" {
+		n = p.call()
+		if op := p.peek(0); op == "=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=" || p.is("BETWEEN") || p.is("IN") {
+			p.fail("The function is not allowed to be used this way in an expression; function: %s", t)
+		}
 		return n
 	}
-	if condFuncs[p.peek(0)] && p.peek(1) == "(" {
-		return p.call()
-	}
-	n := &node{args: []*node{p.operand()}}
+	n = &node{args: []*node{p.operand()}}
 	switch t := p.peek(0); {
 	case t == "=" || t == "<>" || t == "<" || t == "<=" || t == ">" || t == ">=":
 		n.op = p.next()
 		n.args = append(n.args, p.operand())
+		p.checkOperands(n, n.op)
 	case p.is("BETWEEN"):
 		n.op = "between"
 		p.pos++
 		lo := p.operand()
 		p.expect("AND")
 		n.args = append(n.args, lo, p.operand())
+		p.checkOperands(n, "BETWEEN")
 		if lo, hi := n.args[1].val, n.args[2].val; lo != nil && hi != nil {
 			if c, ok := compare(lo, hi); ok && c > 0 {
 				p.fail("The BETWEEN operator requires upper bound to be greater than or equal to lower bound; lower bound operand: AttributeValue: {%s:%s}, upper bound operand: AttributeValue: {%s:%s}",
@@ -877,9 +990,65 @@ func (p *parser) cond() *node {
 		n.args = append(n.args, p.list()...)
 		p.expect(")")
 	default:
+		if f := n.args[0]; f.op != "path" && f.op != "value" {
+			p.fail("The function is not allowed to be used this way in an expression; function: %s", f.op)
+		}
 		p.syntax()
 	}
 	return n
+}
+
+// group reads a parenthesised condition. When what is inside is no condition, it reports the error and
+// leaves the position where it was.
+func (p *parser) group() (n *node, err error) {
+	start := p.pos
+	defer func() {
+		if r := recover(); r != nil {
+			e, ok := r.(exprError)
+			if !ok {
+				panic(r)
+			}
+			p.pos, err = start, e.err
+		}
+	}()
+	p.pos++
+	n = p.or()
+	p.expect(")")
+	return n, nil
+}
+
+// parenOperand reports whether the parenthesis at the position wraps an operand, as in "(a) = :v".
+func (p *parser) parenOperand() bool {
+	depth := 0
+	for i := p.pos; i < len(p.toks); i++ {
+		switch p.toks[i] {
+		case "(":
+			depth++
+		case ")":
+			if depth--; depth == 0 {
+				op := ""
+				if i+1 < len(p.toks) {
+					op = p.toks[i+1]
+				}
+				return op == "=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=" || strings.EqualFold(op, "BETWEEN") || strings.EqualFold(op, "IN")
+			}
+		}
+	}
+	return false
+}
+
+// checkOperands rejects operand types a comparison cannot take, and a comparison of a path with itself.
+func (p *parser) checkOperands(n *node, op string) {
+	if op != "=" && op != "<>" {
+		for _, a := range n.args {
+			if a.val != nil && a.val.kind() != "S" && a.val.kind() != "N" && a.val.kind() != "B" {
+				p.fail("Incorrect operand type for operator or function; operator or function: %s, operand type: %s", op, a.val.kind())
+			}
+		}
+	}
+	if op != "BETWEEN" && n.args[0].op == "path" && n.args[1].op == "path" && n.args[0].path.String() == n.args[1].path.String() {
+		p.fail("The first operand must be distinct from the remaining operands for this operator or function; operator: %s, first operand: %s", op, n.args[0].path)
+	}
 }
 
 // cond parses a ConditionExpression, FilterExpression or KeyConditionExpression.
@@ -891,6 +1060,7 @@ func (x *exprs) cond(src, what string) (n *node, err error) {
 	p := x.parser(src, what)
 	n = p.or()
 	p.end()
+	p.flush()
 	return n, nil
 }
 
@@ -907,6 +1077,7 @@ func (x *exprs) projection(src string) (ps []path, err error) {
 	}
 	p.end()
 	p.overlap(ps)
+	p.flush()
 	return ps, nil
 }
 
@@ -959,6 +1130,7 @@ func (x *exprs) update(src string) (acts []action, err error) {
 		ps = append(ps, a.path)
 	}
 	p.overlap(ps)
+	p.flush()
 	return acts, nil
 }
 
@@ -1038,6 +1210,8 @@ func (n *node) test(it Item) bool {
 		case a == nil || b == nil:
 		case a.S != nil && b.S != nil:
 			return strings.Contains(*a.S, *b.S)
+		case a.B != nil && b.B != nil:
+			return bytes.Contains(a.B, b.B)
 		case a.L != nil:
 			return slices.ContainsFunc(a.L, func(e *Value) bool { return equal(e, b) })
 		case a.kind() == b.kind()+"S":
@@ -1251,7 +1425,7 @@ REGEXP REGION REINDEX RELATIVE RELEASE REMAINDER RENAME REPEAT REPLACE REQUEST R
 RESTORE RESTRICT RESULT RETURN RETURNING RETURNS REVERSE REVOKE RIGHT ROLE ROLES ROLLBACK ROLLUP ROUTINE ROW ROWS
 RULE RULES SAMPLE SATISFIES SAVE SAVEPOINT SCAN SCHEMA SCOPE SCROLL SEARCH SECOND SECTION SEGMENT SEGMENTS SELECT
 SELF SEMI SENSITIVE SEPARATE SEQUENCE SERIALIZABLE SESSION SET SETS SHARD SHARE SHARED SHORT SHOW SIGNAL SIMILAR
-SIZE SKEWED SMALLINT SNAPSHOT SOME SOURCE SPACE SPACES SPARSE SPECIFIC SPECIFICTYPE SPLIT SQL SQLCODE SQLERROR
+SKEWED SMALLINT SNAPSHOT SOME SOURCE SPACE SPACES SPARSE SPECIFIC SPECIFICTYPE SPLIT SQL SQLCODE SQLERROR
 SQLEXCEPTION SQLSTATE SQLWARNING START STATE STATIC STATUS STORAGE STORE STORED STREAM STRING STRUCT STYLE SUB
 SUBMULTISET SUBPARTITION SUBSTRING SUBTYPE SUM SUPER SYMMETRIC SYNONYM SYSTEM TABLE TABLESAMPLE TEMP TEMPORARY
 TERMINATED TEXT THAN THEN THROUGHPUT TIME TIMESTAMP TIMEZONE TINYINT TO TOKEN TOTAL TOUCH TRAILING TRANSACTION
