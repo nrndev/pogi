@@ -3,6 +3,8 @@ name: fidelity
 # on pushes to ci/ branches of the public repo, never on main or on pull requests. The branch name picks the run:
 #   ci/check     scripts/fidelity/check-list.txt, 4 shards (a small regression check after a merge)
 #   ci/check-*   the same, for a builder's branch before it merges (its own branch, so it cancels nothing else)
+#   With scripts/fidelity/run-list.txt in the pushed tree, ci/check and ci/check-* run only
+#   that list, in 1 shard per 300 checks (up to 4): only the services that were built are scored.
 #   ci/baseline  scripts/fidelity/baseline-list.txt, 10 shards (the checks that passed in phase 2, on Linux)
 #   ci/full      every wire check and every behavioral check except scripts/fidelity/skip-full.txt, 20 shards
 #   ci/gate      the full local gate, scripts/ci.sh gate (go test -race with Docker on, conformance, e2e)
@@ -36,13 +38,24 @@ jobs:
       - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
         with:
           egress-policy: audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/fidelity
       - id: plan
         env:
           BRANCH: ${{ github.ref_name }}
         run: |
           list=""
+          run=scripts/fidelity/run-list.txt
           case "$BRANCH" in
-            ci/check|ci/check-*) n=4; list=scripts/fidelity/check-list.txt ;;
+            ci/check|ci/check-*)
+              if [ -s "$run" ]; then
+                list=$run; n=$(( ($(wc -l <"$run") + 299) / 300 )); [ "$n" -le 4 ] || n=4
+                echo "run list: $(wc -l <"$run") checks, $n shard(s)"
+              else
+                n=4; list=scripts/fidelity/check-list.txt
+              fi ;;
             ci/baseline) n=10; list=scripts/fidelity/baseline-list.txt ;;
             ci/full) n=20 ;;
             ci/gate) n=1 ;; # no shards: the gate job runs instead
