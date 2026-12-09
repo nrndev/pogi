@@ -17,13 +17,14 @@ type simContext struct {
 }
 
 type simInput struct {
-	PolicySourceArn           string
-	PolicyInputList           []string
-	ActionNames, ResourceArns []string
-	ResourcePolicy            string
-	ContextEntries            []simContext
-	MaxItems                  *int
-	Marker                    string
+	PolicySourceArn                    string
+	PolicyInputList                    []string
+	PermissionsBoundaryPolicyInputList []string
+	ActionNames, ResourceArns          []string
+	ResourcePolicy                     string
+	ContextEntries                     []simContext
+	MaxItems                           *int
+	Marker                             string
 }
 
 type linePos struct{ Line, Column int }
@@ -44,6 +45,7 @@ type evalResult struct {
 	MatchedStatements                              core.Listed[matchedStatement]
 	MissingContextValues                           core.Listed[string]
 	OrganizationsDecisionDetail                    *struct{ AllowedByOrganizations bool }
+	PermissionsBoundaryDecisionDetail              *struct{ AllowedByPermissionsBoundary bool }
 	EvalDecisionDetails                            *core.Listed[string]
 	ResourceSpecificResults                        *core.Listed[resourceResult]
 }
@@ -92,6 +94,9 @@ func (s *Service) simulate(c *core.Ctx, in *simInput) (any, error) {
 		keys["aws:principalarn"] = in.PolicySourceArn
 	}
 	for i, d := range in.PolicyInputList {
+		if !json.Valid([]byte(d)) {
+			return nil, core.Errorf(400, "InvalidInput", "Policy input list item %d has invalid content", i+1)
+		}
 		docs = append(docs, namedDoc{name: "a policy", body: d, id: "PolicyInputList." + strconv.Itoa(i+1), typ: "IAM Policy"})
 	}
 	for _, a := range in.ActionNames {
@@ -131,11 +136,22 @@ func (s *Service) simulate(c *core.Ctx, in *simInput) (any, error) {
 		}
 		n = *in.MaxItems
 	}
-	var boundary string
-	var hasBoundary bool
+	var boundary []namedDoc
 	if principal {
-		boundary, hasBoundary = s.boundaryFor(in.PolicySourceArn)
+		if b, ok := s.boundaryFor(in.PolicySourceArn); ok {
+			boundary = []namedDoc{{name: "the permissions boundary", body: b}}
+		}
 	}
+	if len(in.PermissionsBoundaryPolicyInputList) > 0 { // a boundary in the call replaces the principal's own
+		boundary = nil
+		for i, d := range in.PermissionsBoundaryPolicyInputList {
+			if !json.Valid([]byte(d)) {
+				return nil, core.Errorf(400, "InvalidInput", "Permissions boundary policy input list item %d has invalid content", i+1)
+			}
+			boundary = append(boundary, namedDoc{name: "the permissions boundary", body: d})
+		}
+	}
+	hasBoundary := len(boundary) > 0
 	var rpDoc []namedDoc
 	if in.ResourcePolicy != "" {
 		rpDoc = []namedDoc{{body: in.ResourcePolicy}}
@@ -150,8 +166,11 @@ func (s *Service) simulate(c *core.Ctx, in *simInput) (any, error) {
 		}
 		for _, r := range rs {
 			decision, _, _, at := decideWhere(docs, action, r, keys)
-			if decision == "allowed" && hasBoundary {
-				if d, _, _ := decide([]namedDoc{{name: "the permissions boundary", body: boundary}}, action, r, keys); d != "allowed" {
+			var pb *struct{ AllowedByPermissionsBoundary bool }
+			if hasBoundary {
+				d, _, _ := decide(boundary, action, r, keys)
+				pb = &struct{ AllowedByPermissionsBoundary bool }{d == "allowed"}
+				if decision == "allowed" && d != "allowed" {
 					decision, at = "implicitDeny", nil
 				}
 			}
@@ -170,6 +189,7 @@ func (s *Service) simulate(c *core.Ctx, in *simInput) (any, error) {
 			} else {
 				res.MatchedStatements = core.Listed[matchedStatement]{}
 			}
+			res.PermissionsBoundaryDecisionDetail = pb
 			if principal {
 				res.OrganizationsDecisionDetail = &struct{ AllowedByOrganizations bool }{true}
 			}
@@ -235,6 +255,7 @@ func (m *match) out() matchedStatement {
 }
 
 // statementSpan finds statement idx in the document text: its first column and the column after its last.
+// (Each span after the first starts at the comma before it, as AWS reports.)
 func statementSpan(doc string, idx int) (int, int) {
 	var d struct{ Statement json.RawMessage }
 	if json.Unmarshal([]byte(doc), &d) != nil {
@@ -256,6 +277,9 @@ func statementSpan(doc string, idx int) (int, int) {
 		}
 		at += max(cursor, 0)
 		if i == idx {
+			if i > 0 { // after the first, a statement's span starts at the comma that follows the one before
+				return cursor + 1, at + 1 + len(r)
+			}
 			return at + 1, at + 1 + len(r)
 		}
 		cursor = at + len(r)

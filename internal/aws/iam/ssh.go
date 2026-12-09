@@ -54,7 +54,7 @@ func (s *Service) uploadSSHPublicKey(c *core.Ctx, in *struct{ UserName, SSHPubli
 	case slices.ContainsFunc(u.SSHKeys, func(k SSHKey) bool { return k.Fingerprint == fp }):
 		return nil, core.Errorf(400, "DuplicateSSHPublicKey", "Duplicate SSH public key uploaded.")
 	}
-	k := SSHKey{SSHPublicKeyId: "APKA" + core.RandString(17, core.UpperNum), Fingerprint: fp,
+	k := SSHKey{SSHPublicKeyId: "APKA" + core.RandString(16, core.UpperNum), Fingerprint: fp,
 		SSHPublicKeyBody: strings.TrimSpace(in.SSHPublicKeyBody), Status: "Active", UploadDate: now()}
 	u.SSHKeys = append(u.SSHKeys, k)
 	k.UserName = u.UserName

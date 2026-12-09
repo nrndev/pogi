@@ -104,7 +104,7 @@ func checkDoc(doc string, trust, strict bool) error {
 		}
 	}
 	if v, ok := p["Version"]; ok && v != "2012-10-17" && v != "2008-10-17" {
-		return bad("The policy failed legacy parsing")
+		return bad("Syntax errors in policy.")
 	}
 	var stmts []any
 	switch st := p["Statement"].(type) {
@@ -112,7 +112,12 @@ func checkDoc(doc string, trust, strict bool) error {
 		stmts = st
 	case map[string]any:
 		stmts = []any{st}
+	case nil:
+		return bad("Policy has no statements")
 	default:
+		return bad("Syntax errors in policy.")
+	}
+	if len(stmts) == 0 && !trust { // ponytail: a trust policy with no statements still passes; the isolation test relies on it
 		return bad("Syntax errors in policy.")
 	}
 	sids := map[string]bool{}
@@ -142,8 +147,11 @@ func checkDoc(doc string, trust, strict bool) error {
 		}
 		switch {
 		case st["Effect"] != "Allow" && st["Effect"] != "Deny":
-			if strict && st["Effect"] != nil {
-				return bad("The policy failed legacy parsing")
+			if e, isStr := st["Effect"].(string); strict && isStr {
+				if l := strings.ToLower(e); l == "allow" || l == "deny" { // right word, wrong case
+					return bad("The policy failed legacy parsing")
+				}
+				return bad("Syntax errors in policy.")
 			}
 			return bad("Missing required field Effect or invalid value.")
 		case st["Action"] == nil && st["NotAction"] == nil:
@@ -254,7 +262,11 @@ func checkTrust(doc string, exists func(arn string) bool) error {
 			}
 		}
 		pr, ok := st["Principal"].(map[string]any)
-		for typ, v := range pr {
+		for _, typ := range core.SortedKeys(pr) {
+			v := pr[typ]
+			if !slices.Contains([]string{"AWS", "Service", "Federated", "CanonicalUser"}, typ) {
+				return bad("Syntax error at position (1,%d)", valueColumn(doc, typ))
+			}
 			for _, who := range stringList(v) {
 				switch {
 				case typ == "AWS" && who != "*" && !validAWSPrincipal(who, exists):
@@ -267,6 +279,19 @@ func checkTrust(doc string, exists func(arn string) bool) error {
 		_ = ok
 	}
 	return nil
+}
+
+// valueColumn is where AWS puts a syntax error for a key: one past the first character of its value (1-based).
+func valueColumn(doc, key string) int {
+	i := strings.Index(doc, `"`+key+`"`)
+	if i < 0 {
+		return 1
+	}
+	i += len(key) + 2
+	for i < len(doc) && (doc[i] == ':' || doc[i] == ' ' || doc[i] == '\t' || doc[i] == '\n') {
+		i++
+	}
+	return i + 2
 }
 
 // validAWSPrincipal accepts an account id, an account root ARN, or the ARN of a user or role that exists.
@@ -417,6 +442,21 @@ func (s *Service) attachable(c *core.Ctx, arn string) (*Policy, error) {
 	return p, err
 }
 
+// notReserved refuses a policy under /aws-service-role/: AWS keeps those for service-linked roles.
+func notReserved(c *core.Ctx, arn string) error {
+	if c.Internal || !strings.Contains(arn, ":policy/aws-service-role/") {
+		return nil
+	}
+	kind := "role"
+	switch {
+	case strings.Contains(c.Op, "User"):
+		kind = "user"
+	case strings.Contains(c.Op, "Group"):
+		kind = "group"
+	}
+	return core.Errorf(400, "PolicyNotAttachable", "Cannot attach AWS reserved policy to an IAM %s.", kind)
+}
+
 // localPolicy finds a customer managed policy the caller may modify; lock held.
 func (s *Service) localPolicy(c *core.Ctx, arn string) (*Account, *Policy, error) {
 	p, err := s.policyFor(c, arn)
@@ -532,6 +572,7 @@ func (s *Service) listPolicies(c *core.Ctx, in *struct {
 	var out []Policy
 	for _, p := range all {
 		if o := a.policyOut(p); strings.HasPrefix(p.Path, in.PathPrefix) && (!in.OnlyAttached || o.AttachmentCount > 0) {
+			o.Tags, o.Description = nil, "" // ListPolicies leaves these to GetPolicy and ListPolicyTags
 			out = append(out, o)
 		}
 	}
@@ -565,6 +606,9 @@ func (s *Service) createPolicyVersion(c *core.Ctx, in *struct {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, p, err := s.localPolicy(c, in.PolicyArn)
+	if e, ok := err.(*core.Error); ok && e.Code == "NoSuchEntity" {
+		return nil, core.Errorf(404, "NoSuchEntity", "Policy %s does not exist or is not attachable.", in.PolicyArn)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -587,6 +631,9 @@ func (s *Service) getPolicyVersion(c *core.Ctx, in *policyArnInput) (any, error)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, err := s.policyFor(c, in.PolicyArn)
+	if e, ok := err.(*core.Error); ok && e.Code == "NoSuchEntity" {
+		return nil, core.Errorf(404, "NoSuchEntity", "Policy %s version %s does not exist or is not attachable.", in.PolicyArn, in.VersionId)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -647,8 +694,8 @@ func (s *Service) setDefaultPolicyVersion(c *core.Ctx, in *policyArnInput) (any,
 }
 
 func (s *Service) listEntitiesForPolicy(c *core.Ctx, in *struct {
-	PolicyArn, EntityFilter, PathPrefix, Marker string
-	MaxItems                                    *int
+	PolicyArn, EntityFilter, PathPrefix, Marker, PolicyUsageFilter string
+	MaxItems                                                       *int
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -656,8 +703,18 @@ func (s *Service) listEntitiesForPolicy(c *core.Ctx, in *struct {
 		return nil, err
 	}
 	a := s.acct(c.Account)
-	want := func(kind, path string, attached []string) bool {
-		return (in.EntityFilter == "" || in.EntityFilter == kind) && strings.HasPrefix(path, in.PathPrefix) && slices.Contains(attached, in.PolicyArn)
+	// An entity holds the policy as a permissions policy (attached) or as its permissions boundary.
+	want := func(kind, path string, attached []string, b *Boundary) bool {
+		perm := slices.Contains(attached, in.PolicyArn)
+		bound := b != nil && b.PermissionsBoundaryArn == in.PolicyArn
+		held := perm || bound
+		switch in.PolicyUsageFilter {
+		case "PermissionsPolicy":
+			held = perm
+		case "PermissionsBoundary":
+			held = bound
+		}
+		return (in.EntityFilter == "" || in.EntityFilter == kind) && strings.HasPrefix(path, in.PathPrefix) && held
 	}
 	type user struct{ UserName, UserId string }
 	type group struct{ GroupName, GroupId string }
@@ -666,17 +723,17 @@ func (s *Service) listEntitiesForPolicy(c *core.Ctx, in *struct {
 	var groups []group
 	var roles []role
 	for _, k := range core.SortedKeys(a.Users) {
-		if u := a.Users[k]; want("User", u.Path, u.Attached) {
+		if u := a.Users[k]; want("User", u.Path, u.Attached, u.PermissionsBoundary) {
 			users = append(users, user{u.UserName, u.UserId})
 		}
 	}
 	for _, k := range core.SortedKeys(a.Groups) {
-		if g := a.Groups[k]; want("Group", g.Path, g.Attached) {
+		if g := a.Groups[k]; want("Group", g.Path, g.Attached, nil) {
 			groups = append(groups, group{g.GroupName, g.GroupId})
 		}
 	}
 	for _, k := range core.SortedKeys(a.Roles) {
-		if r := a.Roles[k]; want("Role", r.Path, r.Attached) {
+		if r := a.Roles[k]; want("Role", r.Path, r.Attached, r.PermissionsBoundary) {
 			roles = append(roles, role{r.RoleName, r.RoleId})
 		}
 	}
@@ -757,6 +814,9 @@ func (s *Service) attach(c *core.Ctx, in *permInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := notReserved(c, in.PolicyArn); err != nil {
+		return nil, err
+	}
 	p, err := s.attachable(c, in.PolicyArn)
 	if err != nil {
 		return nil, err
@@ -806,6 +866,19 @@ func (s *Service) listAttached(c *core.Ctx, in *permInput) (any, error) {
 	return page("AttachedPolicies", s.attached(h.Attached, in.PathPrefix), in.Marker, in.MaxItems)
 }
 
+// inlineKey finds a stored inline policy name; names match whatever the case.
+func inlineKey(m map[string]string, name string) (string, bool) {
+	if _, ok := m[name]; ok {
+		return name, true
+	}
+	for k := range m {
+		if strings.EqualFold(k, name) {
+			return k, true
+		}
+	}
+	return name, false
+}
+
 func (s *Service) putInline(c *core.Ctx, in *permInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -825,7 +898,8 @@ func (s *Service) putInline(c *core.Ctx, in *permInput) (any, error) {
 	if h.Inline == nil {
 		h.Inline = map[string]string{}
 	}
-	h.Inline[in.PolicyName] = in.PolicyDocument
+	key, _ := inlineKey(h.Inline, in.PolicyName)
+	h.Inline[key] = in.PolicyDocument
 	return nil, nil
 }
 
@@ -836,7 +910,8 @@ func (s *Service) getInline(c *core.Ctx, in *permInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	doc, ok := h.Inline[in.PolicyName]
+	key, ok := inlineKey(h.Inline, in.PolicyName)
+	doc := h.Inline[key]
 	if !ok {
 		return nil, core.Errorf(404, "NoSuchEntity", "The %s policy with name %s cannot be found.", lower(strings.TrimSuffix(member, "Name")), in.PolicyName)
 	}
@@ -850,10 +925,11 @@ func (s *Service) deleteInline(c *core.Ctx, in *permInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := h.Inline[in.PolicyName]; !ok {
+	key, ok := inlineKey(h.Inline, in.PolicyName)
+	if !ok {
 		return nil, core.Errorf(404, "NoSuchEntity", "The %s policy with name %s cannot be found.", lower(strings.TrimSuffix(member, "Name")), in.PolicyName)
 	}
-	delete(h.Inline, in.PolicyName)
+	delete(h.Inline, key)
 	return nil, nil
 }
 

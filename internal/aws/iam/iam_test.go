@@ -495,7 +495,7 @@ func TestTagRules(t *testing.T) {
 		tags []types.Tag
 		want string
 	}{
-		"51 tags":        {many, "LimitExceeded"},
+		"51 tags":        {many, "ValidationError"},
 		"duplicate keys": {[]types.Tag{tag("a", "1"), tag("a", "2")}, "InvalidInput"},
 		"Env and env":    {[]types.Tag{tag("Env", "1"), tag("env", "2")}, "InvalidInput"},
 		"129-char key":   {[]types.Tag{tag(strings.Repeat("x", 129), "v")}, "InvalidInput"},
