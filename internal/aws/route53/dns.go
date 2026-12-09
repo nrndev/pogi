@@ -52,13 +52,15 @@ func (v *vpcDNS) close() {
 
 // ContainerDNS is the Dns setting for a container in the VPC: the forwarder's
 // address, or nil (the container keeps Docker's resolver) when there is no
-// engine, the container shares the host's network, or the forwarder cannot
+// engine, the engine is a Linux one without a VM, or the forwarder cannot
 // start. Callers pass the result to docker.Container.Dns.
 func ContainerDNS(hub *core.Hub, account, region, vpcID string) []string {
 	s, _ := hub.Service("route53").(*Service)
 	d := hub.Docker()
 	if s == nil || vpcID == "" || !d.Available() || d.HostAddr() == "127.0.0.1" {
-		return nil // a Linux engine without a VM: containers use the host's network, which has no Dns setting
+		// ponytail: the DNS server is UDP on pogi's loopback, which a container on a native engine cannot reach
+		// (Callback relays TCP only); give the forwarder a UDP relay if private zones must resolve there
+		return nil
 	}
 	addr, err := s.dnsFor(d, account, region, vpcID)
 	if err != nil {

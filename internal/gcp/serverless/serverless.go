@@ -144,38 +144,26 @@ type Instance struct {
 	d    *docker.Client
 }
 
-// Start runs the container build makes and waits until it listens. want is the
-// port it serves in a bridge network; on an engine without a VM (Linux) the
-// container shares the host's network and serves on a free port instead, so
-// build is called with the port to use. Its output goes to logs.
+// Start runs the container build makes and waits until it listens. The
+// container serves port want, published on 127.0.0.1. Its output goes to logs.
 func Start(ctx context.Context, h *core.Hub, want int, build func(port int) *docker.Container, logs *Logs, wait time.Duration) (*Instance, error) {
 	d := h.Docker()
 	if !d.Available() {
 		return nil, ErrNoDocker
 	}
-	port, shared := want, d.HostAddr() == "127.0.0.1"
-	if shared {
-		port = FreePort()
-	}
-	ct := build(port)
-	if shared {
-		ct.Network = "host"
-	} else {
-		ct.Ports = map[int]int{port: 0}
-	}
+	ct := build(want)
+	ct.Ports = map[int]int{want: 0}
 	id, err := d.Run(ctx, ct)
 	if err != nil {
 		return nil, err
 	}
-	in := &Instance{ID: id, d: d, Addr: "127.0.0.1:" + strconv.Itoa(port)}
-	if !shared {
-		info, err := d.Inspect(ctx, id)
-		if err != nil || info.HostPort(port) == 0 {
-			in.Stop()
-			return nil, fmt.Errorf("container port %d is not published (%v)", port, err)
-		}
-		in.Addr = d.Addr(info.HostPort(port))
+	in := &Instance{ID: id, d: d}
+	info, err := d.Inspect(ctx, id)
+	if err != nil || info.HostPort(want) == 0 {
+		in.Stop()
+		return nil, fmt.Errorf("container port %d is not published (%v)", want, err)
 	}
+	in.Addr = d.Addr(info.HostPort(want))
 	if logs != nil {
 		core.Go("serverless.logs", func() { d.Logs(context.Background(), id, true, logs.Add) })
 	}
@@ -199,10 +187,18 @@ func (i *Instance) Stop() {
 	i.d.Remove(ctx, i.ID)
 }
 
+// Callback is the host:port at which a container reaches pogi.
+func Callback(ctx context.Context, h *core.Hub) (string, error) {
+	a, err := h.Docker().Callback(ctx, Port(h))
+	if err != nil {
+		return "", fmt.Errorf("reach pogi from the container: %w", err)
+	}
+	return a, nil
+}
+
 // Env is the environment that points Google client libraries in a
-// container (or process) on host at pogi.
-func Env(h *core.Hub, host, project string) []string {
-	hp := host + ":" + Port(h)
+// container (or process) at pogi, which they reach at hp (see Callback).
+func Env(hp, project string) []string {
 	return []string{"GOOGLE_CLOUD_PROJECT=" + project, "GCLOUD_PROJECT=" + project, "GCP_PROJECT=" + project,
 		"STORAGE_EMULATOR_HOST=http://" + hp, "PUBSUB_EMULATOR_HOST=" + hp, "FIRESTORE_EMULATOR_HOST=" + hp, "DATASTORE_EMULATOR_HOST=" + hp}
 }

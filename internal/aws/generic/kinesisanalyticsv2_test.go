@@ -225,8 +225,10 @@ func TestFlinkCluster(t *testing.T) {
 		}
 		return string(out)
 	}
-	if out := run("printenv", "AWS_ENDPOINT_URL"); !strings.Contains(out, s.URL[strings.LastIndex(s.URL, ":"):]) || run("printenv", "AWS_ACCESS_KEY_ID") == "" {
-		t.Fatalf("endpoint %q for %s", out, s.URL)
+	// the endpoint is pogi itself, or the relay to it on a native Linux engine: it must answer from inside
+	run("sh", "-c", `curl -s -o /dev/null "$AWS_ENDPOINT_URL"`)
+	if run("printenv", "AWS_ACCESS_KEY_ID") == "" {
+		t.Fatal("no AWS credentials in the container")
 	}
 	if out := run("cat", "/etc/flink/application_properties.json"); !strings.Contains(out, `"a":"b"`) {
 		t.Fatalf("properties: %s", out)

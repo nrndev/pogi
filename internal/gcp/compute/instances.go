@@ -2,6 +2,7 @@ package compute
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -194,14 +195,20 @@ func (s *Service) boot(path, verb string) error {
 		return nil
 	}
 	doc["status"] = "STAGING"
-	ct := s.container(path, doc, name)
+	ct, mdPort := s.container(path, doc, name)
 	s.mu.Unlock()
 
 	s.eng.Lock()
 	defer s.eng.Unlock()
 	ctx := context.Background()
-	var err error
+	hp, err := d.Callback(ctx, mdPort)
+	if err != nil {
+		err = fmt.Errorf("reach pogi from the container: %w", err)
+	} else {
+		ct.Env = append(ct.Env, "GCE_METADATA_HOST="+hp)
+	}
 	switch {
+	case err != nil:
 	case verb == "start" && d.Start(ctx, name) == nil, verb == "restart" && d.Restart(ctx, name) == nil:
 	default:
 		if err = d.RemoveLeftover(ctx, name); err == nil {
@@ -326,8 +333,9 @@ if [ -n "${POGI_STARTUP:-}" ]; then
 fi
 while :; do sleep 3600 & wait $!; done`
 
-// container describes an instance's container; mu is held.
-func (s *Service) container(path string, doc map[string]any, name string) *docker.Container {
+// container describes an instance's container, and returns the port of its metadata server
+// (the caller adds GCE_METADATA_HOST, which needs the engine); mu is held.
+func (s *Service) container(path string, doc map[string]any, name string) (*docker.Container, string) {
 	p := strings.Split(path, "/")
 	img := "debian:12"
 	for _, d := range arr(doc, "disks") {
@@ -339,15 +347,10 @@ func (s *Service) container(path string, doc map[string]any, name string) *docke
 			img = im.docker
 		}
 	}
-	host := s.hub.Docker().HostAddr()
 	hostname := p[5] + "." + p[3] + ".c." + p[1] + ".internal"
 	ct := &docker.Container{Name: name, Image: img, Service: "compute", Resource: str(doc["id"]), Entrypoint: []string{"/bin/sh", "-c", bootScript},
 		Aliases: []string{hostname, p[5]},
-		Env:     []string{"GCE_METADATA_HOST=" + host + ":" + s.listener(path), "GOOGLE_CLOUD_PROJECT=" + p[1], "GCLOUD_PROJECT=" + p[1]}}
-	if host == "127.0.0.1" { // a Linux engine without a VM reaches pogi's loopback from the host network only
-		// ponytail: there instances share the host's ports; give them their own network namespace if that bites
-		ct.Network, ct.Aliases = "host", nil
-	}
+		Env:     []string{"GOOGLE_CLOUD_PROJECT=" + p[1], "GCLOUD_PROJECT=" + p[1]}}
 	for _, it := range arr(obj(doc, "metadata"), "items") {
 		if m, _ := it.(map[string]any); m != nil && m["key"] == "startup-script" && str(m["value"]) != "" {
 			sh := str(m["value"])
@@ -357,5 +360,5 @@ func (s *Service) container(path string, doc map[string]any, name string) *docke
 			ct.Env = append(ct.Env, "POGI_STARTUP="+sh)
 		}
 	}
-	return ct
+	return ct, s.listener(path)
 }

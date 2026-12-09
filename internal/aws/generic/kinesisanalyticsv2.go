@@ -209,7 +209,6 @@ type flinkSpec struct {
 	props                   []byte   // the runtime properties, as a Flink application reads them
 	slots                   int      // parallelism
 	env                     []string // credentials and endpoint of pogi
-	host                    bool     // share the host network to reach pogi
 	s3                      s3io.Client
 	ended                   func() // called when the job ended by itself
 }
@@ -233,7 +232,10 @@ func flinkStart(c *Call, r *Resource) error {
 	slots, _ := dig(desc, "FlinkApplicationConfigurationDescription", "ParallelismConfigurationDescription", "Parallelism").(float64)
 	sp := flinkSpec{app: r.Name, image: "apache/flink:" + cmp.Or(flinkImages[str(r.Data["RuntimeEnvironment"])], flinkDefault), bucket: bucket, key: key,
 		props: props, slots: max(1, int(slots)), s3: s3io.Client{Hub: c.Hub(), Account: c.Account, Region: c.Region}}
-	sp.env, sp.host = c.podEnv(d)
+	var err error
+	if sp.env, err = c.podEnv(context.Background(), d); err != nil {
+		return err
+	}
 	appKey := r.skey()
 	sp.ended = func() { // the application is not running any more, so it must not start again after a pogi restart
 		c.Svc.mu.Lock()
@@ -287,9 +289,6 @@ func flinkUp(d *docker.Client, name string, sp flinkSpec) func(context.Context, 
 		ct := &docker.Container{Name: name, Image: sp.image, Service: "kinesisanalyticsv2", Resource: sp.app,
 			Env: append(sp.env, "FLINK_PROPERTIES=taskmanager.numberOfTaskSlots: "+slots+"\nparallelism.default: "+slots+"\nrest.bind-address: 0.0.0.0"),
 			Cmd: []string{"sh", "-c", "start-cluster.sh && exec sleep infinity"}}
-		if sp.host {
-			ct.Network = "host"
-		}
 		if _, err := d.Create(ctx, ct); err != nil {
 			return err
 		}

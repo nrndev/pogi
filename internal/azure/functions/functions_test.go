@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -295,6 +296,9 @@ func TestHostSettings(t *testing.T) {
 	}
 	if e["MY"] != "setting" || e["FUNCTIONS_WORKER_RUNTIME"] != "python" {
 		t.Errorf("env: %v", e)
+	}
+	if _, err := f.svc.EnvWith("e1", func(string) (string, error) { return "", errors.New("no relay") }); err == nil {
+		t.Error("a failed way into pogi must fail the host's environment")
 	}
 	if e := f.svc.Env("e2", "x"); e["AzureWebJobsStorage"] != "DefaultEndpointsProtocol=https;AccountName=real" || e["FUNCTIONS_WORKER_RUNTIME"] != "node" {
 		t.Errorf("the app's own storage setting wins: %v", e)

@@ -869,14 +869,19 @@ func (s *Service) boot(r *region, i *Instance, verb string) {
 		i.State = stateOf("pending")
 	}
 	ct, id := s.container(r, i), i.InstanceId
-	port, account, region, vpcID := s.imdsPort(id, ct), r.Account, r.Name, i.VpcId
+	port, account, region, vpcID := s.imdsPort(id), r.Account, r.Name, i.VpcId
 	s.serial(id, func() {
 		d, ctx := s.hub.Docker(), context.Background()
-		if ct.Network != "host" { // the DNS server of the VPC's private zones; not under the lock, it may start a container
-			ct.Dns = route53.ContainerDNS(s.hub, account, region, vpcID)
+		// the DNS server of the VPC's private zones; not under the lock, it may start a container
+		ct.Dns = route53.ContainerDNS(s.hub, account, region, vpcID)
+		pogi, err := d.Callback(ctx, s.pogiPort())
+		if err != nil {
+			err = fmt.Errorf("reach pogi from the container: %w", err)
+		} else {
+			ct.Env = append(ct.Env, "AWS_ENDPOINT_URL=http://"+pogi, "AWS_EC2_METADATA_SERVICE_ENDPOINT=http://"+pogi+"/_aws/imds/"+id+"/")
 		}
-		var err error
 		switch {
+		case err != nil:
 		case verb == "start" && d.Start(ctx, ct.Name) == nil, verb == "restart" && d.Restart(ctx, ct.Name) == nil:
 		default:
 			if err = d.RemoveLeftover(ctx, ct.Name); err == nil {
@@ -903,11 +908,7 @@ func (s *Service) boot(r *region, i *Instance, verb string) {
 		}
 		i.State = stateOf("running")
 		for _, p := range i.Ports {
-			hp := p
-			if ct.Network != "host" {
-				hp = info.HostPort(p)
-			}
-			if hp != 0 {
+			if hp := info.HostPort(p); hp != 0 {
 				addr := s.hub.Docker().Addr(hp)
 				s.hub.SetEndpoint("instance:"+id+":"+strconv.Itoa(p), addr)
 				s.hub.SetEndpoint("ip:"+i.PrivateIpAddress+":"+strconv.Itoa(p), addr)
@@ -1056,22 +1057,19 @@ fi
 touch /var/lib/cloud/instance/boot-finished
 while :; do sleep 3600 & wait $!; done`
 
-// container describes an instance's container; lock held.
-func (s *Service) container(r *region, i *Instance) *docker.Container {
-	host := s.hub.Docker().HostAddr()
-	port := strconv.Itoa(cmp.Or(s.hub.Cfg.Port, 7644))
+// pogiPort is the port pogi listens on.
+func (s *Service) pogiPort() string {
 	if u, err := url.Parse(s.hub.URL); err == nil && u.Port() != "" {
-		port = u.Port()
+		return u.Port()
 	}
-	pogi := "http://" + host + ":" + port
+	return strconv.Itoa(cmp.Or(s.hub.Cfg.Port, 7644))
+}
+
+// container describes an instance's container (boot adds the variables that point at pogi); lock held.
+func (s *Service) container(r *region, i *Instance) *docker.Container {
 	ct := &docker.Container{Name: i.Container, Image: cmp.Or(s.hub.Cfg.DockerImages["ec2."+i.ImageId], r.imageFor(i.ImageId).Docker),
 		Service: "ec2", Resource: i.InstanceId, Entrypoint: []string{"/bin/sh", "-c", bootScript}, Aliases: []string{i.PrivateDnsName},
-		Ports: map[int]int{}, Env: []string{"AWS_REGION=" + r.Name, "AWS_DEFAULT_REGION=" + r.Name, "AWS_ENDPOINT_URL=" + pogi,
-			"AWS_EC2_METADATA_SERVICE_ENDPOINT=" + pogi + "/_aws/imds/" + i.InstanceId + "/"}}
-	if host == "127.0.0.1" { // a Linux engine without a VM reaches pogi's loopback from the host network only
-		// ponytail: there instances share the host's ports; give them their own network namespace if that bites
-		ct.Network, ct.Aliases = "host", nil
-	}
+		Ports: map[int]int{}, Env: []string{"AWS_REGION=" + r.Name, "AWS_DEFAULT_REGION=" + r.Name}}
 	for _, p := range i.Ports {
 		ct.Ports[p] = 0
 	}

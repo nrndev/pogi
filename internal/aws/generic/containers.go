@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/url"
 	"strconv"
 	"sync"
@@ -190,12 +189,15 @@ func (s *Service) closeBoxes() {
 }
 
 // podEnv is the environment that points a container's AWS SDK at pogi (with the account's
-// test credentials), and whether the container must share the host network to reach it.
-func (c *Call) podEnv(d *docker.Client) (env []string, host bool) {
+// test credentials).
+func (c *Call) podEnv(ctx context.Context, d *docker.Client) ([]string, error) {
 	h := c.Hub()
 	u, _ := url.Parse(cmp.Or(h.URL, "http://localhost:"+strconv.Itoa(cmp.Or(h.Cfg.Port, 7644))))
-	addr := d.HostAddr()
-	return core.AWSEnv("http://"+addr+":"+u.Port(), c.Region), addr == "127.0.0.1"
+	addr, err := d.Callback(ctx, u.Port())
+	if err != nil {
+		return nil, fmt.Errorf("reach pogi from the container: %w", err)
+	}
+	return core.AWSEnv("http://"+addr, c.Region), nil
 }
 
 // tarFiles is a tar archive of files (path without a leading slash → content), for docker.CopyTo at "/".
@@ -254,14 +256,4 @@ func dig(v any, keys ...string) any {
 		v = asMap(v)[k]
 	}
 	return v
-}
-
-// freePort is a TCP port nobody listens on.
-func freePort() int {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0
-	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
 }

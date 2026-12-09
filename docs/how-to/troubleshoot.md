@@ -16,7 +16,7 @@ pogi doctor
 A line that starts with `✗` is a check that failed, and the line says how to fix it. Here, the AWS SDKs that native Lambda needs are not installed, and `pogi lambda-sdks` installs them.
 
 ```text title="Output"
-  ✓ server at http://localhost:7644 0.4.0
+  ✓ server at http://localhost:7644 0.4.1
   ✓ python3 for Python Lambdas: Python 3.9.6
   ✓ node for Node.js Lambdas: v24.15.0
   ✗ AWS SDKs for native Lambdas in ~/.pogi/lambda — run `pogi lambda-sdks` (CDK custom resources need them)
@@ -191,22 +191,19 @@ Pick one fix:
 
 ## A container behaves differently on Linux
 
-On Linux with a native Docker engine (no Docker Desktop and no VM), a container can't reach a pogi that listens on `127.0.0.1`. So containers that call pogi share your machine's network instead. Known effects:
+On Linux with a native Docker engine (no Docker Desktop and no VM), two things still differ:
 
-- **Cloud Run and App Service** give your app a free port in `PORT`, not 8080. Read `PORT`; don't always listen on 8080.
-- **EC2 instances** share your machine's ports. An instance's SSH server can't use port 22 when your machine already runs one. A direct call to `169.254.169.254` reaches your machine's own metadata service, if it has one. SDKs inside the instance use pogi's metadata service, through `AWS_EC2_METADATA_SERVICE_ENDPOINT`.
-- **ECS tasks** can't reach their credentials and metadata endpoints (`AWS_CONTAINER_CREDENTIALS_FULL_URI` and `ECS_CONTAINER_METADATA_URI_V4`).
-- **Managed Service for Apache Flink** runs each started application's Flink cluster on your machine's network, so Flink's own ports, such as 8081 and 6123, must be free. A started application can go back to `READY` instead of reaching `RUNNING`.
-- **`docker push` to an Azure Container Registry** name (`<name>.azurecr.localhost:<port>`) fails with "server gave HTTP response to HTTPS client".
+- **Private Route 53 zones** don't resolve inside containers. The DNS server listens on pogi's loopback, which a container can't reach.
+- **`docker push` to an Azure Container Registry** name (`<name>.azurecr.localhost:<port>`) fails with "server gave HTTP response to HTTPS client". Docker allows plain HTTP only for registries it knows are local. Add that name and port to `insecure-registries` in `/etc/docker/daemon.json`, then restart Docker.
 
-Docker Desktop, OrbStack, Colima and Podman machine run containers in a VM, and none of this applies there.
+Docker Desktop, OrbStack, Colima and Podman machine run containers in a VM, and neither applies there.
 
 ## Azure Storage ports 10000 to 10002 are taken
 
 Blob, Queue and Table Storage use ports 10000, 10001 and 10002, the same as Azurite (Microsoft's storage emulator). If another program holds them, pogi still starts and prints `Ready.`, but those three services are off. With `--headless`, the banner names each port it could not open:
 
 ```text title="Output"
-pogi 0.4.0  ·  355 services  ·  data ~/.pogi
+pogi 0.4.1  ·  355 services  ·  data ~/.pogi
   endpoint  http://127.0.0.1:7644
   console   http://127.0.0.1:7644/_pogi/
   env       eval "$(pogi env)"
@@ -223,7 +220,7 @@ pogi status
 ```
 
 ```text title="Output (trimmed)"
-pogi 0.4.0 at http://localhost:7644 · up 7s · region us-east-1 · persistence false · iam off
+pogi 0.4.1 at http://localhost:7644 · up 7s · region us-east-1 · persistence false · iam off
 ! azblob: port 10000 is in use, so this is off — listen tcp 127.0.0.1:10000: bind: address already in use
 ! azqueue: port 10001 is in use, so this is off — listen tcp 127.0.0.1:10001: bind: address already in use
 ! aztable: port 10002 is in use, so this is off — listen tcp 127.0.0.1:10002: bind: address already in use

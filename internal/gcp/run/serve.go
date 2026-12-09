@@ -186,8 +186,8 @@ func (s *Service) instance(rev *runpb.Revision) (*serverless.Instance, error) {
 }
 
 // envOf is the container's variables in the order they apply: pogi's endpoints, the revision's, then Cloud Run's.
-func (s *Service) envOf(c *runpb.Container, project string, system ...string) []string {
-	env := serverless.Env(s.hub, s.hub.Docker().HostAddr(), project)
+func (s *Service) envOf(c *runpb.Container, hp, project string, system ...string) []string {
+	env := serverless.Env(hp, project)
 	for _, e := range c.Env {
 		if _, ok := e.Values.(*runpb.EnvVar_Value); ok { // ponytail: secret and other value sources are not resolved
 			env = append(env, e.Name+"="+e.GetValue())
@@ -209,10 +209,17 @@ func (s *Service) start(rev *runpb.Revision, logs *serverless.Logs) (*serverless
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute) // an image may need pulling
 	defer cancel()
+	if !s.hub.Docker().Available() {
+		return nil, serverless.ErrNoDocker
+	}
+	hp, err := serverless.Callback(ctx, s.hub)
+	if err != nil {
+		return nil, err
+	}
 	return serverless.Start(ctx, s.hub, want, func(port int) *docker.Container {
 		return &docker.Container{Name: docker.Name("run", rv+"-"+core.RandHex(3)), Image: c.Image, Service: "run", Resource: rv,
 			Cmd: c.Args, Entrypoint: c.Command, WorkDir: c.WorkingDir,
-			Env: s.envOf(c, project, "PORT="+strconv.Itoa(port), "K_SERVICE="+svc, "K_REVISION="+rv, "K_CONFIGURATION="+svc)}
+			Env: s.envOf(c, hp, project, "PORT="+strconv.Itoa(port), "K_SERVICE="+svc, "K_REVISION="+rv, "K_CONFIGURATION="+svc)}
 	}, logs, 2*time.Minute)
 }
 

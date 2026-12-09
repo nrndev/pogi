@@ -7,6 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-09
+
+### Fixed
+
+- Containers on a native Linux engine now reach pogi through the pogi network, so they keep their own ports.
+
 ## [0.4.0] - 2026-12-09
 
 Most of this release is AWS depth. Many AWS services now check input and answer as AWS does: the same error codes, messages, defaults and states. That is good for tests, and it also means code that only worked because pogi was loose can now fail. Read **Changed** first.
@@ -466,7 +472,8 @@ at idle ([how we measured](docs/reference/benchmarks.md)).
   for Linux, macOS and Windows on amd64 and arm64. The checksums and the image are signed with
   cosign, and the archives and packages carry GitHub build attestations ([how to check a download](docs/how-to/install.md)).
 
-[Unreleased]: https://github.com/nrndev/pogi/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/nrndev/pogi/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/nrndev/pogi/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/nrndev/pogi/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/nrndev/pogi/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/nrndev/pogi/compare/v0.1.0...v0.2.0

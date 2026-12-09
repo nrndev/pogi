@@ -417,18 +417,19 @@ func (s *Service) task(ctx context.Context, ex *runpb.Execution, i int, logs *se
 	project, _ := splitName(ex.Name)
 	job, exec := last(ex.Job), last(ex.Name)
 	retries := int(t.GetMaxRetries())
-	host := d.HostAddr()
+	hp, err := serverless.Callback(ctx, s.hub)
+	if err != nil {
+		logs.Add("pogi: " + err.Error())
+		return "failed"
+	}
 	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {
 			return "cancelled"
 		}
 		ct := &docker.Container{Name: docker.Name("run", fmt.Sprintf("%s-%d-%d-%s", exec, i, attempt, core.RandHex(2))), Image: c.Image, Service: "run", Resource: exec,
 			Cmd: c.Args, Entrypoint: c.Command, WorkDir: c.WorkingDir,
-			Env: s.envOf(c, project, "CLOUD_RUN_JOB="+job, "CLOUD_RUN_EXECUTION="+exec, "CLOUD_RUN_TASK_INDEX="+strconv.Itoa(i),
+			Env: s.envOf(c, hp, project, "CLOUD_RUN_JOB="+job, "CLOUD_RUN_EXECUTION="+exec, "CLOUD_RUN_TASK_INDEX="+strconv.Itoa(i),
 				"CLOUD_RUN_TASK_ATTEMPT="+strconv.Itoa(attempt), "CLOUD_RUN_TASK_COUNT="+strconv.Itoa(int(ex.TaskCount)))}
-		if host == "127.0.0.1" { // a Linux engine without a VM reaches pogi's loopback only from the host network
-			ct.Network = "host"
-		}
 		code, err := s.attempt(ctx, ct, t.Timeout.AsDuration(), logs)
 		switch {
 		case ctx.Err() != nil:

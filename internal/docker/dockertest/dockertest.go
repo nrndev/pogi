@@ -167,6 +167,9 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p[0] == "exec" && p[len(p)-1] == "start": // no output
 	case p[0] == "exec":
 		io.WriteString(w, `{"Running":false,"ExitCode":0}`)
+	case p[0] == "networks" && len(p) == 2 && r.Method == http.MethodGet:
+		// a loopback gateway, so Callback's relay on a native Linux engine listens where tests can reach it
+		io.WriteString(w, `{"IPAM":{"Config":[{"Gateway":"127.0.0.1","Subnet":"127.0.0.0/8"}]}}`)
 	default: // images and networks exist
 		io.WriteString(w, "{}")
 	}

@@ -1536,14 +1536,9 @@ func (s *Service) launch(k string, j *Job, engine bool) {
 	name, _, _ := strings.Cut(strings.TrimPrefix(res, "job-definition/"), ":")
 	j.Container.LogStream, j.Container.ExitCode, j.Container.Reason = name+"/default/"+task, nil, ""
 
-	d := s.hub.Docker()
-	host := d.HostAddr()
 	ct := &docker.Container{Name: docker.Name("batch", j.ID+"-"+n), Image: j.Container.Image, Service: "batch", Resource: j.ID, Cmd: j.Container.Command}
-	if host == "127.0.0.1" { // a Linux engine without a VM reaches pogi's loopback only from the host network
-		ct.Network = "host"
-	}
 	ct.Env = append([]string{"AWS_BATCH_JOB_ID=" + j.ID, "AWS_BATCH_JOB_ATTEMPT=" + n, "AWS_BATCH_JQ_NAME=" + q.Name, "AWS_BATCH_CE_NAME=" + e.Name,
-		"AWS_REGION=" + region, "AWS_DEFAULT_REGION=" + region, "AWS_ENDPOINT_URL=" + s.endpoint(host)},
+		"AWS_REGION=" + region, "AWS_DEFAULT_REGION=" + region},
 		creds(s.hub, j.Container.JobRole, region, account, task)...)
 	if j.Array != nil && j.Array.Index != nil {
 		ct.Env = append(ct.Env, "AWS_BATCH_JOB_ARRAY_INDEX="+strconv.Itoa(*j.Array.Index))
@@ -1573,9 +1568,7 @@ func (s *Service) launch(k string, j *Job, engine bool) {
 	logs := core.ARN("logs", region, account, "log-group:/aws/batch/job:log-stream:"+j.Container.LogStream)
 	subnets := batchSubnets(e)
 	core.Go("batch.run", func() {
-		if ct.Network != "host" {
-			ct.Dns = route53.SubnetDNS(s.hub, account, region, subnets)
-		}
+		ct.Dns = route53.SubnetDNS(s.hub, account, region, subnets)
 		s.run(ctx, k, ct, logs, timeout)
 	})
 }
@@ -1590,6 +1583,12 @@ func (s *Service) run(ctx context.Context, k string, ct *docker.Container, logs 
 		defer stop()
 	}
 	d := s.hub.Docker()
+	hp, err := d.Callback(ctx, s.port())
+	if err != nil {
+		s.end(k, nil, "CannotStartContainerError: reach pogi from the container: "+err.Error(), context.Cause(ctx))
+		return
+	}
+	ct.Env = append(ct.Env, "AWS_ENDPOINT_URL=http://"+hp)
 	id, err := d.Run(ctx, ct)
 	if err != nil {
 		s.end(k, nil, "CannotStartContainerError: "+err.Error(), context.Cause(ctx))
@@ -1671,10 +1670,10 @@ func retry(r *Retry, code *int, reason, status string) bool {
 	return true
 }
 
-// endpoint is pogi's URL as containers reach it.
-func (s *Service) endpoint(host string) string {
+// port is the port pogi listens on.
+func (s *Service) port() string {
 	u, _ := url.Parse(cmp.Or(s.hub.URL, "http://localhost:"+strconv.Itoa(cmp.Or(s.hub.Cfg.Port, 7644))))
-	return "http://" + host + ":" + u.Port()
+	return u.Port()
 }
 
 // creds are the environment of session credentials minted for a role, the

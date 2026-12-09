@@ -982,12 +982,13 @@ func (s *Service) steps(ctx context.Context, j *job) string {
 	if !d.Available() {
 		return s.fail(ctx, j.key, "CLIENT_ERROR", NoDocker)
 	}
-	host := d.HostAddr()
+	u, _ := url.Parse(cmp.Or(s.hub.URL, "http://localhost:"+strconv.Itoa(cmp.Or(s.hub.Cfg.Port, 7644))))
+	hp, err := d.Callback(ctx, u.Port())
+	if err != nil {
+		return s.fail(ctx, j.key, "CLIENT_ERROR", "reach pogi from the container: "+err.Error())
+	}
 	ct := &docker.Container{Name: docker.Name("codebuild", j.project+"-"+j.uuid), Image: image(s.hub.Cfg.DockerImages, j.b.Environment.Image),
 		Service: "codebuild", Resource: j.project, Entrypoint: []string{"sh"}, Cmd: []string{"/codebuild/output/pogi-build.sh"}}
-	if host == "127.0.0.1" { // a Linux engine without a VM reaches pogi's loopback only from the host network
-		ct.Network = "host"
-	}
 	id, err := d.Create(ctx, ct)
 	if err != nil {
 		return s.fail(ctx, j.key, "CLIENT_ERROR", err.Error())
@@ -995,7 +996,7 @@ func (s *Service) steps(ctx context.Context, j *job) string {
 	defer d.Remove(context.WithoutCancel(ctx), id)
 
 	s.mark(j.key, "SUCCEEDED", "DOWNLOAD_SOURCE", nil)
-	bs, err := s.prepare(ctx, d, id, ct, j, host)
+	bs, err := s.prepare(ctx, d, id, ct, j, hp)
 	if err == nil {
 		err = d.Start(ctx, id)
 	}
@@ -1104,7 +1105,7 @@ func image(overrides map[string]string, img string) string {
 
 // prepare puts the source into the created container, reads the buildspec
 // and writes the script that runs it.
-func (s *Service) prepare(ctx context.Context, d *docker.Client, id string, ct *docker.Container, j *job, host string) (*buildspec, error) {
+func (s *Service) prepare(ctx context.Context, d *docker.Client, id string, ct *docker.Container, j *job, hp string) (*buildspec, error) {
 	if err := d.CopyTo(ctx, id, "/", tarOne("codebuild/output/src/", "")); err != nil {
 		return nil, err
 	}
@@ -1120,7 +1121,7 @@ func (s *Service) prepare(ctx context.Context, d *docker.Client, id string, ct *
 	if err != nil {
 		return nil, core.Errorf(0, "YAML_FILE_ERROR", "%v", err)
 	}
-	env, err := s.environment(j, &bs, version, host)
+	env, err := s.environment(j, &bs, version, hp)
 	if err != nil {
 		return nil, err
 	}
@@ -1241,9 +1242,8 @@ func (s *Service) buildspec(ctx context.Context, d *docker.Client, id string, j 
 // environment is the build's variables in CodeBuild's order of precedence,
 // lowest first: pogi's endpoint and the service role's credentials, the
 // buildspec's, the project's with the StartBuild overrides, then CODEBUILD_*.
-func (s *Service) environment(j *job, bs *buildspec, version, host string) ([][2]string, error) {
-	u, _ := url.Parse(cmp.Or(s.hub.URL, "http://localhost:"+strconv.Itoa(cmp.Or(s.hub.Cfg.Port, 7644))))
-	out := append([][2]string{{"AWS_ENDPOINT_URL", "http://" + host + ":" + u.Port()}, {"AWS_REGION", j.region}, {"AWS_DEFAULT_REGION", j.region}},
+func (s *Service) environment(j *job, bs *buildspec, version, hp string) ([][2]string, error) {
+	out := append([][2]string{{"AWS_ENDPOINT_URL", "http://" + hp}, {"AWS_REGION", j.region}, {"AWS_DEFAULT_REGION", j.region}},
 		creds(s.hub, j.b.ServiceRole, j.region, j.account, "AWSCodeBuild-"+j.uuid)...)
 	var vars []EnvVar
 	for kind, m := range map[string]map[string]string{"PLAINTEXT": bs.Env.Variables, "PARAMETER_STORE": bs.Env.ParameterStore, "SECRETS_MANAGER": bs.Env.SecretsManager} {

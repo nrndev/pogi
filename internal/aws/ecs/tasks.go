@@ -678,7 +678,11 @@ func (s *Service) launch(t *Task) string {
 		return ""
 	}
 	r.docker = true
-	env, reason := s.environment(t)
+	pogi, err := d.Callback(s.ctx, s.port())
+	if err != nil {
+		return "ResourceInitializationError: reach pogi from the container: " + err.Error()
+	}
+	env, reason := s.environment(t, pogi)
 	if reason != "" {
 		return reason
 	}
@@ -687,7 +691,7 @@ func (s *Service) launch(t *Task) string {
 	// ponytail: every network mode gets one namespace per task, so bridge
 	// links are moot and two containers of a task cannot share a port.
 	pause := &docker.Container{Name: docker.Name("ecs", sp.id), Image: pauseImage, Service: "ecs", Resource: sp.id, Ports: map[int]int{},
-		Cmd: []string{"sh", "-c", "nc -lk -s 127.0.0.1 -p " + agentPort + " -e nc " + s.hostAddr() + " " + s.port() + " & exec sleep infinity"}}
+		Cmd: []string{"sh", "-c", "nc -lk -s 127.0.0.1 -p " + agentPort + " -e nc " + strings.Replace(pogi, ":", " ", 1) + " & exec sleep infinity"}}
 	pause.Dns = route53.SubnetDNS(s.hub, sp.account, sp.region, sp.subnets)
 	honoured := false
 	for _, cd := range sp.containers {
@@ -700,7 +704,7 @@ func (s *Service) launch(t *Task) string {
 			}
 		}
 	}
-	_, err := d.Run(s.ctx, pause)
+	_, err = d.Run(s.ctx, pause)
 	if err != nil && honoured { // a host port was taken meanwhile: any free ones
 		for p := range pause.Ports {
 			pause.Ports[p] = 0
@@ -1018,17 +1022,6 @@ func labels(sp *spec, name string) map[string]string {
 		"com.amazonaws.ecs.task-definition-family": sp.family, "com.amazonaws.ecs.task-definition-version": strconv.Itoa(sp.revision)}
 }
 
-// hostAddr is where task containers reach pogi.
-func (s *Service) hostAddr() string {
-	if h := s.hub.Docker().HostAddr(); h != "127.0.0.1" {
-		return h
-	}
-	// ponytail: tasks stay on the pogi network so ports publish the same
-	// everywhere; on a Linux engine without a VM they reach pogi only when
-	// it listens beyond loopback.
-	return "host.docker.internal"
-}
-
 // port is pogi's port.
 func (s *Service) port() string {
 	if u, err := url.Parse(s.hub.URL); err == nil && u.Port() != "" {
@@ -1039,13 +1032,14 @@ func (s *Service) port() string {
 
 // environment builds each container's variables: the ECS agent's, the
 // definition's and the overrides', then secrets from SSM or Secrets Manager.
-func (s *Service) environment(t *Task) (map[string][]string, string) {
+// pogi is where the containers reach pogi, as host:port.
+func (s *Service) environment(t *Task, pogi string) (map[string][]string, string) {
 	r, sp := t.run, t.run.sp
 	agent := "http://127.0.0.1:" + agentPort + "/_aws/ecs/"
 	out := map[string][]string{}
 	for _, cd := range sp.containers {
 		env := map[string]string{"AWS_REGION": sp.region, "AWS_DEFAULT_REGION": sp.region, "AWS_EXECUTION_ENV": "AWS_ECS_" + sp.launch,
-			"AWS_ENDPOINT_URL": "http://" + s.hostAddr() + ":" + s.port(), "ECS_CONTAINER_METADATA_URI_V4": agent + "metadata/" + sp.id + "/" + cd.Name}
+			"AWS_ENDPOINT_URL": "http://" + pogi, "ECS_CONTAINER_METADATA_URI_V4": agent + "metadata/" + sp.id + "/" + cd.Name}
 		env["ECS_CONTAINER_METADATA_URI"] = env["ECS_CONTAINER_METADATA_URI_V4"]
 		if sp.role != "" {
 			env["AWS_CONTAINER_CREDENTIALS_FULL_URI"], env["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = agent+"credentials/"+sp.id, r.token

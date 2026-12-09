@@ -146,7 +146,7 @@ func (s *Service) runFunc(ctx context.Context, fn string, a App, h *host, logs *
 	if err != nil {
 		return nil, err
 	}
-	env := s.env(a, "127.0.0.1")
+	env, _ := s.env(a, func(port string) (string, error) { return net.JoinHostPort("127.0.0.1", port), nil })
 	cmd := exec.Command(fn, "host", "start", "--port", strconv.Itoa(port))
 	cmd.Dir = a.Path
 	cmd.Env = os.Environ()
@@ -202,11 +202,21 @@ func (s *Service) runContainer(ctx context.Context, a App, h *host, logs *ring) 
 	os.Chmod(filepath.Join(secrets, "host.json"), 0o666)
 
 	image := "mcr.microsoft.com/azure-functions/" + img
-	hostAddr := d.HostAddr()
-	if hostAddr != "127.0.0.1" {
-		hostAddr = s.hostIP(ctx, image, hostAddr)
+	env, err := s.env(a, func(port string) (string, error) {
+		addr, err := d.Callback(ctx, port)
+		if err != nil {
+			return "", fmt.Errorf("reach pogi from the container: %w", err)
+		}
+		host, port, _ := net.SplitHostPort(addr)
+		if net.ParseIP(host) == nil { // a name: the storage client needs an IP
+			host = s.hostIP(ctx, image, host)
+		}
+		return net.JoinHostPort(host, port), nil
+	})
+	if err != nil {
+		os.RemoveAll(secrets)
+		return nil, err
 	}
-	env := s.env(a, hostAddr)
 	ct := &docker.Container{
 		Name: docker.Name("azfunctions", a.Name+"-"+core.RandHex(3)), Image: image,
 		Service: "azfunctions", Resource: a.Name,
@@ -215,16 +225,6 @@ func (s *Service) runContainer(ctx context.Context, a App, h *host, logs *ring) 
 	}
 	env["AzureWebJobsScriptRoot"] = "/home/site/wwwroot"
 	env["AzureWebJobsSecretStorageType"] = "files"
-	if hostAddr == "127.0.0.1" { // an engine on this kernel cannot route its bridge to pogi's loopback ports
-		port, err := freePort()
-		if err != nil {
-			os.RemoveAll(secrets)
-			return nil, err
-		}
-		ct.Network, ct.Ports = "host", nil
-		env["ASPNETCORE_URLS"] = "http://127.0.0.1:" + strconv.Itoa(port)
-		h.addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	}
 	for _, k := range core.SortedKeys(env) {
 		ct.Env = append(ct.Env, k+"="+env[k])
 	}
@@ -237,14 +237,12 @@ func (s *Service) runContainer(ctx context.Context, a App, h *host, logs *ring) 
 		d.Remove(context.Background(), id)
 		os.RemoveAll(secrets)
 	}
-	if h.addr == "" {
-		info, err := d.Inspect(ctx, id)
-		if err != nil || info.HostPort(80) == 0 {
-			h.stop()
-			return nil, fmt.Errorf("the Functions container has no published port: %v", err)
-		}
-		h.addr = d.Addr(info.HostPort(80))
+	info, err := d.Inspect(ctx, id)
+	if err != nil || info.HostPort(80) == 0 {
+		h.stop()
+		return nil, fmt.Errorf("the Functions container has no published port: %v", err)
 	}
+	h.addr = d.Addr(info.HostPort(80))
 	core.Go("functions.logs", func() { d.Logs(context.Background(), id, true, logs.add) }) // ends when the container is removed
 	exited := make(chan struct{})
 	go func() { d.Wait(context.Background(), id); close(exited) }()
@@ -282,8 +280,8 @@ func (s *Service) hostIP(ctx context.Context, image, name string) string {
 // env is what the host runs with: pogi's storage, the runtime, then the app's
 // own settings verbatim. The app's AzureWebJobsStorage wins unless it is
 // missing or the Azurite shorthand (UseDevelopmentStorage=true), which names a
-// storage emulator the host cannot reach. host is where the host reaches pogi.
-func (s *Service) env(a App, host string) map[string]string {
+// storage emulator the host cannot reach. addr is where the host reaches pogi's port.
+func (s *Service) env(a App, addr func(port string) (string, error)) (map[string]string, error) {
 	env := map[string]string{
 		"FUNCTIONS_WORKER_RUNTIME":    a.Runtime,
 		"FUNCTIONS_EXTENSION_VERSION": "~4",
@@ -291,7 +289,11 @@ func (s *Service) env(a App, host string) map[string]string {
 		// the host's own log lines go to the console, which pogi captures for Inspect
 		"AzureFunctionsJobHost__logging__console__isEnabled": "true",
 	}
-	if conn := s.storage(host); conn != "" {
+	conn, err := s.storage(addr)
+	if err != nil {
+		return nil, err
+	}
+	if conn != "" {
 		env["AzureWebJobsStorage"] = conn
 	}
 	for k, v := range a.Settings {
@@ -300,22 +302,26 @@ func (s *Service) env(a App, host string) map[string]string {
 		}
 		env[k] = v
 	}
-	return env
+	return env, nil
 }
 
 // storage is the Azurite-style connection string for pogi's Blob, Queue and
-// Table ports as host reaches them; "" when those services have no port.
-func (s *Service) storage(host string) string {
+// Table ports as addr gives them; "" when those services have no port.
+func (s *Service) storage(addr func(port string) (string, error)) (string, error) {
 	conn := "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=" + core.AzuriteKey + ";"
 	for _, kind := range [][2]string{{"Blob", "azblob"}, {"Queue", "azqueue"}, {"Table", "aztable"}} {
-		addr, ok := s.h.Endpoint("port:" + kind[1])
+		ep, ok := s.h.Endpoint("port:" + kind[1])
 		if !ok {
-			return ""
+			return "", nil
 		}
-		_, port, _ := net.SplitHostPort(addr)
-		conn += kind[0] + "Endpoint=http://" + net.JoinHostPort(host, port) + "/devstoreaccount1;"
+		_, port, _ := net.SplitHostPort(ep)
+		hp, err := addr(port)
+		if err != nil {
+			return "", err
+		}
+		conn += kind[0] + "Endpoint=http://" + hp + "/devstoreaccount1;"
 	}
-	return conn
+	return conn, nil
 }
 
 func freePort() (int, error) {

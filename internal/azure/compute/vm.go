@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -504,13 +505,20 @@ func (s *Service) boot(key, verb string) error {
 		return nil
 	}
 	ct := s.container(key, r, name)
+	vmID := str(props["vmId"])
 	s.mu.Unlock()
 
 	s.eng.Lock()
 	defer s.eng.Unlock()
 	ctx := context.Background()
-	var err error
+	hp, err := d.Callback(ctx, pogiPort(s.h))
+	if err != nil {
+		err = fmt.Errorf("reach pogi from the container: %w", err)
+	} else {
+		ct.Env = append(ct.Env, imdsEnv("http://"+hp+"/_azure/imds/"+vmID)...)
+	}
 	switch {
+	case err != nil:
 	case verb == "start" && d.Start(ctx, name) == nil, verb == "restart" && d.Restart(ctx, name) == nil:
 	default:
 		if err = d.RemoveLeftover(ctx, name); err == nil {
@@ -539,24 +547,27 @@ fi
 touch /var/lib/cloud/instance/boot-finished
 while :; do sleep 3600 & wait $!; done`
 
-// container describes a VM's container; mu is held.
+// pogiPort is the port pogi listens on.
+func pogiPort(h *core.Hub) string {
+	port := strconv.Itoa(cmp.Or(h.Cfg.Port, 7644))
+	if u, err := url.Parse(h.URL); err == nil && u.Port() != "" {
+		port = u.Port()
+	}
+	return port
+}
+
+// imdsEnv points the Azure identity libraries in a VM's container at pogi's metadata service.
+func imdsEnv(imds string) []string {
+	return []string{"IDENTITY_ENDPOINT=" + imds + "/msi/token", "IDENTITY_HEADER=pogi", "AZURE_POD_IDENTITY_AUTHORITY_HOST=" + imds}
+}
+
+// container describes a VM's container (the caller adds imdsEnv, which needs the engine); mu is held.
 func (s *Service) container(key string, r map[string]any, name string) *docker.Container {
 	props := obj(r, "properties")
 	_, img := imageInfo(props)
-	host := s.h.Docker().HostAddr()
-	port := strconv.Itoa(cmp.Or(s.h.Cfg.Port, 7644))
-	if u, err := url.Parse(s.h.URL); err == nil && u.Port() != "" {
-		port = u.Port()
-	}
-	imds := "http://" + host + ":" + port + "/_azure/imds/" + str(props["vmId"])
 	ct := &docker.Container{Name: name, Image: img, Service: "azcompute", Resource: str(props["vmId"]),
 		Entrypoint: []string{"/bin/sh", "-c", bootScript}, Aliases: []string{str(obj(props, "osProfile")["computerName"])},
-		Env: []string{"IDENTITY_ENDPOINT=" + imds + "/msi/token", "IDENTITY_HEADER=pogi", "AZURE_POD_IDENTITY_AUTHORITY_HOST=" + imds,
-			"AZURE_SUBSCRIPTION_ID=" + strings.Split(key, "/")[2]}}
-	if host == "127.0.0.1" { // a Linux engine without a VM reaches pogi's loopback from the host network only
-		// ponytail: there VMs share the host's ports; give them their own network namespace if that bites
-		ct.Network, ct.Aliases = "host", nil
-	}
+		Env: []string{"AZURE_SUBSCRIPTION_ID=" + strings.Split(key, "/")[2]}}
 	if sh := script(s.st.CustomData[key]); sh != "" {
 		ct.Env = append(ct.Env, "POGI_CUSTOM_DATA="+sh)
 	}

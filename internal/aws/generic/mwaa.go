@@ -172,7 +172,6 @@ type airflowSpec struct {
 	requirements, plugins, startup string         // S3 keys in the bucket of the requirements.txt, the plugins zip and the startup script, or ""
 	options                        map[string]any // AirflowConfigurationOptions
 	podEnv                         []string       // credentials and endpoint of pogi
-	host                           bool           // share the host network to reach pogi
 	s3                             s3io.Client
 	log                            *slog.Logger
 }
@@ -196,7 +195,10 @@ func airflowStart(c *Call, r *Resource) error {
 		prefix: strings.TrimSuffix(str(r.Data["DagS3Path"]), "/") + "/", requirements: str(r.Data["RequirementsS3Path"]),
 		plugins: str(r.Data["PluginsS3Path"]), startup: str(r.Data["StartupScriptS3Path"]), options: asMap(r.Data["AirflowConfigurationOptions"]),
 		s3: s3io.Client{Hub: c.Hub(), Account: c.Account, Region: c.Region}, log: c.Hub().Log}
-	sp.podEnv, sp.host = c.podEnv(d)
+	var err error
+	if sp.podEnv, err = c.podEnv(context.Background(), d); err != nil {
+		return err
+	}
 	name := docker.Name("mwaa", r.Name)
 	r.Data["_box"] = c.Svc.runBox(d, []string{name}, after(prev, airflowUp(d, name, sp)))
 	return nil
@@ -241,12 +243,6 @@ func airflowUp(d *docker.Client, name string, sp airflowSpec) func(context.Conte
 			cmd = []string{"bash", "-c", "source /opt/airflow/startup.sh && exec airflow standalone"}
 		}
 		ct := &docker.Container{Name: name, Image: sp.image, Service: "mwaa", Resource: sp.env, Cmd: cmd, Ports: map[int]int{8080: 0}}
-		port := 0
-		if sp.host {
-			port = freePort()
-			ct.Network, ct.Ports = "host", nil
-			env = append(env, fmt.Sprintf("AIRFLOW__WEBSERVER__WEB_SERVER_PORT=%d", port))
-		}
 		ct.Env = env
 		if _, err := d.Create(ctx, ct); err != nil {
 			return err
@@ -258,15 +254,11 @@ func airflowUp(d *docker.Client, name string, sp airflowSpec) func(context.Conte
 		if err := d.Start(ctx, name); err != nil {
 			return err
 		}
-		if info, err := d.Inspect(ctx, name); err != nil {
+		info, err := d.Inspect(ctx, name)
+		if err != nil {
 			return err
-		} else if !sp.host {
-			port = info.HostPort(8080)
 		}
-		addr, dead := fmt.Sprintf("127.0.0.1:%d", port), false
-		if !sp.host {
-			addr = d.Addr(port)
-		}
+		addr, dead := d.Addr(info.HostPort(8080)), false
 		if !until(ctx, 10*time.Minute, func() bool {
 			if i, err := d.Inspect(ctx, name); err == nil && !i.State.Running {
 				dead = true

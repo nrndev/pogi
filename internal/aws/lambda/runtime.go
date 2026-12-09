@@ -760,14 +760,19 @@ func runtimeImage(rt string) string {
 // container's output is the instance's log until it stops.
 func (p *pool) dockerRun(s *spec, in *instance, env map[string]string, port, endpoint string) error {
 	d := p.svc.hub.Docker()
-	host := d.HostAddr()
 	ct := &docker.Container{Name: docker.Name("lambda", in.id), Image: s.image, Service: "lambda", Resource: s.name}
-	if host == "127.0.0.1" { // a Linux engine without a VM reaches pogi's loopback only from the host network
-		ct.Network = "host"
-	}
 	u, _ := url.Parse(endpoint)
-	env["AWS_LAMBDA_RUNTIME_API"] = host + ":" + port
-	env["AWS_ENDPOINT_URL"] = "http://" + host + ":" + u.Port()
+	ctx := context.Background()
+	runtimeAPI, err := d.Callback(ctx, port)
+	if err != nil {
+		return core.Errorf(502, "InvalidRuntimeException", "reach pogi from the container: %v", err)
+	}
+	pogi, err := d.Callback(ctx, u.Port())
+	if err != nil {
+		return core.Errorf(502, "InvalidRuntimeException", "reach pogi from the container: %v", err)
+	}
+	env["AWS_LAMBDA_RUNTIME_API"] = runtimeAPI
+	env["AWS_ENDPOINT_URL"] = "http://" + pogi
 	env["LAMBDA_TASK_ROOT"] = "/var/task"
 	if s.packageType == "Image" { // the image's entrypoint knows its handler and runtime
 		delete(env, "_HANDLER")
@@ -797,10 +802,8 @@ func (p *pool) dockerRun(s *spec, in *instance, env map[string]string, port, end
 		ct.Entrypoint, n = dockerExtensions(opt)
 		in.ext.init(n)
 	}
-	if ct.Network != "host" {
-		ct.Dns = route53.SubnetDNS(p.svc.hub, s.account, s.region, s.vpcSubnets)
-	}
-	if _, err := d.Run(context.Background(), ct); err != nil {
+	ct.Dns = route53.SubnetDNS(p.svc.hub, s.account, s.region, s.vpcSubnets)
+	if _, err := d.Run(ctx, ct); err != nil {
 		return core.Errorf(502, "InvalidRuntimeException", "cannot start %s in Docker: %v", ct.Image, err)
 	}
 	in.docker = ct.Name

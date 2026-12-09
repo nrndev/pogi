@@ -224,10 +224,10 @@ func (s *Service) start(f *functionspb.Function, logs *serverless.Logs) (addr st
 var requirement = regexp.MustCompile(`(?m)^\s*[^#\s]`)
 
 // env is the function's environment: pogi's endpoints, its own variables, then the Cloud Functions ones.
-func (s *Service) env(f *functionspb.Function, host string, signature string) []string {
+func (s *Service) env(f *functionspb.Function, hp string, signature string) []string {
 	project, _ := splitName(f.Name)
 	id := last(f.Name)
-	env := serverless.Env(s.hub, host, project)
+	env := serverless.Env(hp, project)
 	for _, k := range core.SortedKeys(f.ServiceConfig.GetEnvironmentVariables()) {
 		env = append(env, k+"="+f.ServiceConfig.EnvironmentVariables[k])
 	}
@@ -261,7 +261,7 @@ func (s *Service) startNative(f *functionspb.Function, dir string, cleanup func(
 			c.Env = append(c.Env, k+"="+v)
 		}
 	}
-	c.Env = append(c.Env, s.env(f, "127.0.0.1", signature)...)
+	c.Env = append(c.Env, s.env(f, "127.0.0.1:"+serverless.Port(s.hub), signature)...)
 	if err := c.Start(); err != nil {
 		cancel()
 		return "", nil, err
@@ -304,11 +304,15 @@ func (s *Service) startDocker(f *functionspb.Function, dir string, cleanup func(
 	if b, _ := os.ReadFile(filepath.Join(dir, "requirements.txt")); requirement.Match(b) {
 		script += " -r requirements.txt"
 	}
+	hp, err := serverless.Callback(context.Background(), s.hub) // Available was checked by the caller
+	if err != nil {
+		return "", nil, err
+	}
 	in, err := serverless.Start(context.Background(), s.hub, 8080, func(port int) *docker.Container {
 		return &docker.Container{Name: docker.Name("functions", id+"-"+core.RandHex(3)), Image: img, Service: "cloudfunctions", Resource: id,
 			Cmd:     []string{"sh", "-c", script + " && exec python -m functions_framework --target \"$FUNCTION_TARGET\" --port " + strconv.Itoa(port) + " --signature-type " + signature},
 			WorkDir: "/workspace", Binds: []string{dir + ":/workspace"},
-			Env: append(s.env(f, s.hub.Docker().HostAddr(), signature), "PYTHONPATH=/deps:/workspace")}
+			Env: append(s.env(f, hp, signature), "PYTHONPATH=/deps:/workspace")}
 	}, logs, 10*time.Minute)
 	if err != nil {
 		return "", nil, err
