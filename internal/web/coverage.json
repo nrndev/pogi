@@ -2049,7 +2049,7 @@
    "category": "Messaging \u0026 events",
    "depth": "Deep",
    "docker": false,
-   "covered": "buses, the full pattern syntax, targets, input transformers, archives and replay, connections and API destinations, schedules (at/rate/cron), Scheduler universal targets (`aws-sdk:\u003cservice\u003e:\u003caction\u003e`)",
+   "covered": "buses, the full pattern syntax, targets, input transformers, archives and replay, connections and API destinations, schedules (at/rate/cron), Scheduler universal targets (`aws-sdk:\u003cservice\u003e:\u003caction\u003e`), Scheduler defaults (UTC time zone, a retry policy of 185 attempts over 24 hours), failed runs retried and then sent to the dead-letter queue with `ERROR_CODE` and the other attributes AWS adds, AWS's checks and error wording for schedules, groups and tags (the role must trust `scheduler.amazonaws.com`)",
    "not_yet": "EventBridge Pipes; partner event sources (creating one is refused, as for an account that is not a partner) and global endpoints (a health check is never found, so CreateEndpoint is always refused); replays finish at once and are cancelled only before they are first read; a schedule with no Input delivers `{}` (AWS sends a default notification)"
   },
   "file": {
@@ -3165,7 +3165,7 @@
    "category": "Messaging \u0026 events",
    "depth": "Deep",
    "docker": false,
-   "covered": "buses, the full pattern syntax, targets, input transformers, archives and replay, connections and API destinations, schedules (at/rate/cron), Scheduler universal targets (`aws-sdk:\u003cservice\u003e:\u003caction\u003e`)",
+   "covered": "buses, the full pattern syntax, targets, input transformers, archives and replay, connections and API destinations, schedules (at/rate/cron), Scheduler universal targets (`aws-sdk:\u003cservice\u003e:\u003caction\u003e`), Scheduler defaults (UTC time zone, a retry policy of 185 attempts over 24 hours), failed runs retried and then sent to the dead-letter queue with `ERROR_CODE` and the other attributes AWS adds, AWS's checks and error wording for schedules, groups and tags (the role must trust `scheduler.amazonaws.com`)",
    "not_yet": "EventBridge Pipes; partner event sources (creating one is refused, as for an account that is not a partner) and global endpoints (a health check is never found, so CreateEndpoint is always refused); replays finish at once and are cancelled only before they are first read; a schedule with no Input delivers `{}` (AWS sends a default notification)"
   },
   "secretmanager": {

@@ -7,6 +7,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-10
+
+### Added
+
+- **EventBridge Scheduler: retries and dead letters.** A delivery that fails is tried again under the schedule's retry policy, then sent to its dead-letter queue with the attributes AWS adds. `GetSchedule` returns AWS's default time zone and retry policy when you set none.
+
+### Changed
+
+- **EventBridge Scheduler checks input as AWS does.** Errors carry AWS's codes and wording for expressions, flexible time windows, start and end dates, target ARNs, retry and dead-letter settings, and tags.
+  - The execution role must exist in pogi's IAM and trust `scheduler.amazonaws.com`. Make the role first.
+  - Creating or deleting a schedule group needs a client token. The AWS SDKs and the CLI add one for you.
+
+### Fixed
+
+- **A lone `L` in a cron expression's day-of-week field** is accepted by EventBridge rules and Scheduler, and means every Saturday, as in AWS.
+
 ## [0.4.1] - 2026-12-09
 
 ### Fixed
@@ -472,7 +488,8 @@ at idle ([how we measured](docs/reference/benchmarks.md)).
   for Linux, macOS and Windows on amd64 and arm64. The checksums and the image are signed with
   cosign, and the archives and packages carry GitHub build attestations ([how to check a download](docs/how-to/install.md)).
 
-[Unreleased]: https://github.com/nrndev/pogi/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/nrndev/pogi/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/nrndev/pogi/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/nrndev/pogi/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/nrndev/pogi/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/nrndev/pogi/compare/v0.2.0...v0.3.0

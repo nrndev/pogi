@@ -50,6 +50,7 @@ type checker struct {
 	unchecked   map[string]bool     // shapes whose rules AWS does not enforce
 	order       map[string][]string // structures printed in a message in this member order, not the model's sorted one
 	anchorless  bool                // patterns are printed without their ^ and $
+	plainPat    bool                // patterns are printed without ^ and $, and "(-[a-z]+)?" of an ARN as "[a-z-]*" (Scheduler)
 	emptyBare   bool                // an empty string in a list is worded "Value at", without the value
 	floatDot    bool                // a float or double in a message keeps its ".0" (Java prints 150.0)
 	hashOrder   bool                // a map in a message is in Java HashMap order (see hashMap)
@@ -82,6 +83,7 @@ type rules struct {
 	unchecked   map[string]bool     // see checker.unchecked
 	order       map[string][]string // see checker.order
 	anchorless  bool                // see checker.anchorless
+	plainPat    bool                // see checker.plainPat
 	emptyBare   bool                // see checker.emptyBare
 	floatDot    bool                // see checker.floatDot
 	hashOrder   bool                // see checker.hashOrder
@@ -123,6 +125,10 @@ func matches(pat, s string) bool {
 	if pat == `^(?!\s*$).+` { // Java's "not blank"; Go has no lookahead
 		return strings.TrimSpace(s) != ""
 	}
+	if strings.HasPrefix(pat, `^(?=[/\.\-_A-Za-z0-9]+)((?!aws\.).*)|`) { // the EventBridge source: Go has no lookahead
+		return s != "" && strings.ContainsRune(`/.-_`+"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", rune(s[0])) && !strings.HasPrefix(s, "aws.") ||
+			matches(`^\$(\.[\w_-]+(\[(\d+|\*)\])*)*$`, s)
+	}
 	reMu.Lock()
 	re, ok := reCache[pat]
 	if !ok {
@@ -137,7 +143,7 @@ func matches(pat, s string) bool {
 // AWS's message ("2 validation errors detected: Value ..."), or "" when the input is fine. rl says which
 // patterns to check and how to word the failures.
 func validate(sh *shape, in map[string]any, required bool, skip map[string]bool, rl rules, op string) string {
-	ck := &checker{required: required, skip: skip, omit: rl.omits(op), patterns: rl.patterns, bare: rl.bare, reverse: rl.reverse, op: op, raw: rl.raw, input: rl.input, coll: rl.coll, enums: rl.enums, reveal: rl.reveal, java: rl.java, ellipsis: rl.ellipsis, unsized: rl.unsized, exempt: rl.exempt, patFirst: rl.patFirst, patFirstAll: rl.patFirstAll, lenFirst: rl.lenFirst[op], zeroMin: rl.zeroMin, unchecked: rl.unchecked, order: rl.order, anchorless: rl.anchorless, emptyBare: rl.emptyBare, floatDot: rl.floatDot, hashOrder: rl.hashOrder, memberMap: rl.memberMap, nullBare: rl.nullBare}
+	ck := &checker{required: required, skip: skip, omit: rl.omits(op), patterns: rl.patterns, bare: rl.bare, reverse: rl.reverse, op: op, raw: rl.raw, input: rl.input, coll: rl.coll, enums: rl.enums, reveal: rl.reveal, java: rl.java, ellipsis: rl.ellipsis, unsized: rl.unsized, exempt: rl.exempt, patFirst: rl.patFirst, patFirstAll: rl.patFirstAll, lenFirst: rl.lenFirst[op], zeroMin: rl.zeroMin, unchecked: rl.unchecked, order: rl.order, anchorless: rl.anchorless, plainPat: rl.plainPat, emptyBare: rl.emptyBare, floatDot: rl.floatDot, hashOrder: rl.hashOrder, memberMap: rl.memberMap, nullBare: rl.nullBare}
 	ck.structure(sh, in, "")
 	switch len(ck.errs) {
 	case 0:
@@ -198,6 +204,9 @@ func (ck *checker) structure(sh *shape, v map[string]any, path string) {
 
 // pattern is a model pattern as the service words it in a message.
 func (ck *checker) pattern(p string) string {
+	if ck.plainPat {
+		return strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(p, "^"), "$"), "(-[a-z]+)?", "[a-z-]*")
+	}
 	if !ck.anchorless {
 		return p
 	}
