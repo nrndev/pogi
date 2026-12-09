@@ -130,12 +130,15 @@ func (s *Service) putObjectRetention(w http.ResponseWriter, r *http.Request, c *
 	if xml.Unmarshal(body, &in) != nil || in.Mode != "" && in.Mode != "GOVERNANCE" && in.Mode != "COMPLIANCE" {
 		return bad
 	}
+	if n, err := parseDoc(body, "Retention"); err != nil || conform(n, kids{"Mode": {}, "RetainUntilDate": {}, "EventHold": {enum: []string{"ON", "OFF"}}, "EventHoldDuration": {group: true, kids: kids{"Days": {}, "Years": {}}}}) != nil {
+		return bad
+	}
 	until, ok := parseLockTime(in.Until)
 	if (in.Mode == "") != (in.Until == "") || in.Until != "" && !ok {
 		return bad
 	}
 	if in.Mode != "" && !until.After(time.Now()) {
-		return core.Errorf(400, "InvalidArgument", "The retain until date must be in the future!")
+		return argErr("RetainUntilDate", until.UTC().Format("Mon Jan _2 15:04:05 MST 2006"), "The retain until date must be in the future!")
 	}
 	return s.withBucket(bucket, true, func(b *Bucket) error {
 		o, err := lockTarget(w, r, b, key)
@@ -159,6 +162,7 @@ func (s *Service) putObjectRetention(w http.ResponseWriter, r *http.Request, c *
 			o.Headers[lockMode], o.Headers[lockUntil] = in.Mode, until.UTC().Format(core.ISO)
 		}
 		s.journal(b, key)
+		w.Header().Set("x-amz-version-id", o.VersionID)
 		w.WriteHeader(http.StatusOK)
 		return nil
 	})
@@ -204,6 +208,7 @@ func (s *Service) putObjectLegalHold(w http.ResponseWriter, r *http.Request, c *
 		}
 		o.Headers[lockHold] = in.Status
 		s.journal(b, key)
+		w.Header().Set("x-amz-version-id", o.VersionID)
 		w.WriteHeader(http.StatusOK)
 		return nil
 	})

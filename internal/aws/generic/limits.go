@@ -55,6 +55,7 @@ type checker struct {
 	floatDot    bool                // a float or double in a message keeps its ".0" (Java prints 150.0)
 	hashOrder   bool                // a map in a message is in Java HashMap order (see hashMap)
 	memberMap   bool                // a structure in a map is at "<map>.<key>.member"
+	bareLen     map[string]bool     // "Op.member" pairs worded "Value at 'Name'" for a length or range failure, not a pattern failure
 	nullBare    bool                // every "must not be null" message says "Value at", not "Value null at" (Transfer)
 	errs        []string
 }
@@ -88,6 +89,7 @@ type rules struct {
 	floatDot    bool                // see checker.floatDot
 	hashOrder   bool                // see checker.hashOrder
 	memberMap   bool                // see checker.memberMap
+	bareLen     map[string]bool     // see checker.bareLen
 	nullBare    bool                // see checker.nullBare
 	raw         []byte              // the request body, for messages that print it (set per request)
 }
@@ -143,7 +145,7 @@ func matches(pat, s string) bool {
 // AWS's message ("2 validation errors detected: Value ..."), or "" when the input is fine. rl says which
 // patterns to check and how to word the failures.
 func validate(sh *shape, in map[string]any, required bool, skip map[string]bool, rl rules, op string) string {
-	ck := &checker{required: required, skip: skip, omit: rl.omits(op), patterns: rl.patterns, bare: rl.bare, reverse: rl.reverse, op: op, raw: rl.raw, input: rl.input, coll: rl.coll, enums: rl.enums, reveal: rl.reveal, java: rl.java, ellipsis: rl.ellipsis, unsized: rl.unsized, exempt: rl.exempt, patFirst: rl.patFirst, patFirstAll: rl.patFirstAll, lenFirst: rl.lenFirst[op], zeroMin: rl.zeroMin, unchecked: rl.unchecked, order: rl.order, anchorless: rl.anchorless, plainPat: rl.plainPat, emptyBare: rl.emptyBare, floatDot: rl.floatDot, hashOrder: rl.hashOrder, memberMap: rl.memberMap, nullBare: rl.nullBare}
+	ck := &checker{required: required, skip: skip, omit: rl.omits(op), patterns: rl.patterns, bare: rl.bare, reverse: rl.reverse, op: op, raw: rl.raw, input: rl.input, coll: rl.coll, enums: rl.enums, reveal: rl.reveal, java: rl.java, ellipsis: rl.ellipsis, unsized: rl.unsized, exempt: rl.exempt, patFirst: rl.patFirst, patFirstAll: rl.patFirstAll, lenFirst: rl.lenFirst[op], zeroMin: rl.zeroMin, unchecked: rl.unchecked, order: rl.order, anchorless: rl.anchorless, plainPat: rl.plainPat, emptyBare: rl.emptyBare, floatDot: rl.floatDot, hashOrder: rl.hashOrder, memberMap: rl.memberMap, bareLen: rl.bareLen, nullBare: rl.nullBare}
 	ck.structure(sh, in, "")
 	switch len(ck.errs) {
 	case 0:
@@ -250,7 +252,7 @@ func (ck *checker) value(sh *shape, x any, path string) {
 		if ck.emptyBare && show(x) == "" && strings.Contains(path, ".member.") {
 			v = ""
 		}
-		if ck.bare[ck.op+"."+path] {
+		if ck.bare[ck.op+"."+path] || ck.bareLen[ck.op+"."+path] && !strings.HasPrefix(what, "satisfy regular expression") {
 			v, path = "", strings.ToUpper(path[:1])+path[1:]
 		}
 		ck.errs = append(ck.errs, fmt.Sprintf("Value %sat '%s' failed to satisfy constraint: Member must %s", v, path, what))
@@ -759,6 +761,15 @@ func CheckInput(svc core.Service, c *core.Ctx, w http.ResponseWriter, r *http.Re
 		op, in, wire, err := m.parse(r, body)
 		if err != nil || op == nil || op.in == nil {
 			continue
+		}
+		if sh, ok := svc.(interface {
+			ShapeError(op string, body []byte) error
+		}); ok {
+			if err := sh.ShapeError(op.Name, body); err != nil { // the service decodes the body before any limit is checked
+				c.Op = op.Name
+				m.writeErr(w, c, wire, err)
+				return true
+			}
 		}
 		rl := limitRules[m.meta.Name]
 

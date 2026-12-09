@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/nrndev/pogi/internal/core"
@@ -18,19 +19,28 @@ func (e shapeError) Error() string { return string(e) }
 // checkShape finds the first member of body whose JSON type does not fit the field of v it is decoded
 // into, and says so the way DynamoDB does. A body that is not valid JSON, or that fits, gives nil: the
 // normal decode handles it.
-func checkShape(body []byte, v any) error {
+//
+// DynamoDB is lenient in two places: a string in a boolean member reads as true or false, and a decimal in
+// an integer member is cut to its whole part. checkShape rewrites the body that way (nil when nothing changed).
+func checkShape(body []byte, v any) (fixed []byte, err error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var doc any
 	if dec.Decode(&doc) != nil {
-		return nil
+		return nil, nil
 	}
-	return walk(doc, reflect.TypeOf(v), "field")
+	changed := false
+	if err := walk(doc, reflect.TypeOf(v), "field", func(x any) { changed = true }); err != nil || !changed {
+		return nil, err
+	}
+	fixed, _ = json.Marshal(doc)
+	return fixed, nil
 }
 
 // walk compares a decoded JSON value with the Go type that receives it. where says what holds the value:
 // "field" (a member of a structure) or "element" (an entry of a map or list).
-func walk(v any, t reflect.Type, where string) error {
+// set replaces the value in its parent; walk calls it for a value it coerces.
+func walk(v any, t reflect.Type, where string, set func(any)) error {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
@@ -48,8 +58,9 @@ func walk(v any, t reflect.Type, where string) error {
 		}
 		switch {
 		case isList && t.Kind() == reflect.Slice:
-			for _, e := range v.([]any) {
-				if err := walk(e, t.Elem(), "element"); err != nil {
+			l := v.([]any)
+			for i, e := range l {
+				if err := walk(e, t.Elem(), "element", func(x any) { l[i] = x; set(x) }); err != nil {
 					return err
 				}
 			}
@@ -57,7 +68,7 @@ func walk(v any, t reflect.Type, where string) error {
 		case isObj && t.Kind() == reflect.Slice:
 			return shapeError("Start of structure or map found where not expected")
 		case isObj:
-			return walkObject(v.(map[string]any), t)
+			return walkObject(v.(map[string]any), t, set)
 		case isList:
 			return shapeError("")
 		case where == "element":
@@ -95,17 +106,21 @@ func walk(v any, t reflect.Type, where string) error {
 		if have == "TRUE_VALUE" || have == "FALSE_VALUE" {
 			return nil
 		}
+		if have == "STRING_VALUE" {
+			set(strings.EqualFold(v.(string), "true"))
+			return nil
+		}
 		want = "Boolean"
-	case reflect.Int64:
+	case reflect.Int64, reflect.Int, reflect.Int32:
 		if have == "NUMBER_VALUE" {
 			return nil
 		}
-		want = "Long"
-	case reflect.Int, reflect.Int32:
-		if have == "NUMBER_VALUE" {
+		if have == "DECIMAL_VALUE" {
+			f, _ := v.(json.Number).Float64()
+			set(json.Number(strconv.FormatInt(int64(f), 10)))
 			return nil
 		}
-		want = "Integer"
+		want = map[reflect.Kind]string{reflect.Int64: "Long", reflect.Int: "Integer", reflect.Int32: "Integer"}[t.Kind()]
 	case reflect.Float32, reflect.Float64:
 		if have == "NUMBER_VALUE" || have == "DECIMAL_VALUE" {
 			return nil
@@ -117,10 +132,10 @@ func walk(v any, t reflect.Type, where string) error {
 	return shapeError(have + " cannot be converted to " + want)
 }
 
-func walkObject(o map[string]any, t reflect.Type) error {
+func walkObject(o map[string]any, t reflect.Type, set func(any)) error {
 	if t.Kind() == reflect.Map {
 		for _, k := range core.SortedKeys(o) {
-			if err := walk(o[k], t.Elem(), "element"); err != nil {
+			if err := walk(o[k], t.Elem(), "element", func(x any) { o[k] = x; set(x) }); err != nil {
 				return err
 			}
 		}
@@ -129,7 +144,7 @@ func walkObject(o map[string]any, t reflect.Type) error {
 	for _, k := range core.SortedKeys(o) {
 		for i := range t.NumField() {
 			if f := t.Field(i); f.IsExported() && strings.EqualFold(f.Name, k) {
-				if err := walk(o[k], f.Type, "field"); err != nil {
+				if err := walk(o[k], f.Type, "field", func(x any) { o[k] = x; set(x) }); err != nil {
 					return err
 				}
 				break
@@ -137,4 +152,39 @@ func walkObject(o map[string]any, t reflect.Type) error {
 		}
 	}
 	return nil
+}
+
+// emptyExpression refuses a request that carries an expression member (ProjectionExpression, ...) holding
+// "": DynamoDB does not read it as absent. Any depth counts, so the items of a batch or transaction do too.
+func emptyExpression(body []byte) error {
+	var doc any
+	if json.Unmarshal(body, &doc) != nil {
+		return nil
+	}
+	var walk func(v any) error
+	walk = func(v any) error {
+		switch x := v.(type) {
+		case map[string]any:
+			// the name and value maps are checked first, so leave their errors to the later check
+			names, _ := x["ExpressionAttributeNames"].(map[string]any)
+			_, vals := x["ExpressionAttributeValues"]
+			skip := vals || (names != nil && len(names) == 0)
+			for _, k := range core.SortedKeys(x) {
+				if s, ok := x[k].(string); ok && s == "" && !skip && strings.HasSuffix(k, "Expression") {
+					return errVal("Invalid %s: The expression can not be empty;", k)
+				}
+				if err := walk(x[k]); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for _, e := range x {
+				if err := walk(e); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(doc)
 }

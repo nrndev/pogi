@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -160,7 +161,17 @@ func (s *Service) createBucket(w http.ResponseWriter, r *http.Request, c *core.C
 		s.st.Buckets[bucket] = b
 		s.journalBucket(b)
 	}
-	w.Header().Set("Location", "http://"+bucket+".s3.amazonaws.com/")
+	// S3 answers a request without a location constraint with the path of the bucket, the others with its address;
+	// the address is pogi's own, so a client can follow it
+	if cfg.LocationConstraint == "" {
+		w.Header().Set("Location", "/"+bucket)
+	} else {
+		host := s.hub.Cfg.Hostname
+		if _, port, err := net.SplitHostPort(r.Host); err == nil {
+			host += ":" + port
+		}
+		w.Header().Set("Location", "http://"+bucket+".s3."+host+"/")
+	}
 	w.Header().Set("x-amz-bucket-arn", core.GlobalARN("s3", region, "", bucket))
 	if directory {
 		zone := directoryName.FindStringSubmatch(bucket)[2]
@@ -310,6 +321,9 @@ func (s *Service) getConfig(sub string) handler {
 				if b.Versioning != "" {
 					doc += "<Status>" + b.Versioning + "</Status>"
 				}
+				if m := b.Config["mfaDelete"]; m != "" {
+					doc += "<MfaDelete>" + m + "</MfaDelete>"
+				}
 				doc += "</VersioningConfiguration>"
 				return nil
 			}
@@ -347,7 +361,21 @@ func (s *Service) putConfig(sub string) handler {
 			return err
 		}
 		switch sub {
-		case "acl", "retention", "legal-hold":
+		case "acl":
+			err := s.withBucket(bucket, false, func(b *Bucket) error {
+				if err := checkACLRequest(c, b, r.Header, string(body), "PutBucketAcl", "arn:aws:s3:::"+bucket, true); err != nil {
+					return err
+				}
+				if len(strings.TrimSpace(string(body))) > 0 {
+					return checkGrantees(string(body), errMalformedACL())
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			return s.accept(w, r, c, bucket, "")
+		case "retention", "legal-hold":
 			return s.accept(w, r, c, bucket, "")
 		case "versioning":
 			var v struct {
@@ -356,11 +384,17 @@ func (s *Service) putConfig(sub string) handler {
 			if err := xml.Unmarshal(body, &v); err != nil || v.Status != "Enabled" && v.Status != "Suspended" {
 				return core.Errorf(400, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
 			}
+			if n, err := parseDoc(body, "VersioningConfiguration"); err != nil || conform(n, kids{"Status": {}, "MfaDelete": {enum: []string{"Enabled", "Disabled"}}}) != nil {
+				return errMalformed()
+			}
 			return s.withBucket(bucket, true, func(b *Bucket) error {
 				if v.Status == "Suspended" && b.Config["replication"] != "" {
 					return core.Errorf(409, "InvalidBucketState", "A replication configuration is present on this bucket, so you cannot change the versioning state. To change the versioning state, first delete the replication configuration.")
 				}
 				b.Versioning = v.Status
+				if n, _ := parseNode(body); n != nil && n.val("MfaDelete") != "" {
+					b.Config["mfaDelete"] = n.val("MfaDelete")
+				}
 				s.journalBucket(b)
 				return nil
 			})
@@ -376,6 +410,30 @@ func (s *Service) putConfig(sub string) handler {
 				return err
 			}
 			if err := s.validateNotification(c, bucket, body); err != nil {
+				return err
+			}
+		case "accelerate":
+			if err := validateAccelerate(body); err != nil {
+				return err
+			}
+		case "encryption":
+			if err := validateEncryption(body); err != nil {
+				return err
+			}
+		case "logging":
+			if err := validateLogging(body); err != nil {
+				return err
+			}
+		case "object-lock":
+			if err := validateObjectLock(body); err != nil {
+				return err
+			}
+		case "ownershipControls":
+			if err := validateOwnership(body); err != nil {
+				return err
+			}
+		case "publicAccessBlock":
+			if err := validatePublicAccessBlock(body); err != nil {
 				return err
 			}
 		case "tagging":
@@ -405,6 +463,18 @@ func (s *Service) putConfig(sub string) handler {
 			if err := validatePolicy(body); err != nil {
 				return err
 			}
+			if err := checkPolicyResources(body, bucket); err != nil {
+				return err
+			}
+			err := s.withBucket(bucket, false, func(b *Bucket) error {
+				if b.blocks("BlockPublicPolicy") && policyIsPublic(string(body)) {
+					return core.Errorf(403, "AccessDenied", "User: %s is not authorized to perform: s3:PutBucketPolicy on resource: \"arn:aws:s3:::%s\" because public policies are prevented by the BlockPublicPolicy setting in S3 Block Public Access.", c.Principal, bucket)
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
 		default:
 			if _, ok := configs[sub]; !ok {
 				return core.Errorf(501, "NotImplemented", "pogi does not implement PutBucket%s", opName(sub))
@@ -412,6 +482,9 @@ func (s *Service) putConfig(sub string) handler {
 		}
 		if sub == "notification" {
 			body = normalizeFilterNames(body)
+		}
+		if sub == "publicAccessBlock" {
+			body = []byte(canonicalPublicAccessBlock(body))
 		}
 		err = s.withBucket(bucket, true, func(b *Bucket) error {
 			if sub == "tagging" && strings.Contains(b.Config["abac"], "<Status>Enabled</Status>") {

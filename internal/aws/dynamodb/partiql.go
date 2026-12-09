@@ -97,7 +97,7 @@ func plex(src string) ([]ptok, error) {
 		case strings.Contains("=<>+-()[]{},.:*?", string(c)):
 			toks = append(toks, ptok{'p', string(c)})
 		default:
-			return nil, errVal(stmtPrefix+"unexpected character %q at position %d", c, i)
+			return nil, errVal(stmtPrefix + "Unexpected term")
 		}
 		i = j
 	}
@@ -110,6 +110,7 @@ type pp struct {
 	t      []ptok
 	i      int
 	at     string // where the literal being read sits in its value: root, root.x, root[1]
+	depth  int    // how many maps enclose the literal; the outermost map's keys are not part of the path
 	params []*Value
 	pi     int
 }
@@ -183,6 +184,9 @@ func (p *pp) callNext() bool {
 
 func (p *pp) ident() string {
 	t := p.cur()
+	if t.k == 'e' {
+		p.bad() // the statement ends where a name was due
+	}
 	if t.k != 'i' && t.k != 'q' {
 		p.bad("Expected identifier for simple path")
 	}
@@ -227,13 +231,16 @@ func (p *pp) tref() (table, index string) {
 	if p.pun(".") {
 		index = p.ident()
 	}
+	if t := p.cur(); t.k == 'i' && strings.EqualFold(t.s, "AS") {
+		fail(errVal("Aliasing is not supported"))
+	}
 	return
 }
 
 // value parses a literal: a scalar, a ?, a list, a map or a set.
 func (p *pp) value() *Value {
 	v := p.value0()
-	if err := v.check(); err != nil {
+	if err := v.checkAs(canon); err != nil {
 		fail(err)
 	}
 	return v
@@ -276,6 +283,8 @@ func (p *pp) value0() *Value {
 		return &Value{L: l}
 	case p.pun("{"):
 		m, outer := map[string]*Value{}, p.at
+		p.depth++
+		defer func() { p.depth-- }()
 		for !p.pun("}") {
 			if len(m) > 0 {
 				p.needPun(",")
@@ -286,7 +295,9 @@ func (p *pp) value0() *Value {
 			}
 			p.i++
 			p.needPun(":")
-			p.at = cmp.Or(outer, "root") + "." + k.s
+			if p.depth > 1 {
+				p.at = cmp.Or(outer, "root") + "." + k.s
+			}
 			m[k.s] = p.value()
 		}
 		p.at = outer
@@ -311,6 +322,9 @@ func (p *pp) value0() *Value {
 			return &Value{SS: ss}
 		case len(ns) > 0 && len(ss) == 0:
 			return &Value{NS: ns}
+		}
+		if len(ss) > 0 && len(ns) > 0 {
+			fail(errVal("Unsupported data type in Bag. DynamoDB only supports either numbers or strings in bags"))
 		}
 		fail(errVal(stmtPrefix + "a set holds only strings or only numbers, and at least one"))
 	}
@@ -691,7 +705,7 @@ func (in *readInput) pin(keys []keyElem) (func(Item) bool, error) {
 		case !pinned:
 			return nil, errVal("Must have at least one non-optional hash key condition in the statement when using ORDER BY clause.")
 		case !slices.Contains(names[nh:], in.orderBy):
-			return nil, errVal("ORDER BY must name a sort key attribute of the table or index")
+			return nil, errVal("Attribute %s in ORDER BY clause must be part of the primary key", in.orderBy)
 		}
 	}
 	if !pinned {
@@ -753,7 +767,7 @@ func (s *Service) executeStatement(c *core.Ctx, in *stmtReq) (any, error) {
 	if len(it) > 0 {
 		out["Items"] = []Item{it}
 	}
-	if cc := consumed(in.ReturnConsumedCapacity, ch.t.Name, writeUnits(ch)); cc != nil {
+	if cc := writeCapacity(in.ReturnConsumedCapacity, ch); cc != nil {
 		out["ConsumedCapacity"] = cc
 	}
 	return out, nil
@@ -783,6 +797,7 @@ func (s *Service) stmtSelect(c *core.Ctx, st *stmt, in *stmtReq) (any, error) {
 		}
 		ri.ExclusiveStartKey = tok.Key
 	}
+	ri.partiql = true
 	got, err := s.search(c, ri, false)
 	if err != nil {
 		return nil, err
@@ -898,7 +913,7 @@ func reads(sts []*stmt) (bool, error) {
 		}
 	}
 	if r > 0 && w > 0 {
-		return false, errVal("The statements must be all reads or all writes")
+		return false, errVal("Read and write requests together in the same batch is not supported.")
 	}
 	return r > 0, nil
 }

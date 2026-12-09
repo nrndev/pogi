@@ -7,6 +7,7 @@ package iam
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
@@ -239,6 +240,14 @@ type SAMLProvider struct {
 	Arn, SAMLMetadataDocument, SAMLProviderUUID string
 	CreateDate                                  core.Time
 	Tags                                        []Tag
+	AssertionEncryptionMode                     string // "" means Allowed
+	PrivateKeys                                 []SAMLKey
+}
+
+// SAMLKey is one assertion decryption key on file (only its id and upload time are kept; the key itself is never shown).
+type SAMLKey struct {
+	KeyId     string
+	Timestamp core.Time
 }
 
 // CertMeta is ServerCertificateMetadata.
@@ -528,6 +537,9 @@ func get[T any](m map[string]*T, kind, name string) (*T, error) {
 func exists(kind, name string) error {
 	if kind == "Instance Profile" {
 		return core.Errorf(409, "EntityAlreadyExists", "Instance Profile %s already exists.", name)
+	}
+	if kind == "Server Certificate" {
+		return core.Errorf(409, "EntityAlreadyExists", "The Server Certificate with name %s already exists.", name)
 	}
 	return core.Errorf(409, "EntityAlreadyExists", "%s with name %s already exists.", kind, name)
 }
@@ -1019,6 +1031,9 @@ func (s *Service) boundaryOf(c *core.Ctx, arn string) (*Boundary, error) {
 	if arn == "" {
 		return nil, nil
 	}
+	if err := notReserved(c, arn); err != nil {
+		return nil, err
+	}
 	if _, err := s.attachable(c, arn); err != nil {
 		if e, ok := err.(*core.Error); ok && e.Code == "NoSuchEntity" {
 			err = core.Errorf(404, "NoSuchEntity", "Scope ARN: %s does not exist or is not attachable.", arn)
@@ -1404,6 +1419,11 @@ var slrNames = map[string]string{
 	"autoscaling": "AutoScaling", "elasticloadbalancing": "ElasticLoadBalancing", "ecs": "ECS", "rds": "RDS",
 	"eks": "AmazonEKS", "es": "AmazonElasticsearchService", "opensearchservice": "AmazonOpenSearchService",
 	"spot": "EC2Spot", "elasticache": "ElastiCache", "sso": "SSO", "reports.backup": "BackupReports",
+	"elasticbeanstalk": "ElasticBeanstalk", "guardduty": "AmazonGuardDuty", "malware-protection.guardduty": "AmazonGuardDutyMalwareProtection",
+	"codestar-notifications": "CodeStarNotifications", "ssm": "AmazonSSM", "license-manager": "AWSLicenseManagerRole",
+	"license-manager-user-subscriptions": "AWSLicenseManagerUserSubscriptionsService", "imagebuilder": "ImageBuilder",
+	"macie": "AmazonMacie", "observability.aoss": "AmazonOpenSearchServerless", "ssm-sap": "AWSSSMForSAP", "braket": "AmazonBraket",
+	"spotfleet": "EC2SpotFleet", "supportplans": "SupportPlans", "batch": "Batch", "config": "Config", "lightsail": "Lightsail",
 }
 
 func (s *Service) createServiceLinkedRole(c *core.Ctx, in *struct{ AWSServiceName, Description, CustomSuffix string }) (any, error) {
@@ -1624,7 +1644,7 @@ func (s *Service) oidc(c *core.Ctx, arn string) (*OIDCProvider, error) {
 	if p := s.acct(c.Account).OIDC[arn]; p != nil {
 		return p, nil
 	}
-	if strings.HasPrefix(c.Op, "Delete") || strings.Contains(c.Op, "Tag") {
+	if strings.HasPrefix(c.Op, "Delete") || strings.Contains(strings.ToLower(c.Op), "tag") {
 		return nil, core.Errorf(404, "NoSuchEntity", "OpenId connect Provider %s cannot be found.", arn)
 	}
 	return nil, core.Errorf(404, "NoSuchEntity", "OpenIDConnect Provider not found for arn %s", arn)
@@ -1694,6 +1714,9 @@ func (s *Service) createSAML(c *core.Ctx, in *struct {
 	if err := checkName("name", in.Name, 128); err != nil {
 		return nil, err
 	}
+	if err := checkSAMLKeys(in.SAMLMetadataDocument); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
@@ -1705,7 +1728,9 @@ func (s *Service) createSAML(c *core.Ctx, in *struct {
 	return map[string]any{"SAMLProviderArn": arn, "Tags": in.Tags}, nil
 }
 
-func (s *Service) samlProvider(c *core.Ctx, in *struct{ SAMLProviderArn, SAMLMetadataDocument string }) (any, error) {
+func (s *Service) samlProvider(c *core.Ctx, in *struct {
+	SAMLProviderArn, SAMLMetadataDocument, AssertionEncryptionMode, AddPrivateKey, RemovePrivateKey string
+}) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.acct(c.Account)
@@ -1721,7 +1746,30 @@ func (s *Service) samlProvider(c *core.Ctx, in *struct{ SAMLProviderArn, SAMLMet
 		delete(a.SAML, p.Arn)
 		return nil, nil
 	case "UpdateSAMLProvider":
-		p.SAMLMetadataDocument = in.SAMLMetadataDocument
+		if err := checkSAMLKeys(in.SAMLMetadataDocument); err != nil {
+			return nil, err
+		}
+		// Work on a copy of the keys: a refused update changes nothing.
+		keys := slices.Clone(p.PrivateKeys)
+		if in.AddPrivateKey != "" {
+			if b, _ := pem.Decode([]byte(in.AddPrivateKey)); b == nil {
+				return nil, core.Errorf(400, "InvalidInput", "The private key is not a valid PEM-encoded key.")
+			}
+			keys = append(keys, SAMLKey{KeyId: "K" + core.RandString(19, core.UpperNum), Timestamp: now()})
+		}
+		if in.RemovePrivateKey != "" {
+			keys = slices.DeleteFunc(keys, func(k SAMLKey) bool { return k.KeyId == in.RemovePrivateKey })
+		}
+		if in.AssertionEncryptionMode == "Required" && len(keys) == 0 {
+			return nil, core.Errorf(400, "InvalidInput", "Failed to set assertion encryption mode to Required because no private key is present.")
+		}
+		p.PrivateKeys = keys
+		if m := in.AssertionEncryptionMode; m != "" {
+			p.AssertionEncryptionMode = m
+		}
+		if in.SAMLMetadataDocument != "" {
+			p.SAMLMetadataDocument = in.SAMLMetadataDocument
+		}
 		return map[string]string{"SAMLProviderArn": p.Arn}, nil
 	}
 	if p.SAMLProviderUUID == "" {
@@ -1734,13 +1782,13 @@ func (s *Service) samlProvider(c *core.Ctx, in *struct{ SAMLProviderArn, SAMLMet
 	}
 	return struct {
 		SAMLProviderUUID, SAMLMetadataDocument string
-		PrivateKeyList                         core.Listed[string]
+		PrivateKeyList                         core.Listed[SAMLKey]
 		SAMLKeyHash                            core.Listed[keyHash]
 		ValidUntil                             core.Time
 		AssertionEncryptionMode                string
 		Tags                                   []Tag `query:",empty"`
 		CreateDate                             core.Time
-	}{p.SAMLProviderUUID, p.SAMLMetadataDocument, core.Listed[string]{}, core.Listed[keyHash]{{issuer, hashes}}, until, "Allowed", p.Tags, p.CreateDate}, nil
+	}{p.SAMLProviderUUID, p.SAMLMetadataDocument, core.Listed[SAMLKey](append([]SAMLKey{}, p.PrivateKeys...)), core.Listed[keyHash]{{issuer, hashes}}, until, cmp.Or(p.AssertionEncryptionMode, "Allowed"), p.Tags, p.CreateDate}, nil
 }
 
 var (
@@ -1769,6 +1817,14 @@ func samlInfo(doc string) (issuer string, hashes []string, until core.Time) {
 		}
 	}
 	return issuer, hashes, core.Time(last)
+}
+
+// checkSAMLKeys holds a provider's metadata to AWS's limit of 10 certificates.
+func checkSAMLKeys(doc string) error {
+	if len(samlCert.FindAllStringIndex(doc, -1)) > 10 {
+		return core.Errorf(409, "LimitExceeded", "Cannot exceed quota for KeysPerSamlIdp: 10")
+	}
+	return nil
 }
 
 func (s *Service) listSAML(c *core.Ctx, _ *struct{}) (any, error) {
@@ -2058,14 +2114,17 @@ func (s *Service) tags(c *core.Ctx, in *tagInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Instance profile tag keys differ by case; the other resources' keys are case-insensitive.
+	fold := !strings.HasSuffix(c.Op, "InstanceProfile")
+	same := func(a, b string) bool { return a == b || (fold && strings.EqualFold(a, b)) }
 	switch {
 	case strings.HasPrefix(c.Op, "Tag"):
-		if err := checkTags(in.Tags, c.Op == "TagUser" || c.Op == "TagRole"); err != nil {
+		if err := checkTags(in.Tags, c.Op == "TagUser" || c.Op == "TagRole", fold); err != nil {
 			return nil, err
 		}
 		out := slices.Clone(*t)
 		for _, nt := range in.Tags {
-			if i := slices.IndexFunc(out, func(x Tag) bool { return strings.EqualFold(x.Key, nt.Key) }); i >= 0 {
+			if i := slices.IndexFunc(out, func(x Tag) bool { return same(x.Key, nt.Key) }); i >= 0 {
 				out[i] = nt
 			} else {
 				out = append(out, nt)
@@ -2077,7 +2136,7 @@ func (s *Service) tags(c *core.Ctx, in *tagInput) (any, error) {
 		*t = out
 	case strings.HasPrefix(c.Op, "Untag"):
 		*t = slices.DeleteFunc(slices.Clone(*t), func(x Tag) bool {
-			return slices.ContainsFunc(in.TagKeys, func(k string) bool { return strings.EqualFold(k, x.Key) })
+			return slices.ContainsFunc(in.TagKeys, func(k string) bool { return same(k, x.Key) })
 		})
 	default:
 		return page("Tags", *t, in.Marker, in.MaxItems)
@@ -2090,16 +2149,22 @@ var tagChars = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$`)
 // checkTags applies IAM's tag rules to one request: keys are 1-128 characters
 // (case-insensitive, no duplicates, no "aws:" prefix), values at most 256.
 // checkTags: user and role tag calls add a note to the duplicate key message; the others do not.
-func checkTags(tags []Tag, note bool) error {
+func checkTags(tags []Tag, note, fold bool) error {
+	if len(tags) > 50 {
+		return core.Errorf(400, "ValidationError", "1 validation error detected: Value at 'tags' failed to satisfy constraint: Member must have length less than or equal to 50")
+	}
 	seen := map[string]bool{}
 	for _, t := range tags {
-		k := strings.ToLower(t.Key)
+		k := t.Key
+		if fold {
+			k = strings.ToLower(k)
+		}
 		switch {
 		case t.Key == "" || len(t.Key) > 128 || !tagChars.MatchString(t.Key):
 			return core.Errorf(400, "InvalidInput", "Tag key %q is invalid: it must be 1-128 characters of letters, numbers, spaces and _ . : / = + - @.", t.Key)
 		case len(t.Value) > 256 || !tagChars.MatchString(t.Value):
 			return core.Errorf(400, "InvalidInput", "Tag value for key %q is invalid: it must be at most 256 characters of letters, numbers, spaces and _ . : / = + - @.", t.Key)
-		case strings.HasPrefix(k, "aws:"):
+		case strings.HasPrefix(strings.ToLower(t.Key), "aws:"):
 			return core.Errorf(400, "InvalidInput", "Tag keys beginning with aws: are reserved for system use.")
 		case seen[k] && note:
 			return core.Errorf(400, "InvalidInput", "Duplicate tag keys found. Please note that Tag keys are case insensitive.")
