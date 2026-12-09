@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -518,3 +519,70 @@ func validateCORS(body []byte) error {
 	}
 	return nil
 }
+
+// checkPolicyResources refuses a statement whose action cannot apply to any of its resources: an object action
+// whose resources are all bucket ARNs, or a bucket action whose resources are all object ARNs.
+func checkPolicyResources(body []byte, bucket string) error {
+	var doc struct{ Statement json.RawMessage }
+	var stmts []struct {
+		Sid      string
+		Effect   string
+		Action   json.RawMessage
+		Resource json.RawMessage
+	}
+	json.Unmarshal(body, &doc)
+	if json.Unmarshal(doc.Statement, &stmts) != nil {
+		var one struct {
+			Sid      string
+			Effect   string
+			Action   json.RawMessage
+			Resource json.RawMessage
+		}
+		if json.Unmarshal(doc.Statement, &one) != nil {
+			return nil
+		}
+		stmts = append(stmts, one)
+	}
+	list := func(raw json.RawMessage) []string {
+		var many []string
+		if json.Unmarshal(raw, &many) != nil {
+			var one string
+			json.Unmarshal(raw, &one)
+			many = []string{one}
+		}
+		return many
+	}
+	for i, st := range stmts {
+		res := list(st.Resource)
+		bucketLevel, objectLevel := len(res) > 0, len(res) > 0
+		for _, r := range res {
+			rest, ok := strings.CutPrefix(r, "arn:aws:s3:::")
+			if !ok || strings.Contains(rest, "*") && !strings.Contains(rest, "/") {
+				bucketLevel, objectLevel = false, false
+				break
+			}
+			if strings.Contains(rest, "/") {
+				bucketLevel = false
+			} else {
+				objectLevel = false
+			}
+		}
+		for _, a := range list(st.Action) {
+			name, ok := strings.CutPrefix(a, "s3:")
+			if !ok || strings.ContainsAny(name, "*?") && !strings.HasPrefix(name, "Get") && !strings.HasPrefix(name, "Put") && !strings.HasPrefix(name, "Delete") {
+				continue
+			}
+			object := objectActions.MatchString(name)
+			if object && bucketLevel || !object && objectLevel && bucketActions.MatchString(name) {
+				sid := cmp.Or(st.Sid, "NO_ID-"+strconv.Itoa(i))
+				return malformedPolicy("Action does not apply to any resource(s) in statement", fmt.Sprintf("Action %q in Statement %q", a, sid))
+			}
+		}
+	}
+	return nil
+}
+
+var (
+	objectActions = regexp.MustCompile(`^(GetObject|PutObject|DeleteObject|AbortMultipartUpload|ListMultipartUploadParts|RestoreObject|BypassGovernanceRetention)([A-Za-z*]*)$`)
+	bucketActions = regexp.MustCompile(`^(ListBucket|ListBucketVersions|ListBucketMultipartUploads|GetBucket[A-Za-z*]*|PutBucket[A-Za-z*]*|DeleteBucket[A-Za-z*]*)$`)
+)

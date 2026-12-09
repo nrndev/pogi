@@ -1,6 +1,8 @@
 package s3
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/xml"
 	"net/http"
 	"strings"
@@ -62,7 +64,16 @@ func encryptionDoc(stored string) string {
 // defaultEncryption gives a new object the bucket's default encryption when its request named none (SSE-S3 when the
 // bucket has no rule). An object with SSE-KMS, SSE-S3 or SSE-C of its own is left as it is.
 func (b *Bucket) defaultEncryption(o *Object) {
-	if o.DeleteMarker || o.Headers[sseHeader] != "" || o.Headers[sseCustomerAlg] != "" {
+	if o.DeleteMarker || o.Headers[sseCustomerAlg] != "" {
+		return
+	}
+	if strings.HasPrefix(o.Headers[sseHeader], "aws:kms") { // SSE-KMS without a key of its own uses the account's key aws/s3
+		if o.Headers[sseKeyHeader] == "" {
+			o.Headers[sseKeyHeader] = awsManagedKeyARN(b)
+		}
+		return
+	}
+	if o.Headers[sseHeader] != "" {
 		return
 	}
 	alg, key, bucketKey := "AES256", "", false
@@ -75,6 +86,8 @@ func (b *Bucket) defaultEncryption(o *Object) {
 	o.Headers[sseHeader] = alg
 	if key != "" {
 		o.Headers[sseKeyHeader] = key
+	} else if strings.HasPrefix(alg, "aws:kms") {
+		o.Headers[sseKeyHeader] = awsManagedKeyARN(b)
 	}
 	if bucketKey && strings.HasPrefix(alg, "aws:kms") {
 		o.Headers[sseBucketKeyHdr] = "true"
@@ -88,4 +101,12 @@ func encryptionHeaders(w http.ResponseWriter, headers map[string]string) {
 			w.Header().Set(name, v)
 		}
 	}
+}
+
+// awsManagedKeyARN is the ARN S3 reports for the AWS managed key (alias aws/s3) of the bucket's account and region:
+// a stable id made from them.
+func awsManagedKeyARN(b *Bucket) string {
+	h := sha256.Sum256([]byte("pogi:aws/s3:" + b.Account + ":" + b.Region))
+	id := hex.EncodeToString(h[:16])
+	return "arn:aws:kms:" + b.Region + ":" + b.Account + ":key/" + id[:8] + "-" + id[8:12] + "-" + id[12:16] + "-" + id[16:20] + "-" + id[20:]
 }

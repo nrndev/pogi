@@ -2,6 +2,7 @@ package s3
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -122,7 +124,13 @@ func writePrecondition(h http.Header, key string, cur *Object) error {
 
 func (s *Service) putObject(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
 	if len(key) > 1024 {
-		return core.Errorf(400, "KeyTooLongError", "Your key is too long")
+		return withExtra(core.Errorf(400, "KeyTooLongError", "Your key is too long"), "Size", strconv.Itoa(len(key)), "MaxSizeAllowed", "1024")
+	}
+	if err := checkWriteHeaders(r.Header); err != nil {
+		return err
+	}
+	if err := checkChecksumHeaders(r.Header); err != nil {
+		return err
 	}
 	data, trailers, err := readBody(r)
 	if err != nil {
@@ -142,6 +150,9 @@ func (s *Service) putObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	var expiration string
 	versioned := false
 	err = s.withBucket(bucket, true, func(b *Bucket) error {
+		if err := checkACLRequest(c, b, r.Header, "", "PutObject", "arn:aws:s3:::"+bucket+"/"+key, false); err != nil {
+			return err
+		}
 		if err := writePrecondition(r.Header, key, b.latest(key)); err != nil {
 			return err
 		}
@@ -185,6 +196,8 @@ func lookup(w http.ResponseWriter, b *Bucket, key, versionID string) (*Object, e
 		}
 		if o.DeleteMarker {
 			w.Header().Set("x-amz-delete-marker", "true")
+			w.Header().Set("x-amz-version-id", versionID)
+			w.Header().Set("Last-Modified", o.Modified.Format(http.TimeFormat))
 			return nil, core.Errorf(405, "MethodNotAllowed", "The specified method is not allowed against this resource.")
 		}
 		return o, nil
@@ -210,11 +223,23 @@ func (s *Service) getObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 			}
 		}
 	}
+	for param := range q {
+		if strings.HasPrefix(param, "response-") && !slices.Contains(responseOverrides, param) {
+			return argErr(param, q.Get(param), "%s is not in the set of overridable response headers. Please refer to the S3 API documentation for a complete list of overridable response headers.", param)
+		}
+	}
+	if v := r.Header.Get(sseHeader); v != "" {
+		return argErr("x-amz-server-side-encryption", v, "x-amz-server-side-encryption header is not supported for this operation.")
+	}
+	version, err := versionParam(q)
+	if err != nil {
+		return err
+	}
 	var o Object
 	var expiration string
 	versioned := false
-	err := s.withBucket(bucket, false, func(b *Bucket) error {
-		p, err := lookup(w, b, key, q.Get("versionId"))
+	err = s.withBucket(bucket, false, func(b *Bucket) error {
+		p, err := lookup(w, b, key, version)
 		if err != nil {
 			return err
 		}
@@ -238,7 +263,7 @@ func (s *Service) getObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	}
 	if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatch(inm, o.ETag) {
 		return core.Errorf(304, "NotModified", "Not Modified")
-	} else if t, err := http.ParseTime(r.Header.Get("If-Modified-Since")); inm == "" && err == nil && !mod.After(t) {
+	} else if t, err := http.ParseTime(r.Header.Get("If-Modified-Since")); inm == "" && err == nil && !mod.After(t) && !t.After(time.Now()) { // a date in the future is ignored
 		return core.Errorf(304, "NotModified", "Not Modified")
 	}
 
@@ -248,16 +273,22 @@ func (s *Service) getObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 			return core.Errorf(416, "InvalidPartNumber", "The requested partnumber is not satisfiable")
 		}
 		h.Set("x-amz-mp-parts-count", "1")
+		if len(data) > 0 { // a part of a one-part object is the whole object, as a 206
+			h.Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+			status = http.StatusPartialContent
+		}
 	}
 	// a suffix range on an empty object is a plain 200 on S3 (floci #1141)
-	if rg := r.Header.Get("Range"); rg != "" && !(len(data) == 0 && strings.HasPrefix(rg, "bytes=-")) {
-		start, end, ok := parseRange(rg, len(data))
-		if !ok {
+	if rg := r.Header.Get("Range"); rg != "" && !(len(data) == 0 && strings.HasPrefix(rg, "bytes=-")) && status == http.StatusOK {
+		start, end, use, ok := getRange(rg, len(data))
+		if use && !ok {
 			h.Set("Content-Range", fmt.Sprintf("bytes */%d", len(data)))
-			return core.Errorf(416, "InvalidRange", "The requested range is not satisfiable")
+			return withExtra(core.Errorf(416, "InvalidRange", "The requested range is not satisfiable"), "RangeRequested", rg, "ActualObjectSize", strconv.Itoa(len(data)))
 		}
-		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
-		data, status = data[start:end+1], http.StatusPartialContent
+		if use {
+			h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+			data, status = data[start:end+1], http.StatusPartialContent
+		}
 	}
 	h.Set("Content-Type", o.ContentType)
 	h.Set("Content-Length", strconv.Itoa(len(data)))
@@ -280,15 +311,15 @@ func (s *Service) getObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	if o.StorageClass != "" {
 		h.Set("x-amz-storage-class", o.StorageClass)
 	}
-	if strings.EqualFold(r.Header.Get("x-amz-checksum-mode"), "ENABLED") && o.Checksum != "" && status == http.StatusOK {
+	if o.Checksum != "" && status == http.StatusOK && (r.Method == http.MethodGet || strings.EqualFold(r.Header.Get("x-amz-checksum-mode"), "ENABLED")) { // S3 answers a whole-object GET with its checksum without being asked
 		h.Set("x-amz-checksum-"+strings.ToLower(o.ChecksumAlgo), o.Checksum)
 		h.Set("x-amz-checksum-type", o.ChecksumType)
 	}
 	for param, header := range map[string]string{"response-content-type": "Content-Type", "response-content-language": "Content-Language",
 		"response-expires": "Expires", "response-cache-control": "Cache-Control", "response-content-disposition": "Content-Disposition",
 		"response-content-encoding": "Content-Encoding"} {
-		if v := q.Get(param); v != "" {
-			h.Set(header, v)
+		if q.Has(param) {
+			h.Set(header, q.Get(param))
 		}
 	}
 	w.WriteHeader(status)
@@ -296,6 +327,35 @@ func (s *Service) getObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 		w.Write(data)
 	}
 	return nil
+}
+
+var responseOverrides = []string{"response-content-type", "response-content-language", "response-expires", "response-cache-control",
+	"response-content-disposition", "response-content-encoding"}
+
+// versionParam is the versionId of a request; an empty one is refused.
+func versionParam(q url.Values) (string, error) {
+	if q.Has("versionId") && q.Get("versionId") == "" {
+		return "", argErr("versionId", "", "Version id cannot be the empty string")
+	}
+	return q.Get("versionId"), nil
+}
+
+var rangeSyntax = regexp.MustCompile(`^bytes=(\d*)-(\d*)$`)
+
+// getRange reads a Range header as S3 does: one "bytes=a-b", "bytes=a-" or "bytes=-n" is used (ok is false when no
+// byte of the object is in it); anything else, such as several ranges or another unit, is ignored (use is false).
+func getRange(h string, size int) (start, end int, use, ok bool) {
+	m := rangeSyntax.FindStringSubmatch(h)
+	if m == nil || m[1] == "" && m[2] == "" {
+		return 0, 0, false, true
+	}
+	if a, err1 := strconv.Atoi(m[1]); err1 == nil && m[2] != "" {
+		if b, err2 := strconv.Atoi(m[2]); err2 == nil && a > b {
+			return 0, 0, false, true
+		}
+	}
+	start, end, ok = parseRange(h, size)
+	return start, end, true, ok
 }
 
 // parseRange handles "bytes=a-b", "bytes=a-" and "bytes=-n".
@@ -366,8 +426,25 @@ func (b *Bucket) remove(key, versionID string) removed {
 func (s *Service) deleteObject(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
 	var res removed
 	var ev []pending
+	for _, h := range []string{"x-amz-if-match-last-modified-time", "x-amz-if-match-size"} {
+		if r.Header.Get(h) != "" {
+			return withExtra(core.Errorf(501, "NotImplemented", "A header you provided implies functionality that is not implemented"), "Header", h)
+		}
+	}
 	err := s.withBucket(bucket, true, func(b *Bucket) error {
 		version := r.URL.Query().Get("versionId")
+		if im := r.Header.Get("If-Match"); im != "" {
+			cur := b.latest(key)
+			if version != "" {
+				cur = b.version(key, version)
+			}
+			if cur == nil || cur.DeleteMarker {
+				return errNoKey(key)
+			}
+			if !etagMatch(im, cur.ETag) {
+				return errPrecondition("If-Match")
+			}
+		}
 		if lockedBy(b.version(key, version), time.Now(), bypassGovernance(r)) != "" {
 			return errLocked()
 		}
@@ -401,16 +478,27 @@ func (s *Service) deleteObjects(w http.ResponseWriter, r *http.Request, c *core.
 		return err
 	}
 	var req struct {
-		Quiet   bool `xml:"Quiet"`
+		Quiet   string `xml:"Quiet"`
 		Objects []struct {
-			Key       string `xml:"Key"`
-			VersionID string `xml:"VersionId"`
+			Key       *string `xml:"Key"`
+			VersionID string  `xml:"VersionId"`
 		} `xml:"Object"`
 	}
 	if err := xml.Unmarshal(body, &req); err != nil {
 		return core.Errorf(400, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
 	}
-	if len(req.Objects) == 0 { // floci #2198: S3 refuses an empty Delete element
+	for _, o := range req.Objects {
+		if o.Key == nil {
+			return errMalformed()
+		}
+		if *o.Key == "" {
+			return core.Errorf(400, "UserKeyMustBeSpecified", "User key must be specified.")
+		}
+	}
+	if len(req.Objects) == 0 || len(req.Objects) > 1000 { // floci #2198: S3 refuses an empty Delete element
+		return core.Errorf(400, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
+	}
+	if false { // floci #2198: S3 refuses an empty Delete element
 		return core.Errorf(400, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
 	}
 	type deleted struct {
@@ -433,7 +521,8 @@ func (s *Service) deleteObjects(w http.ResponseWriter, r *http.Request, c *core.
 	}{Xmlns: xmlns}
 	var ev []pending
 	err = s.withBucket(bucket, true, func(b *Bucket) error {
-		for _, o := range req.Objects {
+		for _, ro := range req.Objects {
+			o := struct{ Key, VersionID string }{*ro.Key, ro.VersionID}
 			if c.Denied[o.Key] { // IAM refused this key (floci #5405)
 				out.Errors = append(out.Errors, refused{o.Key, o.VersionID, "AccessDenied", "Access Denied"})
 				continue
@@ -447,8 +536,12 @@ func (s *Service) deleteObjects(w http.ResponseWriter, r *http.Request, c *core.
 				s.journal(b, o.Key)
 				ev = append(ev, s.events(b, res.Event, res.Obj)...)
 			}
-			if !req.Quiet {
-				out.Deleted = append(out.Deleted, deleted{o.Key, o.VersionID, res.Marker, res.MarkerVersion})
+			if req.Quiet != "true" {
+				marker := res.MarkerVersion
+				if res.Marker && o.VersionID != "" { // deleting a delete marker by its version id names that marker
+					marker = o.VersionID
+				}
+				out.Deleted = append(out.Deleted, deleted{o.Key, o.VersionID, res.Marker, marker})
 			}
 		}
 		return nil
@@ -461,16 +554,24 @@ func (s *Service) deleteObjects(w http.ResponseWriter, r *http.Request, c *core.
 }
 
 func parseCopySource(src string) (bucket, key, version string, err error) {
+	if strings.Contains(src, "://") {
+		return "", "", "", argErr("x-amz-copy-source", "x-amz-copy-source", "Invalid copy source URI.")
+	}
 	src, version, _ = strings.Cut(src, "?versionId=")
-	if src, err = url.PathUnescape(strings.TrimPrefix(src, "/")); err != nil {
-		return
+	// S3 reads the source as a query-string value: a plus sign is a space
+	if src, err = url.QueryUnescape(strings.TrimPrefix(src, "/")); err != nil {
+		return "", "", "", argErr("x-amz-copy-source", "x-amz-copy-source", "Invalid copy source encoding.")
 	}
 	bucket, key, _ = strings.Cut(src, "/")
-	if bucket == "" || key == "" {
+	if bucket != "" && key == "" {
+		err = argErr("x-amz-copy-source", "x-amz-copy-source", "Invalid copy source object key")
+	} else if bucket == "" {
 		err = core.Errorf(400, "InvalidArgument", "Copy Source must mention the source bucket and key: sourcebucket/sourcekey")
 	}
 	return
 }
+
+var versionIDShape = regexp.MustCompile(`^[A-Za-z0-9._]{32}$`)
 
 // source reads the object named by x-amz-copy-source.
 func (s *Service) source(w http.ResponseWriter, r *http.Request) (Object, string, error) {
@@ -478,10 +579,16 @@ func (s *Service) source(w http.ResponseWriter, r *http.Request) (Object, string
 	if err != nil {
 		return Object{}, "", err
 	}
+	if sv != "" && sv != "null" && !versionIDShape.MatchString(sv) {
+		return Object{}, "", invalidReq("Invalid Request")
+	}
 	var o Object
 	versioned := false
 	err = s.withBucket(sb, false, func(b *Bucket) error {
-		p, err := lookup(httpDiscard{}, b, sk, sv)
+		if dm := b.version(sk, sv); sv != "" && dm != nil && dm.DeleteMarker {
+			return invalidReq("The source of a copy request may not specifically refer to a delete marker by version id.")
+		}
+		p, err := lookup(w, b, sk, sv)
 		if err != nil {
 			return err
 		}
@@ -489,6 +596,9 @@ func (s *Service) source(w http.ResponseWriter, r *http.Request) (Object, string
 		return nil
 	})
 	if err != nil {
+		if e := core.AsError(err); e.Code == "NoSuchBucket" {
+			err = withExtra(e, "BucketName", sb)
+		}
 		return o, "", err
 	}
 	h := r.Header
@@ -511,6 +621,23 @@ func (httpDiscard) Write(b []byte) (int, error) { return len(b), nil }
 func (httpDiscard) WriteHeader(int)             {}
 
 func (s *Service) copyObject(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
+	if v := r.Header.Get("Range"); v != "" {
+		return argErr("Range", v, "RANGE is not supported in Copy!")
+	}
+	if v := r.Header.Get("x-amz-copy-source-range"); v != "" {
+		return argErr("x-amz-copy-source-range", v, "Illegal copy header")
+	}
+	for _, d := range []string{"x-amz-metadata-directive", "x-amz-tagging-directive"} {
+		if v := r.Header.Get(d); v != "" && v != "COPY" && v != "REPLACE" {
+			return argErr(d, v, "Unknown %s directive.", strings.TrimSuffix(strings.TrimPrefix(d, "x-amz-"), "-directive"))
+		}
+	}
+	if err := checkWriteHeaders(r.Header); err != nil {
+		return err
+	}
+	if err := checkChecksumHeaders(r.Header); err != nil {
+		return err
+	}
 	src, srcName, err := s.source(w, r)
 	if err != nil {
 		return err
@@ -533,7 +660,7 @@ func (s *Service) copyObject(w http.ResponseWriter, r *http.Request, c *core.Ctx
 			}
 		}
 		for k, v := range o.Headers {
-			if strings.HasPrefix(k, sseHeader) {
+			if strings.HasPrefix(k, sseHeader) || strings.HasPrefix(k, "X-Amz-Object-Lock-") {
 				headers[k] = v
 			}
 		}
@@ -556,7 +683,13 @@ func (s *Service) copyObject(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	var ev []pending
 	versioned := false
 	err = s.withBucket(bucket, true, func(b *Bucket) error {
+		if err := checkACLRequest(c, b, r.Header, "", "PutObject", "arn:aws:s3:::"+bucket+"/"+key, false); err != nil {
+			return err
+		}
 		if err := writePrecondition(r.Header, key, b.latest(key)); err != nil {
+			return err
+		}
+		if err := b.checkLockHeaders(r.Header); err != nil {
 			return err
 		}
 		b.put(o)
@@ -696,6 +829,9 @@ func (s *Service) deleteObjectTagging(w http.ResponseWriter, r *http.Request, c 
 		}
 		o.Tags = nil
 		s.journal(b, key)
+		if b.Versioning != "" {
+			w.Header().Set("x-amz-version-id", o.VersionID)
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	})
@@ -734,13 +870,23 @@ func grantsOf(h http.Header) map[string]string {
 
 // putObjectAcl replaces the grants of an object with those of the request.
 func (s *Service) putObjectAcl(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
+	body, _, err := readBody(r)
+	if err != nil {
+		return err
+	}
 	return s.withBucket(bucket, true, func(b *Bucket) error {
+		if err := checkACLRequest(c, b, r.Header, string(body), "PutObjectAcl", "arn:aws:s3:::"+bucket+"/"+key, true); err != nil {
+			return err
+		}
 		o, err := lookup(w, b, key, r.URL.Query().Get("versionId"))
 		if err != nil {
 			return err
 		}
 		o.Grants = grantsOf(r.Header)
 		s.journal(b, key)
+		if b.Versioning != "" {
+			w.Header().Set("x-amz-version-id", o.VersionID)
+		}
 		w.WriteHeader(http.StatusOK)
 		return nil
 	})
@@ -784,6 +930,9 @@ func (s *Service) getACL(w http.ResponseWriter, r *http.Request, c *core.Ctx, bu
 			o, err := lookup(w, b, key, r.URL.Query().Get("versionId"))
 			if err == nil {
 				grants = o.Grants
+				if b.Versioning != "" {
+					w.Header().Set("x-amz-version-id", o.VersionID)
+				}
 			}
 			return err
 		}
@@ -800,10 +949,25 @@ func (s *Service) getACL(w http.ResponseWriter, r *http.Request, c *core.Ctx, bu
 }
 
 func (s *Service) getObjectAttributes(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
+	vals, named := r.Header["X-Amz-Object-Attributes"]
+	if !named {
+		return invalidReq("The x-amz-object-attributes header specifying the attributes to be retrieved is either missing or empty")
+	}
+	for _, v := range vals {
+		for _, a := range strings.Split(v, ",") {
+			if a = strings.TrimSpace(a); !slices.Contains([]string{"ETag", "Checksum", "ObjectParts", "StorageClass", "ObjectSize"}, a) {
+				return argErr("x-amz-object-attributes", a, "Invalid attribute name specified.")
+			}
+		}
+	}
+	version, err := versionParam(r.URL.Query())
+	if err != nil {
+		return err
+	}
 	var o Object
 	versioned := false
-	err := s.withBucket(bucket, false, func(b *Bucket) error {
-		p, err := lookup(w, b, key, r.URL.Query().Get("versionId"))
+	err = s.withBucket(bucket, false, func(b *Bucket) error {
+		p, err := lookup(w, b, key, version)
 		if err == nil {
 			o, versioned = *p, b.Versioning != ""
 		}
@@ -1166,6 +1330,13 @@ func (s *Service) listObjects(w http.ResponseWriter, r *http.Request, c *core.Ct
 }
 
 func (s *Service) listVersions(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, _ string) error {
+	for _, v := range r.Header.Values("x-amz-optional-object-attributes") {
+		for _, a := range strings.Split(v, ",") {
+			if a = strings.TrimSpace(a); a != "RestoreStatus" {
+				return argErr("x-amz-optional-object-attributes", a, "Invalid attribute name specified.")
+			}
+		}
+	}
 	q := r.URL.Query()
 	prefix, delim := q.Get("prefix"), q.Get("delimiter")
 	keyMarker, vidMarker := q.Get("key-marker"), q.Get("version-id-marker")
@@ -1298,6 +1469,12 @@ type Part struct {
 }
 
 func (s *Service) createUpload(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
+	if err := checkWriteHeaders(r.Header); err != nil {
+		return err
+	}
+	if t := strings.ToUpper(r.Header.Get("x-amz-checksum-type")); t != "" && t != "COMPOSITE" && t != "FULL_OBJECT" {
+		return invalidReq("Value for x-amz-checksum-type header is invalid.")
+	}
 	o := newObject(r.Header, key, nil)
 	algo := strings.ToUpper(r.Header.Get("x-amz-checksum-algorithm"))
 	if checksum(algo, nil) == "" {
@@ -1335,15 +1512,28 @@ func (s *Service) createUpload(w http.ResponseWriter, r *http.Request, c *core.C
 	}{Xmlns: xmlns, Bucket: bucket, Key: key, UploadID: u.ID})
 }
 
-func errNoUpload() error {
-	return core.Errorf(404, "NoSuchUpload", "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.")
+func errNoUpload(id string) error {
+	return withExtra(core.Errorf(404, "NoSuchUpload", "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed."), "UploadId", id)
 }
+
+// initiatorOf is the Initiator of an upload: the caller, named by its ARN.
+func initiatorOf(c *core.Ctx, account string) *owner {
+	arn := cmp.Or(c.Principal, core.ARN("iam", "", account, "root"))
+	return &owner{arn, arn[strings.LastIndex(arn, ":")+1:]}
+}
+
+type idOnly struct {
+	ID string `xml:"ID"`
+}
+
+// ownerIDOnly is the Owner of an upload or part: S3 gives its canonical id alone.
+func ownerIDOnly(account string) *idOnly { return &idOnly{ownerID(account)} }
 
 func (s *Service) uploadPart(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
 	q := r.URL.Query()
 	n, err := strconv.Atoi(q.Get("partNumber"))
 	if err != nil || n < 1 || n > 10000 {
-		return core.Errorf(400, "InvalidArgument", "Part number must be an integer between 1 and 10000, inclusive")
+		return argErr("partNumber", q.Get("partNumber"), "Part number must be an integer between 1 and 10000, inclusive")
 	}
 	var data []byte
 	copyPart := r.Header.Get("x-amz-copy-source") != ""
@@ -1370,7 +1560,7 @@ func (s *Service) uploadPart(w http.ResponseWriter, r *http.Request, c *core.Ctx
 	err = s.withBucket(bucket, true, func(b *Bucket) error {
 		u := b.Uploads[q.Get("uploadId")]
 		if u == nil {
-			return errNoUpload()
+			return errNoUpload(q.Get("uploadId"))
 		}
 		enc = maps.Clone(u.Proto.Headers)
 		if !copyPart {
@@ -1419,6 +1609,11 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 		Parts []struct {
 			PartNumber int    `xml:"PartNumber"`
 			ETag       string `xml:"ETag"`
+			CRC32      string `xml:"ChecksumCRC32"`
+			CRC32C     string `xml:"ChecksumCRC32C"`
+			CRC64NVME  string `xml:"ChecksumCRC64NVME"`
+			SHA1       string `xml:"ChecksumSHA1"`
+			SHA256     string `xml:"ChecksumSHA256"`
 		} `xml:"Part"`
 	}
 	empty := len(strings.TrimSpace(string(body))) == 0
@@ -1435,7 +1630,7 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 	err = s.withBucket(bucket, true, func(b *Bucket) error {
 		u := b.Uploads[id]
 		if u == nil {
-			return errNoUpload()
+			return errNoUpload(id)
 		}
 		var data, md5s, sums []byte
 		prev := 0
@@ -1446,11 +1641,25 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 			}
 			prev = rp.PartNumber
 			p := u.Parts[rp.PartNumber]
+			sent := map[string]string{"CRC32": rp.CRC32, "CRC32C": rp.CRC32C, "CRC64NVME": rp.CRC64NVME, "SHA1": rp.SHA1, "SHA256": rp.SHA256}[u.Proto.ChecksumAlgo]
+			badPart := func() error {
+				return withExtra(core.Errorf(400, "InvalidPart", "One or more of the specified parts could not be found.  The part may not have been uploaded, or the specified entity tag may not match the part's entity tag."),
+					"UploadId", id, "PartNumber", strconv.Itoa(rp.PartNumber), "ETag", trimETag(rp.ETag))
+			}
 			if p == nil || trimETag(rp.ETag) != trimETag(p.ETag) {
-				return core.Errorf(400, "InvalidPart", "One or more of the specified parts could not be found. The part may not have been uploaded, or the specified entity tag may not match the part's entity tag.")
+				return badPart()
+			}
+			if u.Proto.ChecksumAlgo != "" && u.Proto.ChecksumType == "COMPOSITE" {
+				if sent == "" {
+					return invalidReq("The upload was created using a %s checksum. The complete request must include the checksum for each part. It was missing for part %d in the request.", strings.ToLower(u.Proto.ChecksumAlgo), rp.PartNumber)
+				}
+				if sent != p.Checksum {
+					return badPart()
+				}
 			}
 			if i < len(req.Parts)-1 && len(p.Data) < 5<<20 {
-				return core.Errorf(400, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed object size (5 MiB per part, except the last).")
+				return withExtra(core.Errorf(400, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size"),
+					"ProposedSize", strconv.Itoa(len(p.Data)), "MinSizeAllowed", strconv.Itoa(5<<20), "PartNumber", strconv.Itoa(rp.PartNumber), "ETag", trimETag(rp.ETag))
 			}
 			if size := int64(len(data) + len(p.Data)); size > limit {
 				// the parts add up to a file over the limit: count the rest of the parts for the message
@@ -1481,8 +1690,10 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 		h := md5.Sum(md5s)
 		obj.Data, obj.Parts, obj.Modified = data, len(req.Parts), time.Now().UTC()
 		obj.ETag = fmt.Sprintf(`"%s-%d"`, hex.EncodeToString(h[:]), len(req.Parts))
+		if obj.ChecksumAlgo == "" { // S3 gives an upload made without a checksum a CRC64NVME of the whole object
+			obj.ChecksumAlgo, obj.ChecksumType = "CRC64NVME", "FULL_OBJECT"
+		}
 		switch {
-		case obj.ChecksumAlgo == "":
 		case obj.ChecksumType == "FULL_OBJECT":
 			obj.Checksum = checksum(obj.ChecksumAlgo, data)
 		default:
@@ -1524,7 +1735,7 @@ func (s *Service) abortUpload(w http.ResponseWriter, r *http.Request, c *core.Ct
 	return s.withBucket(bucket, true, func(b *Bucket) error {
 		id := r.URL.Query().Get("uploadId")
 		if b.Uploads[id] == nil {
-			return errNoUpload()
+			return errNoUpload(id)
 		}
 		delete(b.Uploads, id)
 		s.j.Delete("u/" + bucket + "/" + id)
@@ -1559,7 +1770,7 @@ func (s *Service) listParts(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 		IsTruncated          bool      `xml:"IsTruncated"`
 		Parts                []partXML `xml:"Part"`
 		Initiator            *owner    `xml:"Initiator"`
-		Owner                *owner    `xml:"Owner"`
+		Owner                *idOnly   `xml:"Owner"`
 		StorageClass         string    `xml:"StorageClass"`
 		ChecksumAlgorithm    string    `xml:"ChecksumAlgorithm,omitempty"`
 		ChecksumType         string    `xml:"ChecksumType,omitempty"`
@@ -1567,9 +1778,9 @@ func (s *Service) listParts(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	err := s.withBucket(bucket, false, func(b *Bucket) error {
 		u := b.Uploads[q.Get("uploadId")]
 		if u == nil {
-			return errNoUpload()
+			return errNoUpload(q.Get("uploadId"))
 		}
-		out.Initiator, out.Owner, out.StorageClass = ownerOf(b.Account), ownerOf(b.Account), storageClass(u.Proto.StorageClass)
+		out.Initiator, out.Owner, out.StorageClass = initiatorOf(c, b.Account), ownerIDOnly(b.Account), storageClass(u.Proto.StorageClass)
 		out.ChecksumAlgorithm, out.ChecksumType = u.Proto.ChecksumAlgo, u.Proto.ChecksumType
 		var nums []int
 		for n := range u.Parts {
@@ -1607,12 +1818,12 @@ func (s *Service) listUploads(w http.ResponseWriter, r *http.Request, c *core.Ct
 		limit, shown = min(n, 1000), n
 	}
 	type uploadXML struct {
-		Key          string `xml:"Key"`
-		UploadID     string `xml:"UploadId"`
-		Initiator    *owner `xml:"Initiator"`
-		Owner        *owner `xml:"Owner"`
-		StorageClass string `xml:"StorageClass"`
-		Initiated    string `xml:"Initiated"`
+		Key          string  `xml:"Key"`
+		UploadID     string  `xml:"UploadId"`
+		Initiator    *owner  `xml:"Initiator"`
+		Owner        *idOnly `xml:"Owner"`
+		StorageClass string  `xml:"StorageClass"`
+		Initiated    string  `xml:"Initiated"`
 	}
 	prefix, delim, keyMarker, idMarker := q.Get("prefix"), q.Get("delimiter"), q.Get("key-marker"), q.Get("upload-id-marker")
 	out := struct {
@@ -1671,11 +1882,8 @@ func (s *Service) listUploads(w http.ResponseWriter, r *http.Request, c *core.Ct
 			lastCP, out.NextKeyMarker, out.NextUploadIDMarker = cp, enc(cp), ""
 			continue
 		}
-		out.Uploads = append(out.Uploads, uploadXML{enc(u.Key), u.ID, ownerOf(c.Account), ownerOf(c.Account), storageClass(u.Proto.StorageClass), u.Initiated.Format(core.ISO)})
+		out.Uploads = append(out.Uploads, uploadXML{enc(u.Key), u.ID, initiatorOf(c, c.Account), ownerIDOnly(c.Account), storageClass(u.Proto.StorageClass), u.Initiated.Format(core.ISO)})
 		out.NextKeyMarker, out.NextUploadIDMarker = enc(u.Key), u.ID
 	}
-	if !out.IsTruncated {
-		out.NextKeyMarker, out.NextUploadIDMarker = "", ""
-	}
-	return writeXML(w, 200, out)
+	return writeXML(w, 200, out) // S3 names the last upload in NextKeyMarker even when the list is complete
 }
