@@ -233,9 +233,7 @@ func (s *Service) updateMaintenanceWindow(c *core.Ctx, in *struct {
 func (s *Service) deleteMaintenanceWindow(c *core.Ctx, in *struct{ WindowId string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.window(c, in.WindowId); err != nil {
-		return nil, err
-	}
+	// AWS answers success for a window that is already gone.
 	delete(s.st.Windows, key(c.Account, c.Region, in.WindowId))
 	return map[string]any{"WindowId": in.WindowId}, nil
 }
@@ -275,7 +273,7 @@ func (s *Service) describeMaintenanceWindows(c *core.Ctx, in *struct {
 			ids = append(ids, w.describe())
 		}
 	}
-	a, b, next, err := page(len(ids), in.NextToken, in.MaxResults, 10)
+	a, b, next, err := windowPage(len(ids), in.NextToken, in.MaxResults, 10)
 	if err != nil {
 		return nil, err
 	}
@@ -513,9 +511,12 @@ func (s *Service) deregisterTargetFromMaintenanceWindow(c *core.Ctx, in *struct 
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	w, t, err := s.target(c, in.WindowId, in.WindowTargetId)
-	if err != nil {
+	if _, err := s.window(c, in.WindowId); err != nil {
 		return nil, err
+	}
+	w, t, err := s.target(c, in.WindowId, in.WindowTargetId)
+	if err != nil { // AWS answers success for a target that is already gone
+		return map[string]any{"WindowId": in.WindowId, "WindowTargetId": in.WindowTargetId}, nil
 	}
 	if in.Safe {
 		for _, k := range w.Tasks {
@@ -572,6 +573,11 @@ func (k *WindowTask) out(w *Window, update bool) map[string]any {
 	if _, ok := m["ServiceRoleArn"]; !ok {
 		m["ServiceRoleArn"] = core.GlobalARN("iam", "", w.Account, "role/aws-service-role/ssm.amazonaws.com/"+windowRole)
 	}
+	for _, n := range []string{"MaxConcurrency", "MaxErrors"} { // AWS shows 1 when the task names none
+		if _, ok := m[n]; !ok {
+			m[n] = "1"
+		}
+	}
 	if v, ok := k.Fields["TaskParameters"]; ok {
 		m["TaskParameters"] = v
 	}
@@ -603,7 +609,7 @@ func (s *Service) registerTaskWithMaintenanceWindow(c *core.Ctx, in *map[string]
 			}
 		}
 	}
-	if f["Targets"] == nil && !w.AllowUnassociated {
+	if f["Targets"] == nil && !w.AllowUnassociated && str(f["TaskType"]) == "RUN_COMMAND" {
 		return nil, core.Errorf(400, "ValidationException", "Targets is required when the window does not allow unassociated targets.")
 	}
 	delete(f, "WindowId")
@@ -679,9 +685,12 @@ func (s *Service) updateMaintenanceWindowTask(c *core.Ctx, in *map[string]any) (
 func (s *Service) deregisterTaskFromMaintenanceWindow(c *core.Ctx, in *struct{ WindowId, WindowTaskId string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	w, k, err := s.task(c, in.WindowId, in.WindowTaskId)
-	if err != nil {
+	if _, err := s.window(c, in.WindowId); err != nil {
 		return nil, err
+	}
+	w, k, err := s.task(c, in.WindowId, in.WindowTaskId)
+	if err != nil { // AWS answers success for a task that is already gone
+		return map[string]any{"WindowId": in.WindowId, "WindowTaskId": in.WindowTaskId}, nil
 	}
 	w.Tasks = slices.DeleteFunc(w.Tasks, func(x *WindowTask) bool { return x == k })
 	return map[string]any{"WindowId": w.ID, "WindowTaskId": k.ID}, nil
@@ -689,7 +698,10 @@ func (s *Service) deregisterTaskFromMaintenanceWindow(c *core.Ctx, in *struct{ W
 
 // ---- executions: windows never open, so there is none ----
 
-func (s *Service) describeWindowExecutions(c *core.Ctx, in *struct{ WindowId string }) (any, error) {
+func (s *Service) describeWindowExecutions(c *core.Ctx, in *struct{ WindowId, NextToken string }) (any, error) {
+	if in.NextToken != "" { // no page was ever issued
+		return nil, core.Errorf(400, "ValidationException", "")
+	}
 	return map[string]any{"WindowExecutions": []any{}}, nil
 }
 
@@ -697,9 +709,33 @@ func (s *Service) describeExecutionTasks(c *core.Ctx, in *struct{ WindowExecutio
 	return map[string]any{"WindowExecutionTaskIdentities": []any{}}, nil
 }
 
-func (s *Service) describeExecutionTaskInvocations(c *core.Ctx, in *struct{ WindowExecutionId, TaskId string }) (any, error) {
+func (s *Service) describeExecutionTaskInvocations(c *core.Ctx, in *struct {
+	WindowExecutionId, TaskId string
+	Filters                   []struct {
+		Key    string
+		Values []string
+	}
+}) (any, error) {
+	statuses := []string{"PENDING", "IN_PROGRESS", "SUCCESS", "FAILED", "TIMED_OUT", "CANCELLING", "CANCELLED", "SKIPPED_OVERLAPPING"}
+	for _, f := range in.Filters {
+		if f.Key != "STATUS" {
+			continue
+		}
+		if bad := slices.DeleteFunc(slices.Clone(f.Values), func(v string) bool { return slices.Contains(statuses, v) }); len(bad) > 0 {
+			return nil, validation("Invocation Status [%s] are not valid", strings.Join(bad, ", "))
+		}
+	}
 	return map[string]any{"WindowExecutionTaskInvocationIdentities": []any{}}, nil
 }
 
 // noWindowRecord answers the Get and Cancel calls on window executions, tasks and invocations.
 func noWindowRecord(c *core.Ctx, in *map[string]any) (any, error) { return nil, errNoWindowRecord() }
+
+// windowPage is page with the error the window calls give for a token they never issued: no message.
+func windowPage(n int, token string, size, def int) (int, int, string, error) {
+	a, b, next, err := page(n, token, size, def)
+	if err != nil {
+		return 0, 0, "", core.Errorf(400, "ValidationException", "")
+	}
+	return a, b, next, nil
+}

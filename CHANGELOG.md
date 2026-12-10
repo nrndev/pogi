@@ -7,6 +7,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **CloudWatch: log alarms.** `PutLogAlarm` stores an alarm on a log group, and `DescribeAlarms` lists it.
+
+### Changed
+
+- **CloudWatch reads and alarms behave more like CloudWatch.**
+  - `GetMetricData` checks its input with AWS's messages, pages with `NextToken`, and runs more metric math, `SEARCH` included.
+  - Percentile and trimmed statistics (`p99`, `tm90`, `IQM` and the like) and high-resolution metrics are read back.
+  - `GetMetricStatistics` groups datapoints by period and unit, and leaves out a period where no asked-for statistic exists.
+  - Alarms look at the last complete periods, and their reason text names the datapoints, as on AWS.
+  - `ListMetrics` pages, and dashboards, metric streams and insight rules are checked as AWS checks them.
+
 ## [0.4.4] - 2026-12-10
 
 ### Added

@@ -14,6 +14,8 @@ import (
 
 // OpsItem is an OpsCenter work item.
 type OpsItem struct {
+	Deleting    bool                `json:"deleting,omitempty"` // DeleteOpsItem was called: reads still work for a moment, writes are refused
+	DeletedAt   time.Time           `json:"deletedAt,omitempty"`
 	ID          string              `json:"id"`
 	Account     string              `json:"account"`
 	Region      string              `json:"region"`
@@ -45,13 +47,13 @@ type RelatedItem struct {
 	Created                                 time.Time
 }
 
-func errNoOpsItem() error {
-	return core.Errorf(400, "OpsItemNotFoundException", "OpsItem not found. %s", javaTail("OpsItemNotFoundException"))
+func errNoOpsItem(c *core.Ctx) error {
+	return core.Errorf(400, "OpsItemNotFoundException", "OpsItem not found. %s", javaTail(c, "OpsItemNotFoundException"))
 }
 
 // javaTail is the Java SDK's suffix that AWS puts on some messages.
-func javaTail(code string) string {
-	return "(Service: AmazonSSM; Status Code: 400; Error Code: " + code + "; Request ID: " + core.UUID() + "; Proxy: null)"
+func javaTail(c *core.Ctx, code string) string {
+	return "(Service: AmazonSSM; Status Code: 400; Error Code: " + code + "; Request ID: " + c.RequestID + "; Proxy: null)"
 }
 
 func caller(c *core.Ctx) string {
@@ -61,14 +63,24 @@ func caller(c *core.Ctx) string {
 	return c.GlobalARN("iam", "root")
 }
 
+// reapOps drops the items whose deletion has run for 10 seconds: AWS shows a deleted item for a short time, then it is gone.
+func (s *Service) reapOps() {
+	for k, o := range s.st.OpsItems {
+		if o.Deleting && time.Since(o.DeletedAt) > 10*time.Second {
+			delete(s.st.OpsItems, k)
+		}
+	}
+}
+
 func (s *Service) opsItem(c *core.Ctx, id, arn string) (*OpsItem, error) {
+	s.reapOps()
 	if arn != "" {
 		id = arn[strings.LastIndex(arn, "/")+1:]
 	}
 	if o := s.st.OpsItems[key(c.Account, c.Region, id)]; o != nil {
 		return o, nil
 	}
-	return nil, errNoOpsItem()
+	return nil, errNoOpsItem(c)
 }
 
 func (o *OpsItem) arn() string {
@@ -119,6 +131,19 @@ func (o *OpsItem) out() map[string]any {
 	return m
 }
 
+// checkOpsData refuses an OperationalData key that begins with a name AWS keeps for itself.
+func checkOpsData(c *core.Ctx, data map[string]opsDatum) error {
+	for k := range data {
+		l := strings.TrimPrefix(strings.ToLower(k), "/")
+		for _, p := range []string{"amazon", "aws", "amzn", "ssm"} {
+			if strings.HasPrefix(l, p) {
+				return core.Errorf(400, "OpsItemInvalidParameterException", "One or more Operational data keys includes the following forbidden strings: '/amazon', '/aws', '/amzn', '/ssm', 'amazon', 'aws', 'ssm', or 'amzn'. %s", javaTail(c, "OpsItemInvalidParameterException"))
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Service) createOpsItem(c *core.Ctx, in *struct {
 	Title, Source, Description, Category, Severity, OpsItemType, AccountId string
 	Priority                                                               *int
@@ -127,9 +152,12 @@ func (s *Service) createOpsItem(c *core.Ctx, in *struct {
 	Tags                                                                   []tag
 	ActualStartTime, ActualEndTime, PlannedStartTime, PlannedEndTime       any
 }) (any, error) {
+	if err := checkOpsData(c, in.OperationalData); err != nil {
+		return nil, err
+	}
 	if in.OpsItemType == "" || in.OpsItemType == "/aws/issue" {
 		if in.ActualStartTime != nil || in.ActualEndTime != nil || in.PlannedStartTime != nil || in.PlannedEndTime != nil {
-			return nil, core.Errorf(400, "OpsItemInvalidParameterException", "Request contains invalid attributes related to planned or actual time %s", javaTail("OpsItemInvalidParameterException"))
+			return nil, core.Errorf(400, "OpsItemInvalidParameterException", "Request contains invalid attributes related to planned or actual time %s", javaTail(c, "OpsItemInvalidParameterException"))
 		}
 	}
 	s.mu.Lock()
@@ -175,6 +203,9 @@ func (s *Service) updateOpsItem(c *core.Ctx, in *struct {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o, err := s.opsItem(c, in.OpsItemId, in.OpsItemArn)
+	if err == nil && o.Deleting {
+		err = core.Errorf(409, "OpsItemConflictException", "Deletion of the provided OpsItem is already in progress (Service: AmazonSSM; Status Code: 409; Error Code: OpsItemConflictException; Request ID: %s; Proxy: null)", c.RequestID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -219,10 +250,9 @@ func (s *Service) updateOpsItem(c *core.Ctx, in *struct {
 func (s *Service) deleteOpsItem(c *core.Ctx, in *struct{ OpsItemId string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.opsItem(c, in.OpsItemId, ""); err != nil {
-		return nil, err
+	if o, err := s.opsItem(c, in.OpsItemId, ""); err == nil { // AWS keeps showing the item, and does not mind a missing id
+		o.Deleting, o.DeletedAt = true, time.Now()
 	}
-	delete(s.st.OpsItems, key(c.Account, c.Region, in.OpsItemId))
 	return map[string]any{}, nil
 }
 
@@ -292,8 +322,14 @@ func (s *Service) describeOpsItems(c *core.Ctx, in *struct {
 	MaxResults     int
 	NextToken      string
 }) (any, error) {
+	for _, f := range in.OpsItemFilters { // these keys take Equal only
+		if f.Operator != "Equal" && slices.Contains([]string{"OpsItemId", "Status", "Priority", "Severity", "Category"}, f.Key) {
+			return nil, core.Errorf(400, "OpsCenterInvalidArgumentException", "InvalidFilter")
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.reapOps()
 	var all []*OpsItem
 	for _, o := range s.st.OpsItems {
 		if o.Account == c.Account && o.Region == c.Region && o.matches(in.OpsItemFilters) {
@@ -339,12 +375,12 @@ func (s *Service) associateOpsItemRelatedItem(c *core.Ctx, in *struct{ OpsItemId
 		return nil, err
 	}
 	if !resourceTypeRe.MatchString(in.ResourceType) {
-		return nil, &core.ErrorWith{E: core.Errorf(400, "OpsItemInvalidParameterException", "The resourceType entered is not valid. %s", javaTail("OpsItemInvalidParameterException")),
+		return nil, &core.ErrorWith{E: core.Errorf(400, "OpsItemInvalidParameterException", "The resourceType entered is not valid. %s", javaTail(c, "OpsItemInvalidParameterException")),
 			Extra: map[string]any{"ParameterNames": []string{"AssociatedResourceType"}}}
 	}
 	for _, r := range o.Items {
 		if r.ResourceURI == in.ResourceUri && r.ResourceType == in.ResourceType {
-			return nil, core.Errorf(400, "OpsItemRelatedItemAlreadyExistsException", "Resource %s is already associated with OpsItem %s. %s", in.ResourceUri, o.ID, javaTail("OpsItemRelatedItemAlreadyExistsException"))
+			return nil, core.Errorf(400, "OpsItemRelatedItemAlreadyExistsException", "ResourceUri %s", javaTail(c, "OpsItemRelatedItemAlreadyExistsException"))
 		}
 	}
 	r := &RelatedItem{ID: core.UUID(), Type: in.AssociationType, ResourceType: in.ResourceType, ResourceURI: in.ResourceUri, By: caller(c), Created: time.Now().UTC()}
@@ -362,7 +398,7 @@ func (s *Service) disassociateOpsItemRelatedItem(c *core.Ctx, in *struct{ OpsIte
 	n := len(o.Items)
 	o.Items = slices.DeleteFunc(o.Items, func(r *RelatedItem) bool { return r.ID == in.AssociationId })
 	if len(o.Items) == n {
-		return nil, core.Errorf(400, "OpsItemRelatedItemAssociationNotFoundException", "Related Item to be disassociated not found. %s", javaTail("OpsItemRelatedItemAssociationNotFoundException"))
+		return nil, core.Errorf(400, "OpsItemRelatedItemAssociationNotFoundException", "Related Item to be disassociated not found. %s", javaTail(c, "OpsItemRelatedItemAssociationNotFoundException"))
 	}
 	return map[string]any{}, nil
 }

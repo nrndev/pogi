@@ -207,7 +207,7 @@ func (s *Service) getInventorySchema(c *core.Ctx, in *struct {
 			add(rest, s.st.InvTypes[k].Version, s.st.InvTypes[k].Attrs, nil)
 		}
 	}
-	if in.TypeName != "" && len(out) == 0 {
+	if in.TypeName != "" && len(out) == 0 && !customInvRe.MatchString(in.TypeName) {
 		return nil, core.Errorf(400, "InvalidTypeNameException", "Inventory type name [%s] is invalid. %s", in.TypeName, invRule)
 	}
 	a, b, next, err := page(len(out), in.NextToken, in.MaxResults, 50)
@@ -320,6 +320,9 @@ func (s *Service) deleteInventory(c *core.Ctx, in *struct {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := key(c.Account, c.Region, in.TypeName)
+	if strings.HasPrefix(in.TypeName, "AWS:") {
+		return nil, core.Errorf(400, "InvalidTypeNameException", "Deleting predefined type names is not allowed.")
+	}
 	if !customInvRe.MatchString(in.TypeName) {
 		return nil, core.Errorf(400, "InvalidTypeNameException", "TypeName %s is not a valid type", in.TypeName)
 	}

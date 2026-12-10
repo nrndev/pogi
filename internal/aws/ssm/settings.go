@@ -43,7 +43,7 @@ func settingID(id string) string {
 }
 
 func errNoSetting(id string) error {
-	return core.Errorf(400, "ServiceSettingNotFound", "The specified service setting was not found. Either the service name or the setting has not been provisioned by the AWS service team.")
+	return core.Errorf(400, "ServiceSettingNotFound", "")
 }
 
 // settingOut is a ServiceSetting; a setting nobody changed is Default and was last modified by AWS.
