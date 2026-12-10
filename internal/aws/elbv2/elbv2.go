@@ -2397,7 +2397,8 @@ func noLambdaPort(g *targetGroup, ts []targetRef) error {
 }
 
 var (
-	rfc6598 = netip.MustParsePrefix("100.64.0.0/10")
+	instanceRE = regexp.MustCompile(`^i-[0-9a-f]{8}([0-9a-f]{9})?$`) // the id EC2 gives an instance: 8 or 17 hex digits
+	rfc6598    = netip.MustParsePrefix("100.64.0.0/10")
 )
 
 // checkTargets refuses targets that do not fit the group's target type and returns each one's
@@ -2443,7 +2444,7 @@ func (s *Service) checkTargets(c *core.Ctx, g targetGroup, in *targetsIn) ([]str
 				return nil, invalid("The IP address '%s' is not allowed, as it must be an address from a VPC subnet, RFC1918, or RFC6598", t.Id)
 			}
 		case "instance":
-			if !strings.HasPrefix(t.Id, "i-") {
+			if !instanceRE.MatchString(t.Id) {
 				return nil, invalid("Instance ID '%s' is not valid", t.Id)
 			}
 			var r struct {

@@ -240,7 +240,10 @@ func (s *Service) ListServices(_ context.Context, req *runpb.ListServicesRequest
 			all = append(all, s.svcs[n])
 		}
 	}
-	lo, hi, next := page(len(all), req.PageSize, req.PageToken)
+	lo, hi, next, err := page(len(all), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &runpb.ListServicesResponse{NextPageToken: next}
 	for _, v := range all[lo:hi] {
 		out.Services = append(out.Services, proto.Clone(v).(*runpb.Service))
@@ -393,7 +396,10 @@ func (s *Service) ListRevisions(_ context.Context, req *runpb.ListRevisionsReque
 		}
 	}
 	slices.Reverse(all) // newest first
-	lo, hi, next := page(len(all), req.PageSize, req.PageToken)
+	lo, hi, next, err := page(len(all), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &runpb.ListRevisionsResponse{NextPageToken: next}
 	for _, v := range all[lo:hi] {
 		out.Revisions = append(out.Revisions, proto.Clone(v).(*runpb.Revision))

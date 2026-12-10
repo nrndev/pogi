@@ -169,7 +169,10 @@ func init() {
 		for _, r := range c.List(bkHold) {
 			rows = append(rows, bkHoldRow(r, false))
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"LegalHolds": page, "NextToken": next}, nil
 	})
 	Override("backup", "CancelLegalHold", func(c *Call) (map[string]any, error) {
@@ -199,7 +202,10 @@ func init() {
 				rows = append(rows, map[string]any{"RecoveryPointArn": rp.Data["RecoveryPointArn"], "ResourceArn": rp.Data["ResourceArn"], "ResourceType": rp.Data["ResourceType"], "BackupVaultName": rp.Data["BackupVaultName"]})
 			}
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"RecoveryPoints": page, "NextToken": next}, nil
 	})
 }
@@ -308,7 +314,10 @@ func init() {
 		for _, r := range c.List(bkFramework) {
 			rows = append(rows, bkFrameworkRow(r, false))
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"Frameworks": page, "NextToken": next}, nil
 	})
 	Override("backup", "UpdateFramework", func(c *Call) (map[string]any, error) {
@@ -453,7 +462,10 @@ func init() {
 		for _, r := range c.List(bkReport) {
 			rows = append(rows, bkReportRow(r, false))
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"ReportPlans": page, "NextToken": next}, nil
 	})
 	Override("backup", "UpdateReportPlan", func(c *Call) (map[string]any, error) {
@@ -559,7 +571,10 @@ func init() {
 			}
 			rows = append(rows, bkReportJobRow(r))
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"ReportJobs": page, "NextToken": next}, nil
 	})
 }

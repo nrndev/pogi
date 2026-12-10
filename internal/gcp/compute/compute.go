@@ -253,7 +253,7 @@ func staticScope(q *req, seg []string) (any, error) {
 	for _, n := range names {
 		items = append(items, withProject(doc(n), q.project))
 	}
-	return q.list(kind+"List", "projects/"+q.project+"/"+seg[0], items), nil
+	return q.list(kind+"List", "projects/"+q.project+"/"+seg[0], items)
 }
 
 // withProject puts the project into the links of a static document.
@@ -267,7 +267,7 @@ func withProject(d map[string]any, project string) map[string]any {
 }
 
 // list is a paged list response: filter, maxResults and pageToken apply.
-func (q *req) list(kind, selfPath string, items []map[string]any) any {
+func (q *req) list(kind, selfPath string, items []map[string]any) (any, error) {
 	query := q.r.URL.Query()
 	if f, err := gapi.ParseFilter(query.Get("filter")); err == nil {
 		out := items[:0:0]
@@ -279,7 +279,10 @@ func (q *req) list(kind, selfPath string, items []map[string]any) any {
 		items = out
 	}
 	n, _ := strconv.ParseInt(query.Get("maxResults"), 10, 32) // PageSizeOK already refused anything bigger
-	page, next := gapi.Page(items, int32(n), query.Get("pageToken"))
+	page, next, err := gapi.Page(items, int32(n), query.Get("pageToken"))
+	if err != nil {
+		return nil, invalid("Invalid value for field 'pageToken': invalid page token")
+	}
 	out := map[string]any{"kind": "compute#" + kind, "id": selfPath, "items": page, "selfLink": api + selfPath}
 	if page == nil {
 		out["items"] = []any{}
@@ -287,7 +290,7 @@ func (q *req) list(kind, selfPath string, items []map[string]any) any {
 	if next != "" {
 		out["nextPageToken"] = next
 	}
-	return out
+	return out, nil
 }
 
 // term evaluates "field op value" on a document; a dotted field walks into objects (labels.env).
@@ -437,7 +440,7 @@ func (s *Service) operations(q *req, scope, sn string, rest []string) (any, erro
 				items = append(items, s.st.Ops[k])
 			}
 		}
-		return q.list("operationList", base+"/operations", items), nil
+		return q.list("operationList", base+"/operations", items)
 	}
 	if len(rest) < 2 {
 		return nil, core.Errorf(http.StatusNotFound, "notFound", "Not Found")

@@ -93,8 +93,10 @@ func init() {
 				runs = append(runs, jr)
 			}
 		}
-		off, _ := strconv.Atoi(str(c.In["nextToken"]))
-		off = min(max(off, 0), len(runs))
+		off, err := tokenOffset(c, "nextToken", len(runs))
+		if err != nil {
+			return nil, err
+		}
 		page, next := runs[off:], ""
 		if n, _ := strconv.Atoi(str(c.In["maxResults"])); n > 0 && off+n < len(runs) {
 			page, next = runs[off:off+n], strconv.Itoa(off+n)

@@ -60,7 +60,7 @@ func (s *Service) collection(q *req, scope, sn string, rest []string) (any, erro
 	coll, m := base+"/"+rest[0], q.r.Method
 	switch {
 	case len(rest) == 1 && m == http.MethodGet:
-		return q.list(strings.TrimPrefix(k.kind, "compute#")+"List", coll, s.items(coll)), nil
+		return q.list(strings.TrimPrefix(k.kind, "compute#")+"List", coll, s.items(coll))
 	case len(rest) == 1 && m == http.MethodPost:
 		return s.insert(q, k, scope, sn, base, coll)
 	case len(rest) == 2 && m == http.MethodGet:
@@ -279,7 +279,7 @@ func (s *Service) static(q *req, zone string, rest []string) (any, error) {
 		coll = "projects/" + q.project + "/global/images"
 	}
 	if len(rest) == 1 {
-		return q.list(strings.TrimSuffix(rest[0], "s")+"List", coll, docs), nil
+		return q.list(strings.TrimSuffix(rest[0], "s")+"List", coll, docs)
 	}
 	name, field := rest[len(rest)-1], "name"
 	if len(rest) == 3 && rest[1] == "family" {

@@ -371,9 +371,13 @@ func (s *Service) ListLogEntries(_ context.Context, req *lpb.ListLogEntriesReque
 		a, b := got[i].Timestamp.AsTime(), got[j].Timestamp.AsTime()
 		return desc && a.After(b) || !desc && a.Before(b)
 	})
-	items, next := gapi.Page(got, min(max(req.PageSize, 0), 1000), req.PageToken)
-	if req.PageSize == 0 {
-		items, next = gapi.Page(got, 1000, req.PageToken)
+	size := min(max(req.PageSize, 0), 1000)
+	if size == 0 {
+		size = 1000
+	}
+	items, next, err := gapi.Page(got, size, req.PageToken)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]*lpb.LogEntry, len(items))
 	for i, e := range items {
@@ -392,7 +396,10 @@ func (s *Service) ListLogs(_ context.Context, req *lpb.ListLogsRequest) (*lpb.Li
 		}
 	}
 	s.mu.Unlock()
-	names, next := gapi.Page(core.SortedKeys(seen), req.PageSize, req.PageToken)
+	names, next, err := gapi.Page(core.SortedKeys(seen), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &lpb.ListLogsResponse{LogNames: names, NextPageToken: next}, nil
 }
 

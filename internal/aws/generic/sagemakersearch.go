@@ -192,7 +192,10 @@ func init() {
 				return fmt.Sprint(a) < fmt.Sprint(b)
 			})
 		}
-		start, _ := strconv.Atoi(str(c.In["NextToken"]))
+		start, err := tokenOffset(c, "NextToken", len(hits))
+		if err != nil {
+			return nil, err
+		}
 		max := int(aiNum(c.In["MaxResults"]))
 		if max <= 0 {
 			max = 100

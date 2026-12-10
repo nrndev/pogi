@@ -387,9 +387,10 @@ func paged[T any](name string, items []T, token string, n int) (any, error) {
 	start := 0
 	if token != "" {
 		var err error
-		if start, err = strconv.Atoi(token); err != nil || start < 0 || start > len(items) {
+		if start, err = strconv.Atoi(token); err != nil || start < 0 {
 			return nil, clientErr("Error processing next token")
 		}
+		start = min(start, len(items)) // past the end: the list shrank since pogi issued the token
 	}
 	if n <= 0 {
 		n = 100

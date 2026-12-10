@@ -321,7 +321,11 @@ func (s *Service) ListQueues(_ context.Context, req *pb.ListQueuesRequest) (*pb.
 		}
 	}
 	out := &pb.ListQueuesResponse{}
-	out.Queues, out.NextPageToken = gapi.Page(all, req.PageSize, req.PageToken)
+	var err error
+	out.Queues, out.NextPageToken, err = gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -473,7 +477,10 @@ func (s *Service) ListTasks(_ context.Context, req *pb.ListTasksRequest) (*pb.Li
 		all = append(all, view(t.p, req.ResponseView))
 	}
 	out := &pb.ListTasksResponse{}
-	out.Tasks, out.NextPageToken = gapi.Page(all, req.PageSize, req.PageToken)
+	out.Tasks, out.NextPageToken, err = gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 

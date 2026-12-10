@@ -93,7 +93,10 @@ func (s *Service) ListRoles(_ context.Context, req *adminpb.ListRolesRequest) (*
 		}
 		s.mu.Unlock()
 	}
-	items, next := gapi.Page(list, req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(list, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &adminpb.ListRolesResponse{Roles: items, NextPageToken: next}, nil
 }
 

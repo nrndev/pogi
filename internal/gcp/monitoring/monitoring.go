@@ -267,15 +267,18 @@ func del[M proto.Message](s *Service, m map[string]M, name, what string) (*empty
 }
 
 // list returns a page of clones.
-func list[M proto.Message](s *Service, m map[string]M, parent, coll string, size int32, token string) ([]M, string) {
+func list[M proto.Message](s *Service, m map[string]M, parent, coll string, size int32, token string) ([]M, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	items, next := gapi.Page(byProject(m, parent, coll), size, token)
+	items, next, err := gapi.Page(byProject(m, parent, coll), size, token)
+	if err != nil {
+		return nil, "", err
+	}
 	out := make([]M, len(items))
 	for i, it := range items {
 		out[i] = proto.Clone(it).(M)
 	}
-	return out, next
+	return out, next, nil
 }
 
 // ---- metric descriptors ----
@@ -341,7 +344,10 @@ func (s *Service) ListMetricDescriptors(_ context.Context, req *mpb.ListMetricDe
 		}
 	}
 	s.mu.Unlock()
-	items, next := gapi.Page(all, req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &mpb.ListMetricDescriptorsResponse{MetricDescriptors: items, NextPageToken: next}, nil
 }
 
@@ -404,7 +410,10 @@ func (s *Service) ListMonitoredResourceDescriptors(_ context.Context, req *mpb.L
 	if err != nil {
 		return nil, err
 	}
-	items, next := gapi.Page(resourceDescriptors(p), req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(resourceDescriptors(p), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &mpb.ListMonitoredResourceDescriptorsResponse{ResourceDescriptors: items, NextPageToken: next}, nil
 }
 
@@ -449,7 +458,10 @@ func (s *Service) ListAlertPolicies(_ context.Context, req *mpb.ListAlertPolicie
 	if _, err := project(req.Name); err != nil {
 		return nil, err
 	}
-	items, next := list(s, s.st.policies, req.Name, "alertPolicies", req.PageSize, req.PageToken)
+	items, next, err := list(s, s.st.policies, req.Name, "alertPolicies", req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &mpb.ListAlertPoliciesResponse{AlertPolicies: items, NextPageToken: next}, nil
 }
 
@@ -496,7 +508,10 @@ func (s *Service) ListNotificationChannelDescriptors(_ context.Context, req *mpb
 	if err != nil {
 		return nil, err
 	}
-	items, next := gapi.Page(channelDescriptors(p), req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(channelDescriptors(p), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &mpb.ListNotificationChannelDescriptorsResponse{ChannelDescriptors: items, NextPageToken: next}, nil
 }
 
@@ -537,7 +552,10 @@ func (s *Service) ListNotificationChannels(_ context.Context, req *mpb.ListNotif
 	if _, err := project(req.Name); err != nil {
 		return nil, err
 	}
-	items, next := list(s, s.st.channels, req.Name, "notificationChannels", req.PageSize, req.PageToken)
+	items, next, err := list(s, s.st.channels, req.Name, "notificationChannels", req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &mpb.ListNotificationChannelsResponse{NotificationChannels: items, NextPageToken: next}, nil
 }
 
@@ -585,7 +603,10 @@ func (s *Service) ListUptimeCheckConfigs(_ context.Context, req *mpb.ListUptimeC
 	if _, err := project(req.Parent); err != nil {
 		return nil, err
 	}
-	items, next := list(s, s.st.checks, req.Parent, "uptimeCheckConfigs", req.PageSize, req.PageToken)
+	items, next, err := list(s, s.st.checks, req.Parent, "uptimeCheckConfigs", req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &mpb.ListUptimeCheckConfigsResponse{UptimeCheckConfigs: items, NextPageToken: next, TotalSize: int32(len(items))}, nil
 }
 

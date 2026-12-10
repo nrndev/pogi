@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cognitoidentity/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
+	"github.com/nrndev/pogi"
 	"github.com/nrndev/pogi/internal/aws/cognito"
 	"github.com/nrndev/pogi/internal/aws/cognitoidentity"
 	stssvc "github.com/nrndev/pogi/internal/aws/sts"
@@ -190,4 +191,23 @@ func TestIdentityPools(t *testing.T) {
 	must(c.DeleteIdentityPool(ctx, &ci.DeleteIdentityPoolInput{IdentityPoolId: aws.String(poolID)}))
 	_, err = c.DescribeIdentityPool(ctx, &ci.DescribeIdentityPoolInput{IdentityPoolId: aws.String(poolID)})
 	wantErr(t, err, "ResourceNotFoundException")
+}
+
+// The pool name pattern and the keys of the role map are checked by the shared input check, so
+// they need no check of their own here: a bad one is a ValidationException.
+func TestPoolNameAndRoleKeysChecked(t *testing.T) {
+	s := pogi.Start(t, pogi.Config{Services: []string{"cognito-identity"}}) // the shared check is part of the full server
+	c := ci.NewFromConfig(awstest.Config(t, s.URL))
+	want := func(err error) {
+		t.Helper()
+		var ae smithy.APIError
+		if !errors.As(err, &ae) || ae.ErrorCode() != "ValidationException" {
+			t.Errorf("got %v, want ValidationException", err)
+		}
+	}
+	_, err := c.CreateIdentityPool(ctx, &ci.CreateIdentityPoolInput{IdentityPoolName: aws.String("bad!!name"), AllowUnauthenticatedIdentities: false})
+	want(err)
+	p := must(c.CreateIdentityPool(ctx, &ci.CreateIdentityPoolInput{IdentityPoolName: aws.String("ok"), AllowUnauthenticatedIdentities: false}))
+	_, err = c.SetIdentityPoolRoles(ctx, &ci.SetIdentityPoolRolesInput{IdentityPoolId: p.IdentityPoolId, Roles: map[string]string{"invalid-key": "arn:aws:iam::000000000000:role/r"}})
+	want(err)
 }
