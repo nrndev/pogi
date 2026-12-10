@@ -1055,7 +1055,10 @@ func (s *Service) batchGet(_ *http.Request, pid string, in body) (any, error) {
 	if size == 0 {
 		size = 20
 	}
-	page, next := gapi.Page(all, size, in.str("nextPageToken"))
+	page, next, err := gapi.Page(all, size, in.str("nextPageToken"))
+	if err != nil {
+		return nil, err
+	}
 	out := map[string]any{"kind": "identitytoolkit#DownloadAccountResponse"}
 	if len(page) > 0 {
 		out["users"] = page

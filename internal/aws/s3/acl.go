@@ -164,7 +164,50 @@ func validateLogging(body []byte) error {
 			kids: kids{"PartitionDateSource": {enum: []string{"EventTime", "DeliveryTime"}}}}}}}}}); err != nil {
 		return err
 	}
-	return checkGrantees(string(body), errMalformed())
+	if err := checkGrantees(string(body), errMalformed()); err != nil {
+		return err
+	}
+	if le := n.kid("LoggingEnabled"); le != nil {
+		if f := le.kid("TargetObjectKeyFormat"); f != nil && f.kid("SimplePrefix") != nil && f.kid("PartitionedPrefix") != nil {
+			return errMalformed() // the two key formats exclude each other
+		}
+		for _, g := range le.kid("TargetGrants").all("Grant") {
+			gt := g.kid("Grantee")
+			if id := gt.val("ID"); gt.kid("ID") != nil && !canonicalID.MatchString(id) {
+				return argErr("ID", id, "Invalid id")
+			}
+			if u := gt.val("URI"); gt.kid("URI") != nil && !slices.Contains([]string{allUsers, authUsers, logDeliveryURI}, u) {
+				return argErr("URI", u, "Invalid group uri")
+			}
+		}
+	}
+	return nil
+}
+
+var canonicalID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// checkLoggingTarget refuses a log target that is not a bucket here, is a directory bucket, or has bucket-owner
+// enforced ownership while the request names target grants.
+func (s *Service) checkLoggingTarget(body []byte) error {
+	n, err := parseNode(body)
+	if err != nil {
+		return nil
+	}
+	le := n.kid("LoggingEnabled")
+	if le == nil {
+		return nil
+	}
+	target := le.val("TargetBucket")
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	t := s.st.Buckets[target]
+	if t == nil || isDirectoryName(target) {
+		return core.Errorf(400, "InvalidTargetBucketForLogging", "The target bucket for logging does not exist")
+	}
+	if le.kid("TargetGrants") != nil && t.ownership() == "BucketOwnerEnforced" {
+		return core.Errorf(400, "AccessControlListNotSupported", "Target grants not allowed for bucket owner enforced buckets")
+	}
+	return nil
 }
 
 func validateObjectLock(body []byte) error {

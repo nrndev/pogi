@@ -218,7 +218,10 @@ func (s *Service) listFleetMetrics(c *core.Ctx, r *http.Request) (any, error) {
 		all = append(all, obj{"metricName": d.Name, "metricArn": d.Arn})
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"fleetMetrics": items, "nextToken": next}, nil
 }
 

@@ -68,7 +68,10 @@ func init() {
 		for _, r := range c.List("Location") {
 			items = append(items, map[string]any{"LocationArn": r.ARN, "LocationUri": r.Data["LocationUri"]})
 		}
-		page, next := s2Page(items, c.In["MaxResults"], str(c.In["NextToken"]))
+		page, next, ok := s2Page(items, c.In["MaxResults"], str(c.In["NextToken"]))
+		if !ok {
+			return nil, s2Err("InvalidRequestException", "The NextToken is not valid.")
+		}
 		out := map[string]any{"Locations": orEmpty(page)}
 		if next != "" {
 			out["NextToken"] = next
@@ -150,7 +153,10 @@ func init() {
 				items = append(items, map[string]any{"TaskExecutionArn": e.ARN, "Status": e.Data["Status"]})
 			}
 		}
-		page, next := s2Page(items, c.In["MaxResults"], str(c.In["NextToken"]))
+		page, next, ok := s2Page(items, c.In["MaxResults"], str(c.In["NextToken"]))
+		if !ok {
+			return nil, s2Err("InvalidRequestException", "The NextToken is not valid.")
+		}
 		out := map[string]any{"TaskExecutions": orEmpty(page)}
 		if next != "" {
 			out["NextToken"] = next

@@ -56,7 +56,10 @@ func init() {
 			s["EntityIdList"] = cs.Data["EntityIdList"]
 			items = append(items, s)
 		}
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxResults"], 20)
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxResults"], 20)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"ChangeSetSummaryList": page, "NextToken": next}, nil
 	})
 	Override(svc, "CancelChangeSet", func(c *Call) (map[string]any, error) {
@@ -118,7 +121,10 @@ func init() {
 			}
 			items = append(items, s)
 		}
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxResults"], 50)
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxResults"], 50)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"EntitySummaryList": page, "NextToken": next}, nil
 	})
 	// Entities and change sets are not types the engine knows, so it does not fill their tags.

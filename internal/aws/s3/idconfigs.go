@@ -96,6 +96,17 @@ func (s *Service) putFamily(f *idFamily) handler {
 			return err
 		}
 		err = s.withBucket(bucket, true, func(b *Bucket) error {
+			if _, ok := b.Config[f.key(id)]; !ok { // a bucket holds at most 1000 of a family
+				n := 0
+				for k := range b.Config {
+					if strings.HasPrefix(k, f.sub+"/") {
+						n++
+					}
+				}
+				if n >= 1000 {
+					return core.Errorf(400, "TooManyConfigurations", "You have attempted to create more configurations than the 1000 allowed.")
+				}
+			}
 			b.Config[f.key(id)] = string(body)
 			s.journalBucket(b)
 			return nil

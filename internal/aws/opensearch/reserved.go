@@ -77,11 +77,12 @@ func page[T any](r *http.Request, list []T, def int) ([]T, any, error) {
 	}
 	if t := r.URL.Query().Get("nextToken"); t != "" {
 		b, err := base64.RawURLEncoding.DecodeString(t)
-		if n, err2 := strconv.Atoi(string(b)); err != nil || err2 != nil || n < 0 || n > len(list) {
+		n, err2 := strconv.Atoi(string(b))
+		if err != nil || err2 != nil || n < 0 {
 			return nil, nil, invalid("Pagination token provided is invalid")
-		} else {
-			off = n
 		}
+		n = min(n, len(list)) // past the end: the list shrank since pogi issued the token
+		off = n
 	}
 	end := min(off+max, len(list))
 	var next any

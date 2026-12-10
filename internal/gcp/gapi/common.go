@@ -78,18 +78,36 @@ func PageSizeOK(v string) bool {
 // Bool reads a true/false query value. Google accepts any case, and the Python clients send True.
 func Bool(v string) bool { return strings.EqualFold(v, "true") }
 
+// PageOffset reads an offset page token for a list of n items. Empty is the first page; a token
+// that is not a number or is negative is refused with INVALID_ARGUMENT. A token past the end is one
+// pogi issued before the list shrank: it gives n, an empty last page.
+func PageOffset(token string, n int) (int, error) {
+	if token == "" {
+		return 0, nil
+	}
+	off, err := strconv.Atoi(token)
+	if err != nil || off < 0 {
+		return 0, Invalid("Invalid page token.")
+	}
+	return min(off, n), nil
+}
+
 // Page cuts one page from a sorted list; the token is the offset of the next page.
-func Page[T any](items []T, size int32, token string) ([]T, string) {
-	start, _ := strconv.Atoi(token)
-	start = min(max(start, 0), len(items))
+// A token Page never issued (not a number, or negative) is refused with INVALID_ARGUMENT,
+// as Google refuses a made-up page token.
+func Page[T any](items []T, size int32, token string) ([]T, string, error) {
+	start, err := PageOffset(token, len(items))
+	if err != nil {
+		return nil, "", err
+	}
 	end := len(items)
 	if size > 0 {
 		end = min(end, start+int(min(size, MaxPageSize)))
 	}
 	if end < len(items) {
-		return items[start:end], strconv.Itoa(end)
+		return items[start:end], strconv.Itoa(end), nil
 	}
-	return items[start:end], ""
+	return items[start:end], "", nil
 }
 
 // Update copies the fields an update mask names from src to dst. An empty

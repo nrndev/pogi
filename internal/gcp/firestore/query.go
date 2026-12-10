@@ -11,6 +11,7 @@ import (
 	"time"
 
 	pb "cloud.google.com/go/firestore/apiv1/firestorepb"
+	"github.com/nrndev/pogi/internal/gcp/gapi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -274,14 +275,16 @@ func sel(d *pb.Document, p *pb.StructuredQuery_Projection) *pb.Document {
 }
 
 // page cuts a listing at an offset page token.
-func page[T any](items []T, size int32, token string) ([]T, string) {
-	off, _ := strconv.Atoi(token)
-	off = max(0, min(off, len(items)))
+func page[T any](items []T, size int32, token string) ([]T, string, error) {
+	off, err := gapi.PageOffset(token, len(items))
+	if err != nil {
+		return nil, "", err
+	}
 	items = items[off:]
 	if size > 0 && int(size) < len(items) {
-		return items[:size], strconv.Itoa(off + int(size))
+		return items[:size], strconv.Itoa(off + int(size)), nil
 	}
-	return items, ""
+	return items, "", nil
 }
 
 // ---- gRPC: queries and listings ----
@@ -421,7 +424,10 @@ func (s server) ListDocuments(_ context.Context, req *pb.ListDocumentsRequest) (
 			slices.SortFunc(docs, func(a, b *pb.Document) int { return compare(refValue(a.Name), refValue(b.Name)) })
 		}
 		resp := &pb.ListDocumentsResponse{}
-		docs, resp.NextPageToken = page(docs, req.PageSize, req.PageToken)
+		docs, resp.NextPageToken, err = page(docs, req.PageSize, req.PageToken)
+		if err != nil {
+			return nil, err
+		}
 		for _, d := range docs {
 			resp.Documents = append(resp.Documents, mask(d, req.Mask))
 		}
@@ -462,7 +468,10 @@ func (s server) ListCollectionIds(_ context.Context, req *pb.ListCollectionIdsRe
 			}
 		}
 		resp := &pb.ListCollectionIdsResponse{}
-		resp.CollectionIds, resp.NextPageToken = page(slices.Sorted(maps.Keys(ids)), req.PageSize, req.PageToken)
+		resp.CollectionIds, resp.NextPageToken, err = page(slices.Sorted(maps.Keys(ids)), req.PageSize, req.PageToken)
+		if err != nil {
+			return nil, err
+		}
 		return resp, nil
 	})
 }

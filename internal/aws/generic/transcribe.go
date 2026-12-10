@@ -136,7 +136,10 @@ func init() {
 	Override(svc, "ListTranscriptionJobs", func(c *Call) (map[string]any, error) {
 		rs := c.List("TranscriptionJob")
 		slices.Reverse(rs)
-		off, _ := strconv.Atoi(str(c.In["NextToken"]))
+		off, err := tokenOffset(c, "NextToken", -1)
+		if err != nil {
+			return nil, err
+		}
 		limit := int(aiNum(c.In["MaxResults"]))
 		if limit <= 0 {
 			limit = 100

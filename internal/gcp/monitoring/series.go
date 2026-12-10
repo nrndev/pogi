@@ -271,7 +271,10 @@ func (s *Service) ListTimeSeries(_ context.Context, req *mpb.ListTimeSeriesReque
 			ts.Points = nil
 		}
 	}
-	items, next := gapi.Page(out, req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(out, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &mpb.ListTimeSeriesResponse{TimeSeries: items, NextPageToken: next}, nil
 }
 

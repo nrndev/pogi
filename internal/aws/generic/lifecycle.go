@@ -84,15 +84,30 @@ func (s *Service) byARN(account, arn string) *Resource {
 	return nil
 }
 
+// tokenOffset reads an offset page token from the request member key. Empty is 0; a token
+// that is not a number or is negative is refused, as AWS refuses a made-up token. When max is
+// not negative, a token past it gives max: pogi issued it before the list shrank.
+func tokenOffset(c *Call, key string, max int) (int, error) {
+	tok := str(c.In[key])
+	if tok == "" {
+		return 0, nil
+	}
+	off, err := strconv.Atoi(tok)
+	if err != nil || off < 0 {
+		return 0, c.Invalid("Invalid %s: %s", key, tok)
+	}
+	if max >= 0 {
+		off = min(off, max)
+	}
+	return off, nil
+}
+
 // pageOf cuts a list by the request's limit and token members; the token is an
 // offset. A token that is not one is refused, as AWS refuses a made-up marker.
 func pageOf(c *Call, all []any, tokenKey, limitKey string) ([]any, string, error) {
-	off := 0
-	if tok := str(c.In[tokenKey]); tok != "" {
-		var err error
-		if off, err = strconv.Atoi(tok); err != nil || off < 0 {
-			return nil, "", c.Invalid("Invalid %s: %s", tokenKey, tok)
-		}
+	off, err := tokenOffset(c, tokenKey, len(all))
+	if err != nil {
+		return nil, "", err
 	}
 	off = min(off, len(all))
 	limit, _ := strconv.Atoi(str(c.In[limitKey]))

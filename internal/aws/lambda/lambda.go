@@ -1518,7 +1518,7 @@ func (s *Service) listEventInvokes(w http.ResponseWriter, r *http.Request, c *co
 	if m := r.URL.Query().Get("Marker"); m != "" {
 		i := slices.Index(qs, m)
 		if i < 0 {
-			return invalid("The provided marker is invalid.")
+			return invalid("Invalid marker value from user.")
 		}
 		qs = qs[i:]
 	}
@@ -1773,7 +1773,13 @@ func (s *Service) listLayerVersions(w http.ResponseWriter, r *http.Request, c *c
 	if maxItems <= 0 {
 		maxItems = 50
 	}
-	marker, _ := strconv.Atoi(q.Get("Marker")) // the version to start from, newest first
+	marker := 0 // the version to start from, newest first
+	if m := q.Get("Marker"); m != "" {
+		var err error
+		if marker, err = strconv.Atoi(m); err != nil || marker <= 0 {
+			return invalid("Invalid marker value from user.")
+		}
+	}
 	out := map[string]any{}
 	if l := s.st.Layers[key(c.Account, c.Region, r.PathValue("layer"))]; l != nil {
 		for n := l.Next - 1; n > 0; n-- {

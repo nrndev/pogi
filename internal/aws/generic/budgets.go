@@ -65,7 +65,10 @@ func init() {
 				items = append(items, budgetView(c, r))
 			}
 		}
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxResults"], 100)
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"Budgets": page, "NextToken": next}, nil
 	})
 	Override("budgets", "UpdateBudget", func(c *Call) (map[string]any, error) {
@@ -140,7 +143,10 @@ func init() {
 		for _, n := range asList(r.Data["Notifications"]) {
 			items = append(items, costCmap(n)["Notification"])
 		}
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxResults"], 100)
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"Notifications": page, "NextToken": next}, nil
 	})
 	Override("budgets", "DescribeBudgetNotificationsForAccount", func(c *Call) (map[string]any, error) {
@@ -155,7 +161,10 @@ func init() {
 			}
 			items = append(items, map[string]any{"BudgetName": r.IDs["BudgetName"], "Notifications": ns})
 		}
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxResults"], 100)
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"BudgetNotificationsForAccount": page, "NextToken": next}, nil
 	})
 	Override("budgets", "CreateSubscriber", func(c *Call) (map[string]any, error) {
@@ -220,7 +229,10 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		page, next := costPageOf(asList(costCmap(asList(r.Data["Notifications"])[i])["Subscribers"]), c.In["NextToken"], c.In["MaxResults"], 100)
+		page, next, err := costPageOf(c, asList(costCmap(asList(r.Data["Notifications"])[i])["Subscribers"]), c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"Subscribers": page, "NextToken": next}, nil
 	})
 
@@ -269,22 +281,25 @@ func init() {
 		c.Svc.Delete(c.Account, c.Region, "BudgetAction", r.Key)
 		return map[string]any{"AccountId": r.IDs["AccountId"], "BudgetName": r.IDs["BudgetName"], "Action": costActionView(r)}, nil
 	})
-	actions := func(c *Call) map[string]any {
+	actions := func(c *Call) (map[string]any, error) {
 		var items []any
 		for _, r := range c.List("BudgetAction") {
 			if r.IDs["AccountId"] == str(c.In["AccountId"]) && (str(c.In["BudgetName"]) == "" || r.IDs["BudgetName"] == str(c.In["BudgetName"])) {
 				items = append(items, costActionView(r))
 			}
 		}
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxResults"], 100)
-		return map[string]any{"Actions": page, "NextToken": next}
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"Actions": page, "NextToken": next}, nil
 	}
-	Override("budgets", "DescribeBudgetActionsForAccount", func(c *Call) (map[string]any, error) { return actions(c), nil })
+	Override("budgets", "DescribeBudgetActionsForAccount", func(c *Call) (map[string]any, error) { return actions(c) })
 	Override("budgets", "DescribeBudgetActionsForBudget", func(c *Call) (map[string]any, error) {
 		if c.Get("Budget", str(c.In["AccountId"]), str(c.In["BudgetName"])) == nil {
 			return nil, c.NotFound("%s", costNoBudget(c))
 		}
-		return actions(c), nil
+		return actions(c)
 	})
 	// Executing an action records the result (pogi applies no IAM policy, SCP or SSM document).
 	Override("budgets", "ExecuteBudgetAction", func(c *Call) (map[string]any, error) {
@@ -316,7 +331,10 @@ func init() {
 			delete(hm, "Message")
 			items = append(items, hm)
 		}
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxResults"], 100)
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"ActionHistories": page, "NextToken": next}, nil
 	})
 
@@ -355,7 +373,10 @@ func init() {
 			rows = append(rows, map[string]any{"TimePeriod": map[string]any{"Start": ps.Format(time.RFC3339), "End": pe.Format(time.RFC3339)},
 				"BudgetedAmount": costAmount(limit, budgetUnit(b)), "ActualAmount": costAmount(costSumCost(in, str(b["BudgetType"]) == "USAGE"), budgetUnit(b))})
 		}
-		page, next := costPageOf(rows, c.In["NextToken"], c.In["MaxResults"], 100)
+		page, next, err := costPageOf(c, rows, c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"BudgetPerformanceHistory": map[string]any{"BudgetName": b["BudgetName"], "BudgetType": b["BudgetType"], "TimeUnit": b["TimeUnit"],
 			"CostFilters": b["CostFilters"], "CostTypes": b["CostTypes"], "BudgetedAndActualAmountsList": page}, "NextToken": next}, nil
 	})

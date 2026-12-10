@@ -294,16 +294,22 @@ func jsonObj(v any) obj {
 
 // page returns up to limit items (default 100, at most 1000) from the
 // offset in token, and the token of the next page.
-func page[T any](items []T, token string, limit int) ([]T, string) {
-	i, _ := strconv.Atoi(token)
-	i = min(max(i, 0), len(items))
+func page[T any](items []T, token string, limit int) ([]T, string, error) {
+	i, err := strconv.Atoi(token)
+	if token == "" {
+		i, err = 0, nil
+	}
+	if err != nil || i < 0 {
+		return nil, "", invalid("Invalid pagination token.")
+	}
+	i = min(i, len(items)) // past the end: the list shrank since pogi issued the token
 	if limit <= 0 {
 		limit = 100
 	}
 	if j := i + min(limit, 1000); j < len(items) {
-		return items[i:j], strconv.Itoa(j)
+		return items[i:j], strconv.Itoa(j), nil
 	}
-	return items[i:], ""
+	return items[i:], "", nil
 }
 
 // listOut is a list response with its next token when there is one.
@@ -412,7 +418,10 @@ func (s *Service) lister(kind, out string) core.Handler {
 		for i, o := range all {
 			all[i] = shaped(c, kind, o)
 		}
-		items, next := page(all, in.NextToken, in.MaxResults)
+		items, next, err := page(all, in.NextToken, in.MaxResults)
+		if err != nil {
+			return nil, err
+		}
 		return listOut(out, items, next), nil
 	})
 }
@@ -584,7 +593,10 @@ func (s *Service) getTables(c *core.Ctx, in *tableInput) (any, error) {
 		}
 	}
 	s.mu.Unlock()
-	items, next := page(out, in.NextToken, in.MaxResults)
+	items, next, err := page(out, in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("TableList", items, next), nil
 }
 
@@ -647,7 +659,10 @@ func (s *Service) getTableVersions(c *core.Ctx, in *tableInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	items, next := page(out, in.NextToken, in.MaxResults)
+	items, next, err := page(out, in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("TableVersions", items, next), nil
 }
 
@@ -795,7 +810,10 @@ func (s *Service) getPartitions(c *core.Ctx, in *partInput) (any, error) {
 		}
 	}
 	s.mu.Unlock()
-	items, next := page(out, in.NextToken, in.MaxResults)
+	items, next, err := page(out, in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("Partitions", items, next), nil
 }
 
@@ -1011,7 +1029,10 @@ func (s *Service) getJobRuns(c *core.Ctx, in *struct {
 	}
 	runs := s.all(c, "JobRun", in.JobName+"/")
 	slices.SortStableFunc(runs, func(a, b obj) int { return cmp.Compare(unix(b["StartedOn"]), unix(a["StartedOn"])) })
-	items, next := page(runs, in.NextToken, in.MaxResults)
+	items, next, err := page(runs, in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("JobRuns", items, next), nil
 }
 
@@ -1146,7 +1167,10 @@ func (s *Service) getFunctions(c *core.Ctx, in *fnInput) (any, error) {
 			out = append(out, f)
 		}
 	}
-	items, next := page(out, in.NextToken, in.MaxResults)
+	items, next, err := page(out, in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("UserDefinedFunctions", items, next), nil
 }
 

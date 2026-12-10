@@ -340,7 +340,10 @@ func init() {
 			items = append(items, map[string]any{"PlatformName": b.Platform, "BranchName": b.Name, "LifecycleState": b.State,
 				"BranchOrder": o, "SupportedTierList": ebTiers(b.Tiers)})
 		}
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxRecords"], 1000)
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxRecords"], 1000)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"PlatformBranchSummaryList": orEmpty(page), "NextToken": next}, nil
 	})
 	Override("elasticbeanstalk", "ListPlatformVersions", func(c *Call) (map[string]any, error) {
@@ -352,7 +355,10 @@ func init() {
 		for _, p := range rows {
 			items = append(items, p.summary(c.Region))
 		}
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxRecords"], 1000)
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxRecords"], 1000)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"PlatformSummaryList": orEmpty(page), "NextToken": next}, nil
 	})
 	Override("elasticbeanstalk", "DescribePlatformVersion", func(c *Call) (map[string]any, error) {
