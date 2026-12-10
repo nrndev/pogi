@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"net"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ type Domain struct {
 	EndpointConfiguration            *EndpointConfiguration `json:"endpointConfiguration,omitempty"`
 	DomainNameStatus                 string                 `json:"domainNameStatus,omitempty"`
 	SecurityPolicy                   string                 `json:"securityPolicy,omitempty"`
+	EndpointAccessMode               string                 `json:"endpointAccessMode,omitempty"`
 	MutualTlsAuthentication          any                    `json:"mutualTlsAuthentication,omitempty"`
 	OwnershipVerificationCertificate string                 `json:"ownershipVerificationCertificateArn,omitempty"`
 	Tags                             map[string]string      `json:"tags,omitempty"`
@@ -47,7 +49,8 @@ type domain struct {
 	Domain
 	Account  string                      `json:"account"`
 	Region   string                      `json:"region"`
-	Mappings map[string]*BasePathMapping `json:"mappings"` // by base path
+	Mappings map[string]*BasePathMapping `json:"mappings"`         // by base path
+	Mapped   bool                        `json:"mapped,omitempty"` // has had a base path mapping (see GetBasePathMappings)
 }
 
 // HTTPDomain is a v2 custom domain name (HTTP and WebSocket APIs).
@@ -121,7 +124,21 @@ func (s *Service) domainRoutes() {
 			return 0, nil, badRequest("Domain name is required")
 		}
 		if s.domainTaken(in.DomainName) {
-			return 0, nil, conflict("Domain name already exists")
+			return 0, nil, badRequest("The domain name you provided already exists.")
+		}
+		for _, arn := range []string{in.CertificateArn, in.RegionalCertificateArn, in.OwnershipVerificationCertificate} {
+			if arn != "" && !strings.HasPrefix(arn, "arn:") {
+				return 0, nil, badRequest("Invalid ARN specified in the request")
+			}
+		}
+		if !validDomainPolicy(in.SecurityPolicy) {
+			return 0, nil, badRequest("Invalid security policy specified")
+		}
+		if in.EndpointAccessMode != "" && !strings.HasPrefix(in.SecurityPolicy, "SecurityPolicy_") {
+			return 0, nil, badRequest("Endpoint access mode is not supported for this security policy")
+		}
+		if t := in.EndpointConfiguration; (t == nil || len(t.Types) == 0 || slices.Contains(t.Types, "EDGE")) && in.CertificateArn == "" && in.CertificateName == "" {
+			return 0, nil, badRequest("A certificate was not provided for the endpoint type EDGE.")
 		}
 		if t := in.EndpointConfiguration; t != nil && slices.Contains(t.Types, "REGIONAL") && in.RegionalCertificateArn == "" && in.RegionalCertificateName == "" {
 			return 0, nil, badRequest("A certificate was not provided for the endpoint type REGIONAL.")
@@ -166,7 +183,18 @@ func (s *Service) domainRoutes() {
 		if err != nil {
 			return 0, nil, err
 		}
-		return 200, &dom.Domain, patch(r, &dom.Domain)
+		before := dom.Domain
+		err = patch(r, &dom.Domain)
+		if err == nil && dom.DomainName != before.DomainName {
+			err = badRequest("/domainName Invalid request input")
+		}
+		if err == nil && !validDomainPolicy(dom.SecurityPolicy) {
+			err = badRequest("Invalid security policy specified")
+		}
+		if err != nil {
+			dom.Domain = before
+		}
+		return 200, &dom.Domain, err
 	})
 	s.route("DELETE "+d, "DeleteDomainName", func(r *http.Request, c *core.Ctx) (int, any, error) {
 		dom, err := s.domain(r, c)
@@ -194,6 +222,7 @@ func (s *Service) domainRoutes() {
 			return 0, nil, err
 		}
 		dom.Mappings[bm.BasePath] = bm
+		dom.Mapped = true
 		return http.StatusCreated, bm, nil
 	})
 	s.route("GET "+m, "GetBasePathMappings", func(r *http.Request, c *core.Ctx) (int, any, error) {
@@ -201,20 +230,26 @@ func (s *Service) domainRoutes() {
 		if err != nil {
 			return 0, nil, err
 		}
-		return 200, items(dom.Mappings, "item"), nil
+		if len(dom.Mappings) == 0 && !dom.Mapped {
+			return 200, map[string]any{}, nil // AWS leaves item out for a domain that never had a mapping...
+		}
+		return 200, items(dom.Mappings, "item"), nil // ...but sends an empty list once all of them were deleted
 	})
 	mapping := func(r *http.Request, c *core.Ctx) (*domain, *BasePathMapping, error) {
 		dom, err := s.domain(r, c)
 		if err != nil {
 			return nil, nil, err
 		}
-		bm, err := find(dom.Mappings, r.PathValue("base"), "base path mapping")
+		bm, err := find(dom.Mappings, cmp.Or(r.PathValue("base"), none), "base path mapping")
 		return dom, bm, err
 	}
-	s.route("GET "+m+"/{base}", "GetBasePathMapping", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		_, bm, err := mapping(r, c)
-		return 200, bm, err
-	})
+	// the empty base path is the URL ".../basepathmappings/" with nothing after the slash
+	for _, base := range []string{"/{base}", "/{$}"} {
+		s.route("GET "+m+base, "GetBasePathMapping", func(r *http.Request, c *core.Ctx) (int, any, error) {
+			_, bm, err := mapping(r, c)
+			return 200, bm, err
+		})
+	}
 	s.route("PATCH "+m+"/{base}", "UpdateBasePathMapping", func(r *http.Request, c *core.Ctx) (int, any, error) {
 		dom, bm, err := mapping(r, c)
 		if err != nil {
@@ -234,18 +269,30 @@ func (s *Service) domainRoutes() {
 		dom.Mappings[upd.BasePath] = upd
 		return 200, upd, nil
 	})
-	s.route("DELETE "+m+"/{base}", "DeleteBasePathMapping", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		dom, bm, err := mapping(r, c)
-		if err != nil {
-			return 0, nil, err
-		}
-		delete(dom.Mappings, bm.BasePath)
-		return http.StatusAccepted, nil, nil
-	})
+	for _, base := range []string{"/{base}", "/{$}"} {
+		s.route("DELETE "+m+base, "DeleteBasePathMapping", func(r *http.Request, c *core.Ctx) (int, any, error) {
+			dom, bm, err := mapping(r, c)
+			if err != nil {
+				return 0, nil, err
+			}
+			delete(dom.Mappings, bm.BasePath)
+			return http.StatusAccepted, nil, nil
+		})
+	}
 }
+
+// validDomainPolicy accepts a domain name's security policy: empty (the default), TLS_1_0, TLS_1_2 or a SecurityPolicy_ one.
+func validDomainPolicy(p string) bool {
+	return p == "" || p == "TLS_1_0" || p == "TLS_1_2" || strings.HasPrefix(p, "SecurityPolicy_")
+}
+
+var basePathChars = regexp.MustCompile(`^[a-zA-Z0-9$\-_.+!*'(),]*$`)
 
 // checkMapping validates a mapping; self is the base path it is moving from.
 func (s *Service) checkMapping(dom *domain, bm *BasePathMapping, self string) error {
+	if !basePathChars.MatchString(bm.BasePath) {
+		return badRequest("A base path may contain only letters, numbers and one of $-_.+!*'(),")
+	}
 	if bm.BasePath != self && dom.Mappings[bm.BasePath] != nil {
 		return conflict("Base path already exists for this domain name")
 	}
@@ -254,7 +301,7 @@ func (s *Service) checkMapping(dom *domain, bm *BasePathMapping, self string) er
 	case a == nil || a.Account != dom.Account || a.Region != dom.Region:
 		return badRequest("Invalid REST API identifier specified")
 	case bm.Stage != "" && a.Stages[bm.Stage] == nil:
-		return notFound("Invalid stage identifier specified")
+		return badRequest("Invalid stage identifier specified")
 	}
 	return nil
 }

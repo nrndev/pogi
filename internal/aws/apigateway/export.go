@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,6 +74,13 @@ func (s *Service) exportRoutes() {
 		if err != nil {
 			return 0, nil, err
 		}
+		if strings.Contains(r.Header.Get("Accept"), "yaml") {
+			if b, err = jsonToYAML(b); err != nil {
+				return 0, nil, err
+			}
+			hdr["Content-Type"] = "application/yaml"
+			delete(hdr, "Content-Disposition")
+		}
 		return 200, &rawOut{header: hdr, body: b}, nil
 	}))
 }
@@ -101,4 +110,90 @@ func (d orderedDoc) MarshalJSON() ([]byte, error) {
 	}
 	sb.WriteByte('}')
 	return []byte(sb.String()), nil
+}
+
+// jsonToYAML writes a JSON document as Jackson's YAML does: every string quoted, list items level with their key,
+// {} and [] for empty ones. Keys keep the order of the JSON.
+func jsonToYAML(in []byte) ([]byte, error) {
+	dec := json.NewDecoder(strings.NewReader(string(in)))
+	dec.UseNumber()
+	root, err := yamlNode(dec)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	root.write(&b, 0)
+	return []byte(b.String()), nil
+}
+
+type yamlVal struct {
+	scalar string
+	keys   []string // set for an object
+	vals   []*yamlVal
+	list   bool
+}
+
+func yamlNode(dec *json.Decoder) (*yamlVal, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		out, _ := json.Marshal(tok)
+		return &yamlVal{scalar: string(out)}, nil
+	}
+	n := &yamlVal{list: d == '[', keys: []string{}}
+	for dec.More() {
+		if !n.list {
+			k, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			n.keys = append(n.keys, k.(string))
+		}
+		v, err := yamlNode(dec)
+		if err != nil {
+			return nil, err
+		}
+		n.vals = append(n.vals, v)
+	}
+	_, err = dec.Token()
+	return n, err
+}
+
+var plainKey = regexp.MustCompile(`^[A-Za-z/_.\-][^:#{}\[\],&*!|>'"%@` + "`" + `]*$`)
+
+func (n *yamlVal) write(b *strings.Builder, indent int) {
+	pad := strings.Repeat(" ", indent)
+	for i, v := range n.vals {
+		lead := pad
+		if n.list {
+			lead = pad + "- "
+		} else {
+			k := n.keys[i]
+			if !plainKey.MatchString(k) {
+				k = strconv.Quote(k)
+			}
+			lead += k + ":"
+		}
+		switch {
+		case v.keys == nil && !v.list:
+			b.WriteString(lead + " " + v.scalar + "\n")
+		case len(v.vals) == 0 && v.list:
+			b.WriteString(lead + " []\n")
+		case len(v.vals) == 0:
+			b.WriteString(lead + " {}\n")
+		case n.list: // the item's first line follows the dash
+			var sub strings.Builder
+			v.write(&sub, indent+2)
+			b.WriteString(pad + "- " + strings.TrimPrefix(sub.String(), pad+"  "))
+		case v.list:
+			b.WriteString(lead + "\n")
+			v.write(b, indent)
+		default:
+			b.WriteString(lead + "\n")
+			v.write(b, indent+2)
+		}
+	}
 }

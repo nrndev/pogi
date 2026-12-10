@@ -76,7 +76,7 @@ func newObject(h http.Header, key string, data []byte) *Object {
 			o.Meta[strings.ToLower(m)] = strings.Join(v, ",")
 		}
 	}
-	o.Grants = grantsOf(h)
+	o.Grants, o.ACL = headerACL(h)
 	if t := h.Get("X-Amz-Tagging"); t != "" {
 		vals, _ := url.ParseQuery(t)
 		o.Tags = map[string]string{}
@@ -108,6 +108,9 @@ func errPrecondition(cond string) error {
 
 // writePrecondition implements conditional writes (If-None-Match: *, If-Match).
 func writePrecondition(h http.Header, key string, cur *Object) error {
+	if inm := h.Get("If-None-Match"); inm != "" && inm != "*" {
+		return withExtra(core.Errorf(501, "NotImplemented", "A header you provided implies functionality that is not implemented"), "Header", "If-None-Match")
+	}
 	if h.Get("If-None-Match") == "*" && cur != nil {
 		return errPrecondition("If-None-Match")
 	}
@@ -162,6 +165,21 @@ func (s *Service) putObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 		if b.Versioning != "Enabled" && lockedBy(b.version(key, "null"), time.Now(), false) != "" { // the write would replace a locked version
 			return errLocked()
 		}
+		if wo := r.Header.Get("x-amz-write-offset-bytes"); wo != "" && isDirectoryName(bucket) {
+			// append: the offset must be the size of the object now (0 when there is none)
+			cur, size := b.latest(key), 0
+			if cur != nil {
+				size = len(cur.Data)
+			}
+			if n, err := strconv.Atoi(wo); err != nil || n != size {
+				return core.Errorf(400, "InvalidWriteOffset", "The write offset value that you specified does not match the current object size.")
+			}
+			if cur != nil {
+				o.Data = append(slices.Clone(cur.Data), o.Data...)
+				o.ETag = etag(o.Data)
+				o.ChecksumAlgo, o.Checksum = "CRC64NVME", checksum("CRC64NVME", o.Data)
+			}
+		}
 		b.put(o)
 		s.journal(b, key)
 		versioned = b.Versioning != ""
@@ -196,6 +214,7 @@ func lookup(w http.ResponseWriter, b *Bucket, key, versionID string) (*Object, e
 		}
 		if o.DeleteMarker {
 			w.Header().Set("x-amz-delete-marker", "true")
+			w.Header().Set("Allow", "DELETE")
 			w.Header().Set("x-amz-version-id", versionID)
 			w.Header().Set("Last-Modified", o.Modified.Format(http.TimeFormat))
 			return nil, core.Errorf(405, "MethodNotAllowed", "The specified method is not allowed against this resource.")
@@ -231,6 +250,9 @@ func (s *Service) getObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	if v := r.Header.Get(sseHeader); v != "" {
 		return argErr("x-amz-server-side-encryption", v, "x-amz-server-side-encryption header is not supported for this operation.")
 	}
+	if q.Get("partNumber") != "" && r.Header.Get("Range") != "" {
+		return invalidReq("Cannot specify both Range header and partNumber query parameter")
+	}
 	version, err := versionParam(q)
 	if err != nil {
 		return err
@@ -244,6 +266,12 @@ func (s *Service) getObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 			return err
 		}
 		o, versioned = *p, b.Versioning != ""
+		if r.Header.Get(sseCustomerAlg) != "" && p.Headers[sseCustomerAlg] == "" {
+			// S3 checks the range first: a range past the end is 416, even with encryption headers that don't fit
+			if _, _, use, ok := getRange(r.Header.Get("Range"), len(p.Data)); !use || ok {
+				return invalidReq("The encryption parameters are not applicable to this object.")
+			}
+		}
 		if b.latest(key) == p {
 			expiration = b.expirationHeader(p)
 		}
@@ -268,12 +296,28 @@ func (s *Service) getObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	}
 
 	data, status := o.Data, http.StatusOK
+	checksumPart := ""
 	if pn := q.Get("partNumber"); pn != "" {
-		if pn != "1" {
-			return core.Errorf(416, "InvalidPartNumber", "The requested partnumber is not satisfiable")
+		n, err := strconv.Atoi(pn)
+		count := max(o.Parts, 1)
+		if err != nil || n < 1 || n > count {
+			return withExtra(core.Errorf(416, "InvalidPartNumber", "The requested partnumber is not satisfiable"), "PartNumberRequested", pn, "ActualPartCount", strconv.Itoa(count))
 		}
-		h.Set("x-amz-mp-parts-count", "1")
-		if len(data) > 0 { // a part of a one-part object is the whole object, as a 206
+		if o.Parts > 0 && len(o.PartList) == o.Parts { // a part of a multipart object
+			start := 0
+			for _, p := range o.PartList[:n-1] {
+				start += p.Size
+			}
+			size := o.PartList[n-1].Size
+			if o.ChecksumType == "COMPOSITE" {
+				checksumPart = o.PartList[n-1].Checksum
+			}
+			h.Set("x-amz-mp-parts-count", strconv.Itoa(o.Parts))
+			if size > 0 {
+				h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+size-1, len(data)))
+			}
+			data, status = data[start:start+size], http.StatusPartialContent
+		} else if len(data) > 0 { // a part of a one-part object is the whole object, as a 206
 			h.Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
 			status = http.StatusPartialContent
 		}
@@ -311,7 +355,9 @@ func (s *Service) getObject(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	if o.StorageClass != "" {
 		h.Set("x-amz-storage-class", o.StorageClass)
 	}
-	if strings.EqualFold(r.Header.Get("x-amz-checksum-mode"), "ENABLED") && o.Checksum != "" && status == http.StatusOK { // only when asked, for GET and HEAD alike
+	if strings.EqualFold(r.Header.Get("x-amz-checksum-mode"), "ENABLED") && checksumPart != "" {
+		h.Set("x-amz-checksum-"+strings.ToLower(o.ChecksumAlgo), checksumPart) // the part's own checksum
+	} else if strings.EqualFold(r.Header.Get("x-amz-checksum-mode"), "ENABLED") && o.Checksum != "" && status == http.StatusOK { // only when asked, for GET and HEAD alike
 		h.Set("x-amz-checksum-"+strings.ToLower(o.ChecksumAlgo), o.Checksum)
 		h.Set("x-amz-checksum-type", o.ChecksumType)
 	}
@@ -427,12 +473,24 @@ func (s *Service) deleteObject(w http.ResponseWriter, r *http.Request, c *core.C
 	var res removed
 	var ev []pending
 	for _, h := range []string{"x-amz-if-match-last-modified-time", "x-amz-if-match-size"} {
-		if r.Header.Get(h) != "" {
+		if r.Header.Get(h) != "" && !isDirectoryName(bucket) { // only a directory bucket takes them
 			return withExtra(core.Errorf(501, "NotImplemented", "A header you provided implies functionality that is not implemented"), "Header", h)
 		}
 	}
 	err := s.withBucket(bucket, true, func(b *Bucket) error {
 		version := r.URL.Query().Get("versionId")
+		if lm, sz := r.Header.Get("x-amz-if-match-last-modified-time"), r.Header.Get("x-amz-if-match-size"); lm != "" || sz != "" {
+			cur := b.latest(key)
+			if cur == nil || cur.DeleteMarker {
+				return errNoKey(key)
+			}
+			if t, err := http.ParseTime(lm); lm != "" && (err != nil || !t.Equal(cur.Modified.Truncate(time.Second))) {
+				return errPrecondition("x-amz-if-match-last-modified-time")
+			}
+			if n, err := strconv.Atoi(sz); sz != "" && (err != nil || n != len(cur.Data)) {
+				return errPrecondition("x-amz-if-match-size")
+			}
+		}
 		if im := r.Header.Get("If-Match"); im != "" {
 			cur := b.latest(key)
 			if version != "" {
@@ -582,6 +640,9 @@ func (s *Service) source(w http.ResponseWriter, r *http.Request) (Object, string
 	if sv != "" && sv != "null" && !versionIDShape.MatchString(sv) {
 		return Object{}, "", invalidReq("Invalid Request")
 	}
+	if err := s.checkOwnerHeader(r.Header.Get("x-amz-source-expected-bucket-owner"), sb); err != nil {
+		return Object{}, "", err
+	}
 	var o Object
 	versioned := false
 	err = s.withBucket(sb, false, func(b *Bucket) error {
@@ -723,6 +784,8 @@ type checksums struct {
 	ChecksumCRC64NVME string `xml:"ChecksumCRC64NVME,omitempty"`
 	ChecksumSHA1      string `xml:"ChecksumSHA1,omitempty"`
 	ChecksumSHA256    string `xml:"ChecksumSHA256,omitempty"`
+	ChecksumSHA512    string `xml:"ChecksumSHA512,omitempty"`
+	ChecksumMD5       string `xml:"ChecksumMD5,omitempty"`
 	ChecksumType      string `xml:"ChecksumType,omitempty"`
 }
 
@@ -739,6 +802,10 @@ func checksumsOf(algo, value, typ string) checksums {
 		c.ChecksumSHA1 = value
 	case "SHA256":
 		c.ChecksumSHA256 = value
+	case "SHA512":
+		c.ChecksumSHA512 = value
+	case "MD5":
+		c.ChecksumMD5 = value
 	default:
 		return c
 	}
@@ -843,6 +910,7 @@ var grantHeaders = map[string]string{"X-Amz-Grant-Read": "READ", "X-Amz-Grant-Re
 
 // cannedGrants are the extra grants of a canned ACL (the owner's full control is always listed).
 var cannedGrants = map[string]map[string]string{
+	"log-delivery-write": {"WRITE": `uri="` + logDeliveryURI + `"`, "READ_ACP": `uri="` + logDeliveryURI + `"`},
 	"public-read":        {"READ": `uri="http://acs.amazonaws.com/groups/global/AllUsers"`},
 	"public-read-write":  {"READ": `uri="http://acs.amazonaws.com/groups/global/AllUsers"`, "WRITE": `uri="http://acs.amazonaws.com/groups/global/AllUsers"`},
 	"authenticated-read": {"READ": `uri="http://acs.amazonaws.com/groups/global/AuthenticatedUsers"`},
@@ -874,7 +942,14 @@ func (s *Service) putObjectAcl(w http.ResponseWriter, r *http.Request, c *core.C
 	if err != nil {
 		return err
 	}
+	grants, explicit, err := aclRequest(r.Header, string(body))
+	if err != nil {
+		return err
+	}
 	return s.withBucket(bucket, true, func(b *Bucket) error {
+		if isDirectoryName(bucket) {
+			return core.Errorf(501, "NotSupported", "This bucket does not support ACLs")
+		}
 		if err := checkACLRequest(c, b, r.Header, string(body), "PutObjectAcl", "arn:aws:s3:::"+bucket+"/"+key, true); err != nil {
 			return err
 		}
@@ -882,7 +957,7 @@ func (s *Service) putObjectAcl(w http.ResponseWriter, r *http.Request, c *core.C
 		if err != nil {
 			return err
 		}
-		o.Grants = grantsOf(r.Header)
+		o.Grants, o.ACL = grants, explicit
 		s.journal(b, key)
 		if b.Versioning != "" {
 			w.Header().Set("x-amz-version-id", o.VersionID)
@@ -924,12 +999,14 @@ func grantsXML(grants map[string]string) string {
 func (s *Service) getACL(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
 	acct := c.Account
 	var grants map[string]string
+	var explicit []ACLGrant
 	err := s.withBucket(bucket, false, func(b *Bucket) error {
 		acct = b.Account
+		grants, explicit = b.Grants, b.ACL
 		if key != "" {
 			o, err := lookup(w, b, key, r.URL.Query().Get("versionId"))
 			if err == nil {
-				grants = o.Grants
+				grants, explicit = o.Grants, o.ACL
 				if b.Versioning != "" {
 					w.Header().Set("x-amz-version-id", o.VersionID)
 				}
@@ -941,10 +1018,8 @@ func (s *Service) getACL(w http.ResponseWriter, r *http.Request, c *core.Ctx, bu
 	if err != nil {
 		return err
 	}
-	id := ownerID(acct)
 	w.Header().Set("Content-Type", "application/xml")
-	fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
-<AccessControlPolicy xmlns="%s"><Owner><ID>%s</ID><DisplayName>pogi</DisplayName></Owner><AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><ID>%s</ID><DisplayName>pogi</DisplayName></Grantee><Permission>FULL_CONTROL</Permission></Grant>%s</AccessControlList></AccessControlPolicy>`, xmlns, id, id, grantsXML(grants))
+	fmt.Fprint(w, aclXML(ownerID(acct), grants, explicit))
 	return nil
 }
 
@@ -986,7 +1061,32 @@ func (s *Service) getObjectAttributes(w http.ResponseWriter, r *http.Request, c 
 		fmt.Fprintf(&b, "<Checksum><Checksum%s>%s</Checksum%s><ChecksumType>%s</ChecksumType></Checksum>", o.ChecksumAlgo, o.Checksum, o.ChecksumAlgo, o.ChecksumType)
 	}
 	if strings.Contains(want, "objectparts") && o.Parts > 0 {
-		fmt.Fprintf(&b, "<ObjectParts><PartsCount>%d</PartsCount></ObjectParts>", o.Parts)
+		maxParts, marker := 1000, 0
+		if n, err := strconv.Atoi(r.Header.Get("x-amz-max-parts")); err == nil && n > 0 {
+			maxParts = min(n, 1000)
+		}
+		marker, _ = strconv.Atoi(r.Header.Get("x-amz-part-number-marker"))
+		fmt.Fprintf(&b, "<ObjectParts><PartsCount>%d</PartsCount><PartNumberMarker>%d</PartNumberMarker>", o.Parts, marker)
+		var page []PartRec
+		for _, p := range o.PartList {
+			if p.Checksum != "" && p.Number > marker && len(page) < maxParts {
+				page = append(page, p)
+			}
+		}
+		next, trunc := 0, false
+		if len(page) > 0 {
+			next = page[len(page)-1].Number
+			trunc = next < o.PartList[len(o.PartList)-1].Number
+		}
+		fmt.Fprintf(&b, "<NextPartNumberMarker>%d</NextPartNumberMarker><MaxParts>%d</MaxParts><IsTruncated>%t</IsTruncated>", next, maxParts, trunc)
+		for _, p := range page {
+			fmt.Fprintf(&b, "<Part><PartNumber>%d</PartNumber><Size>%d</Size>", p.Number, p.Size)
+			if p.Checksum != "" && o.ChecksumAlgo != "" {
+				fmt.Fprintf(&b, "<Checksum%s>%s</Checksum%s>", o.ChecksumAlgo, p.Checksum, o.ChecksumAlgo)
+			}
+			b.WriteString("</Part>")
+		}
+		b.WriteString("</ObjectParts>")
 	}
 	if strings.Contains(want, "storageclass") {
 		b.WriteString("<StorageClass>" + storageClass(o.StorageClass) + "</StorageClass>")
@@ -1481,12 +1581,18 @@ func (s *Service) createUpload(w http.ResponseWriter, r *http.Request, c *core.C
 		algo = ""
 	}
 	typ := strings.ToUpper(r.Header.Get("x-amz-checksum-type"))
+	if typ == "FULL_OBJECT" && algo == "MD5" {
+		return invalidReq("The FULL_OBJECT checksum type cannot be used with the %s checksum algorithm.", strings.ToLower(algo))
+	}
 	if algo != "" && typ == "" {
 		typ = map[bool]string{true: "FULL_OBJECT", false: "COMPOSITE"}[algo == "CRC64NVME"]
 	}
 	o.ChecksumAlgo, o.ChecksumType = algo, typ
 	u := &Upload{ID: core.RandString(64, core.AlphaNum), Key: key, Initiated: time.Now().UTC(), Proto: *o, Parts: map[int]*Part{}}
 	err := s.withBucket(bucket, true, func(b *Bucket) error {
+		if err := b.checkLockHeaders(r.Header); err != nil {
+			return err
+		}
 		b.defaultEncryption(&u.Proto)
 		if b.Uploads == nil {
 			b.Uploads = map[string]*Upload{}
@@ -1621,6 +1727,9 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 		return core.Errorf(400, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
 	}
 	if len(req.Parts) == 0 {
+		if !empty { // a document with no Part is not valid XML for S3
+			return core.Errorf(400, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema")
+		}
 		return core.Errorf(400, "InvalidRequest", "You must specify at least one part")
 	}
 	id := r.URL.Query().Get("uploadId")
@@ -1633,13 +1742,18 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 			return errNoUpload(id)
 		}
 		var data, md5s, sums []byte
-		prev := 0
+		var recs []PartRec
 		limit := s.hub.MaxUpload()
+		// the order is checked for the whole list before any part (a directory bucket also wants no gaps)
 		for i, rp := range req.Parts {
-			if rp.PartNumber <= prev {
-				return core.Errorf(400, "InvalidPartOrder", "The list of parts was not in ascending order. The parts list must be specified in order by part number.")
+			if isDirectoryName(bucket) && rp.PartNumber != i+1 {
+				return core.Errorf(400, "InvalidPartOrder", "The list of parts was not in ascending order or did not have consecutive part numbers. The parts list must be specified in order by part number, and must not have any gaps.")
 			}
-			prev = rp.PartNumber
+			if i > 0 && rp.PartNumber <= req.Parts[i-1].PartNumber {
+				return core.Errorf(400, "InvalidPartOrder", "The list of parts was not in ascending order. Parts must be ordered by part number.")
+			}
+		}
+		for i, rp := range req.Parts {
 			p := u.Parts[rp.PartNumber]
 			sent := map[string]string{"CRC32": rp.CRC32, "CRC32C": rp.CRC32C, "CRC64NVME": rp.CRC64NVME, "SHA1": rp.SHA1, "SHA256": rp.SHA256}[u.Proto.ChecksumAlgo]
 			badPart := func() error {
@@ -1671,6 +1785,11 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 				return core.Errorf(400, "EntityTooLarge", "%s", s.hub.TooBig("s3", bucket+"/"+key, size, limit))
 			}
 			data = append(data, p.Data...)
+			rec := PartRec{rp.PartNumber, len(p.Data), ""}
+			if u.Proto.ChecksumAlgo != "" { // S3 lists part checksums only for an upload made with one
+				rec.Checksum = p.Checksum
+			}
+			recs = append(recs, rec)
 			h := md5.Sum(p.Data)
 			md5s = append(md5s, h[:]...)
 			if raw, err := base64.StdEncoding.DecodeString(p.Checksum); err == nil {
@@ -1688,7 +1807,7 @@ func (s *Service) completeUpload(w http.ResponseWriter, r *http.Request, c *core
 		}
 		obj := u.Proto
 		h := md5.Sum(md5s)
-		obj.Data, obj.Parts, obj.Modified = data, len(req.Parts), time.Now().UTC()
+		obj.Data, obj.Parts, obj.PartList, obj.Modified = data, len(req.Parts), recs, time.Now().UTC()
 		obj.ETag = fmt.Sprintf(`"%s-%d"`, hex.EncodeToString(h[:]), len(req.Parts))
 		if obj.ChecksumAlgo == "" { // S3 gives an upload made without a checksum a CRC64NVME of the whole object
 			obj.ChecksumAlgo, obj.ChecksumType = "CRC64NVME", "FULL_OBJECT"
@@ -1818,12 +1937,14 @@ func (s *Service) listUploads(w http.ResponseWriter, r *http.Request, c *core.Ct
 		limit, shown = min(n, 1000), n
 	}
 	type uploadXML struct {
-		Key          string  `xml:"Key"`
-		UploadID     string  `xml:"UploadId"`
-		Initiator    *owner  `xml:"Initiator"`
-		Owner        *idOnly `xml:"Owner"`
-		StorageClass string  `xml:"StorageClass"`
-		Initiated    string  `xml:"Initiated"`
+		Key               string  `xml:"Key"`
+		UploadID          string  `xml:"UploadId"`
+		Initiator         *owner  `xml:"Initiator"`
+		Owner             *idOnly `xml:"Owner"`
+		StorageClass      string  `xml:"StorageClass"`
+		Initiated         string  `xml:"Initiated"`
+		ChecksumAlgorithm string  `xml:"ChecksumAlgorithm,omitempty"`
+		ChecksumType      string  `xml:"ChecksumType,omitempty"`
 	}
 	prefix, delim, keyMarker, idMarker := q.Get("prefix"), q.Get("delimiter"), q.Get("key-marker"), q.Get("upload-id-marker")
 	out := struct {
@@ -1882,7 +2003,7 @@ func (s *Service) listUploads(w http.ResponseWriter, r *http.Request, c *core.Ct
 			lastCP, out.NextKeyMarker, out.NextUploadIDMarker = cp, enc(cp), ""
 			continue
 		}
-		out.Uploads = append(out.Uploads, uploadXML{enc(u.Key), u.ID, initiatorOf(c, c.Account), ownerIDOnly(c.Account), storageClass(u.Proto.StorageClass), u.Initiated.Format(core.ISO)})
+		out.Uploads = append(out.Uploads, uploadXML{enc(u.Key), u.ID, initiatorOf(c, c.Account), ownerIDOnly(c.Account), storageClass(u.Proto.StorageClass), u.Initiated.Format(core.ISO), u.Proto.ChecksumAlgo, u.Proto.ChecksumType})
 		out.NextKeyMarker, out.NextUploadIDMarker = enc(u.Key), u.ID
 	}
 	return writeXML(w, 200, out) // S3 names the last upload in NextKeyMarker even when the list is complete

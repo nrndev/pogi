@@ -36,12 +36,13 @@ const xmlns = "http://s3.amazonaws.com/doc/2006-03-01/"
 
 // Service is the S3 emulator.
 type Service struct {
-	hub  *core.Hub
-	stop func() // ends the lifecycle sweep
-	mu   sync.RWMutex
-	st   state
-	j    *core.Journal      // wal mode
-	sess map[string]session // CreateSession keys; guarded by mu
+	hub    *core.Hub
+	stop   func() // ends the lifecycle sweep
+	mu     sync.RWMutex
+	st     state
+	j      *core.Journal      // wal mode
+	sess   map[string]session // CreateSession keys; guarded by mu
+	rename map[string]string  // RenameObject client tokens → what they renamed; guarded by mu (ponytail: not saved across restarts)
 }
 
 // session is what a CreateSession key may do: one bucket, read-only or read-write, until it expires.
@@ -65,6 +66,8 @@ type Bucket struct {
 	Objects    map[string][]*Object `json:"objects"`              // key → versions, newest last
 	Uploads    map[string]*Upload   `json:"uploads,omitempty"`
 	Config     map[string]string    `json:"config,omitempty"` // subresource → raw document
+	Grants     map[string]string    `json:"grants,omitempty"` // the bucket ACL's extra grants (see aclstore.go)
+	ACL        []ACLGrant           `json:"acl,omitempty"`    // the bucket ACL when a request set it whole
 }
 
 // Object is one version of an object (or a delete marker).
@@ -84,8 +87,17 @@ type Object struct {
 	ChecksumType string                 `json:"checksumType,omitempty"`
 	StorageClass string                 `json:"storageClass,omitempty"`
 	Parts        int                    `json:"parts,omitempty"`
+	ACL          []ACLGrant             `json:"acl,omitempty"`      // the whole ACL when a request set it by body
+	PartList     []PartRec              `json:"partList,omitempty"` // size and checksum of each part of a multipart object
 	DeleteMarker bool                   `json:"deleteMarker,omitempty"`
 	Annotations  map[string]*Annotation `json:"annotations,omitempty"`
+}
+
+// PartRec is what GetObjectAttributes reports for one part of a multipart object.
+type PartRec struct {
+	Number   int    `json:"n"`
+	Size     int    `json:"size"`
+	Checksum string `json:"checksum,omitempty"`
 }
 
 // New creates the S3 service.
@@ -272,7 +284,11 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // checkExpectedOwner refuses a request whose x-amz-expected-bucket-owner is not the bucket's account.
 func (s *Service) checkExpectedOwner(r *http.Request, bucket string) error {
-	want := r.Header.Get("x-amz-expected-bucket-owner")
+	return s.checkOwnerHeader(r.Header.Get("x-amz-expected-bucket-owner"), bucket)
+}
+
+// checkOwnerHeader is checkExpectedOwner for the owner value want (the copy source has its own header).
+func (s *Service) checkOwnerHeader(want, bucket string) error {
 	if want == "" || bucket == "" {
 		return nil
 	}
@@ -622,6 +638,9 @@ func (b *Bucket) latest(key string) *Object {
 // put stores a new version according to the bucket's versioning state.
 func (b *Bucket) put(o *Object) {
 	b.defaultEncryption(o)
+	if strings.HasPrefix(o.Headers[sseHeader], "aws:kms") && !o.DeleteMarker && !strings.Contains(o.ETag, "-") {
+		o.ETag = `"` + core.RandHex(16) + `"` // under SSE-KMS the ETag is not the MD5 of the bytes
+	}
 	b.applyDefaultRetention(o)
 	switch b.Versioning {
 	case "Enabled":
@@ -952,10 +971,66 @@ func escapesBucket(path string, pathStyle bool) bool {
 	return false
 }
 
-// renameObject refuses RenameObject: S3 offers it for directory buckets only.
+// renameObject moves an object inside a directory bucket (S3 offers RenameObject for those only). A repeated
+// client token with the same parameters is a no-op; with other parameters it is refused.
 func (s *Service) renameObject(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
-	if r.Header.Get("x-amz-rename-source") != "" {
-		return withExtra(core.Errorf(501, "NotImplemented", "A header you provided implies functionality that is not implemented"), "Header", "x-amz-rename-source")
+	if !isDirectoryName(bucket) {
+		if r.Header.Get("x-amz-rename-source") != "" {
+			return withExtra(core.Errorf(501, "NotImplemented", "A header you provided implies functionality that is not implemented"), "Header", "x-amz-rename-source")
+		}
+		return withExtra(core.Errorf(501, "NotImplemented", "A query parameter you provided implies functionality that is not implemented"), "QueryParameter", "renameObject")
 	}
-	return withExtra(core.Errorf(501, "NotImplemented", "A query parameter you provided implies functionality that is not implemented"), "QueryParameter", "renameObject")
+	src, err := url.PathUnescape(r.Header.Get("x-amz-rename-source"))
+	if err != nil || src == "" {
+		return invalidReq("Invalid rename source")
+	}
+	if len(key) > 1024 {
+		return core.Errorf(400, "KeyTooLongError", "Your key is too long")
+	}
+	if strings.HasSuffix(key, "/") || strings.HasSuffix(src, "/") {
+		return invalidReq("Both Key and SourceKey must not end in the delimiter")
+	}
+	token, params := r.Header.Get("x-amz-client-token"), bucket+"/"+src+" -> "+key
+	return s.withBucket(bucket, true, func(b *Bucket) error {
+		if token != "" {
+			if done, ok := s.rename[bucket+"/"+token]; ok {
+				if done != params {
+					return core.Errorf(400, "IdempotentParameterMismatch", "Parameters on this idempotent request are inconsistent with parameters used in previous request(s).")
+				}
+				w.WriteHeader(http.StatusOK)
+				return nil
+			}
+		}
+		from := b.latest(src)
+		if from == nil {
+			return errNoKey(src)
+		}
+		to := b.latest(key)
+		h := r.Header
+		if v := h.Get("x-amz-rename-source-if-match"); v != "" && !etagMatch(v, from.ETag) {
+			return errPrecondition("x-amz-rename-source-if-match")
+		}
+		if h.Get("x-amz-rename-source-if-none-match") == "*" || h.Get("x-amz-rename-source-if-none-match") != "" && etagMatch(h.Get("x-amz-rename-source-if-none-match"), from.ETag) {
+			return errPrecondition("x-amz-rename-source-if-none-match")
+		}
+		if err := writePrecondition(h, key, to); err != nil {
+			return err
+		}
+		moved := *from
+		moved.Key = key
+		keep := moved.ETag
+		b.remove(src, "")
+		b.put(&moved)
+		moved.ETag = keep
+		s.journal(b, src)
+		s.journal(b, key)
+		if token != "" {
+			if s.rename == nil {
+				s.rename = map[string]string{}
+			}
+			s.rename[bucket+"/"+token] = params
+		}
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
 }

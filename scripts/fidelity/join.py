@@ -2,7 +2,8 @@
 """join.py RESULTS_DIR OUT_DIR: join the results.csv of every shard into one.
 
 Reads RESULTS_DIR/*/wire/results.csv and RESULTS_DIR/*/behavioral/results.csv (one folder per shard, as the workflow
-downloads them). Writes OUT_DIR/results.csv (a "kind" column first, then the shard's columns) and
+downloads them). With one shard, download-artifact puts its files straight into RESULTS_DIR, so
+RESULTS_DIR/wire/results.csv and RESULTS_DIR/behavioral/results.csv are read too. Writes OUT_DIR/results.csv (a "kind" column first, then the shard's columns) and
 OUT_DIR/by-service.csv (service, kind, checks, passed, pass_pct). With GITHUB_STEP_SUMMARY set, the per-service
 table is added to the job summary too. Stdlib only.
 """
@@ -17,7 +18,7 @@ csv.field_size_limit(sys.maxsize)
 def join(results, out):
     rows, cols = [], ["kind"]
     for kind in ("wire", "behavioral"):
-        for f in sorted(Path(results).glob(f"*/{kind}/results.csv")):
+        for f in sorted(Path(results).glob(f"{kind}/results.csv")) + sorted(Path(results).glob(f"*/{kind}/results.csv")):
             with open(f, newline="") as fh:
                 rd = csv.DictReader(fh)
                 cols += [c for c in rd.fieldnames or [] if c not in cols]

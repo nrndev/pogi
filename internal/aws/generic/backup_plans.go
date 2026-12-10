@@ -325,7 +325,10 @@ func init() {
 			vs := bkVersions(r)
 			rows = append(rows, bkPlanHead(r, vs[len(vs)-1]))
 		}
-		page, next := costPageOf(rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		page, next, err := costPageOf(c, rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"BackupPlansList": page, "NextToken": next}, nil
 	})
 	Override("backup", "ListBackupPlanVersions", func(c *Call) (map[string]any, error) {
@@ -336,7 +339,10 @@ func init() {
 				rows = append(rows, bkPlanHead(r, v))
 			}
 		}
-		page, next := costPageOf(rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		page, next, err := costPageOf(c, rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"BackupPlanVersionsList": page, "NextToken": next}, nil
 	})
 	Override("backup", "ExportBackupPlanTemplate", func(c *Call) (map[string]any, error) {
@@ -402,7 +408,10 @@ func init() {
 		for _, t := range bkTemplates {
 			rows = append(rows, map[string]any{"BackupPlanTemplateId": t.id, "BackupPlanTemplateName": t.name})
 		}
-		page, next := costPageOf(rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		page, next, err := costPageOf(c, rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"BackupPlanTemplatesList": page, "NextToken": next}, nil
 	})
 	Override("backup", "GetBackupPlanFromTemplate", func(c *Call) (map[string]any, error) {
@@ -506,7 +515,10 @@ func init() {
 			}
 			rows = append(rows, row)
 		}
-		page, next := costPageOf(rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		page, next, err := costPageOf(c, rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"BackupSelectionsList": page, "NextToken": next}, nil
 	})
 }

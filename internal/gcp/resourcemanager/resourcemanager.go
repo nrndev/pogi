@@ -355,12 +355,18 @@ func (s *Service) ListProjects(_ context.Context, req *pb.ListProjectsRequest) (
 			list = append(list, p.proto())
 		}
 	}
-	items, next := gapi.Page(list, req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(list, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &pb.ListProjectsResponse{Projects: items, NextPageToken: next}, nil
 }
 
 func (s *Service) SearchProjects(_ context.Context, req *pb.SearchProjectsRequest) (*pb.SearchProjectsResponse, error) {
-	items, next := gapi.Page(s.search(req.Query), req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(s.search(req.Query), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &pb.SearchProjectsResponse{NextPageToken: next}
 	for _, p := range items {
 		out.Projects = append(out.Projects, p.proto())
@@ -595,7 +601,10 @@ func (s *Service) listV1(r *http.Request, _ map[string]string) (any, error) {
 	if err != nil && q.Get("pageSize") != "" || size < 0 {
 		return nil, gapi.Invalid("Invalid value at 'page_size' (TYPE_INT32), %q", q.Get("pageSize"))
 	}
-	items, next := gapi.Page(s.search(q.Get("filter")), int32(size), q.Get("pageToken"))
+	items, next, err := gapi.Page(s.search(q.Get("filter")), int32(size), q.Get("pageToken"))
+	if err != nil {
+		return nil, err
+	}
 	out := map[string]any{}
 	var list []map[string]any
 	for _, p := range items {

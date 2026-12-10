@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nrndev/pogi/internal/core"
 )
@@ -37,6 +38,7 @@ type Delivery struct {
 	DestType  string   `json:"destType"`
 	Fields    []string `json:"fields,omitempty"`
 	Delimiter string   `json:"delimiter,omitempty"`
+	HasDelim  bool     `json:"hasDelim,omitempty"` // the delimiter shows even when empty
 	Suffix    string   `json:"suffix"`
 	Hive      bool     `json:"hive"`
 }
@@ -81,7 +83,7 @@ func destType(arn string) string {
 const alnum = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 func deliveryID() string {
-	b := make([]byte, 13)
+	b := make([]byte, 16)
 	for i := range b {
 		n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(alnum))))
 		b[i] = alnum[n.Int64()]
@@ -198,7 +200,7 @@ func (d *Delivery) out(c *core.Ctx, full bool) map[string]any {
 		if d.Fields != nil {
 			m["recordFields"] = d.Fields
 		}
-		if d.Delimiter != "" {
+		if d.Delimiter != "" || d.HasDelim {
 			m["fieldDelimiter"] = d.Delimiter
 		}
 		m["s3DeliveryConfiguration"] = map[string]any{"suffixPath": d.Suffix, "enableHiveCompatiblePath": d.Hive}
@@ -496,20 +498,50 @@ func (s *Service) createDelivery(c *core.Ctx, in *struct {
 	if err := badFields(in.RecordFields, src.LogType); err != nil {
 		return nil, err
 	}
+	// A source wired to the same destination again gets the delivery it already has.
+	for _, old := range a.Deliveries {
+		if old.Source == src.Name && old.DestArn == in.DeliveryDestinationArn {
+			return map[string]any{"delivery": old.out(c, true)}, nil
+		}
+	}
 	d := &Delivery{ID: deliveryID(), Source: src.Name, DestArn: in.DeliveryDestinationArn, DestType: dest.Type,
-		Fields: in.RecordFields, Delimiter: in.FieldDelimiter, Suffix: "{region}/{yyyy}/{MM}/{dd}/{HH}/"}
+		Fields: in.RecordFields, Delimiter: in.FieldDelimiter}
+	if dest.Type == "S3" { // only an S3 destination has a path to keep
+		d.Suffix = "{region}/{yyyy}/{MM}/{dd}/{HH}/"
+	}
 	a.setTags(d.arn(c), in.Tags)
+	if def := defaults(src, dest.Type); def != nil { // the catalog says what a delivery of this log type starts with
+		if d.Fields == nil {
+			d.Fields, _ = anyStrings(def["recordFields"])
+		}
+		if v, ok := def["fieldDelimiter"].(string); ok && d.Delimiter == "" {
+			d.Delimiter, d.HasDelim = v, true
+		}
+	}
 	if d.Fields == nil {
 		d.Fields = recordFields[src.LogType]
 	}
-	if p := in.S3DeliveryConfiguration.SuffixPath; p != nil {
+	if p := in.S3DeliveryConfiguration.SuffixPath; p != nil && (*p != "" || dest.Type != "S3") { // an empty path keeps an S3 default
 		d.Suffix = *p
 	}
 	if h := in.S3DeliveryConfiguration.EnableHiveCompatiblePath; h != nil {
 		d.Hive = *h
 	}
 	a.Deliveries[d.ID] = d
-	return map[string]any{"delivery": d.out(c, true)}, nil
+	if dest.Type == "CWL" { // AWS writes a stream into the group to prove it can deliver
+		if g, err := s.group(c, "", dest.Arn); err == nil {
+			if name := "log_stream_created_by_aws_to_validate_log_delivery_subscriptions"; g.Streams[name] == nil {
+				g.Streams[name] = &Stream{Name: name, Created: time.Now().UnixMilli()}
+			}
+		}
+	}
+	out := d.out(c, true)
+	if p := in.S3DeliveryConfiguration.SuffixPath; p != nil && *p == "" { // the answer echoes an empty path; later reads show the default
+		if cfg, ok := out["s3DeliveryConfiguration"].(map[string]any); ok {
+			cfg["suffixPath"] = ""
+		}
+	}
+	return map[string]any{"delivery": out}, nil
 }
 
 func (s *Service) delivery(c *core.Ctx, id string) (*Delivery, error) {
@@ -560,7 +592,7 @@ func (s *Service) updateDeliveryConfiguration(c *core.Ctx, in *struct {
 	}
 	if in.RecordFields != nil {
 		src := s.acct(c).DSources[d.Source]
-		if src == nil || recordFields[src.LogType] == nil {
+		if src == nil || !selectable(src, d.DestType) {
 			return nil, validation("Record fields selection is not supported by this Delivery Source.")
 		}
 		if err := badFields(in.RecordFields, src.LogType); err != nil {
@@ -608,4 +640,33 @@ func cmpErr(errs ...error) error {
 		}
 	}
 	return nil
+}
+
+// defaults is what a delivery of this source to this destination type starts with, from the catalog.
+func defaults(src *DSource, destType string) map[string]any {
+	if t := templateFor(src.Service, src.LogType, destType); t != nil {
+		m, _ := t["defaultDeliveryConfigValues"].(map[string]any)
+		return m
+	}
+	return nil
+}
+
+func anyStrings(v any) ([]string, bool) {
+	l, ok := v.([]any)
+	var out []string
+	for _, e := range l {
+		if s, isStr := e.(string); isStr {
+			out = append(out, s)
+		}
+	}
+	return out, ok
+}
+
+// selectable says whether a caller may choose the record fields: the catalog allows it when some field is optional.
+func selectable(src *DSource, destType string) bool {
+	if t := templateFor(src.Service, src.LogType, destType); t != nil {
+		fs, _ := t["allowedFields"].([]any)
+		return slices.ContainsFunc(fs, func(f any) bool { m, _ := f.(map[string]any); return m["mandatory"] == false })
+	}
+	return recordFields[src.LogType] != nil
 }

@@ -3,6 +3,7 @@ package s3_test
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -800,7 +801,7 @@ func TestObjectDetails(t *testing.T) {
 		t.Errorf("copy onto itself without a version: %v", err)
 	}
 
-	// floci #1767: x-amz-grant-* on PutObject and CopyObject show up in GetObjectAcl.
+	// floci #1767: x-amz-grant-* on PutObject and CopyObject show up in GetObjectAcl (as the only grants, as S3 stores them).
 	// (a bucket that takes ACLs and lets public ones through; a new bucket does neither)
 	ab := aws.String("aclbkt")
 	must(c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: ab, ObjectOwnership: types.ObjectOwnershipObjectWriter}))
@@ -810,7 +811,7 @@ func TestObjectDetails(t *testing.T) {
 	must(c.CopyObject(ctx, &s3.CopyObjectInput{Bucket: ab, Key: aws.String("g2"), CopySource: aws.String("aclbkt/g"), GrantRead: all}))
 	for _, k := range []string{"g", "g2"} {
 		acl := must(c.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: ab, Key: aws.String(k)}))
-		if len(acl.Grants) != 2 || acl.Grants[1].Permission != types.PermissionRead || !strings.HasSuffix(aws.ToString(acl.Grants[1].Grantee.URI), "AllUsers") {
+		if len(acl.Grants) != 1 || acl.Grants[0].Permission != types.PermissionRead || !strings.HasSuffix(aws.ToString(acl.Grants[0].Grantee.URI), "AllUsers") {
 			t.Errorf("%s grants = %+v", k, acl.Grants)
 		}
 	}
@@ -948,8 +949,9 @@ func TestLowSeverityFlociFixes(t *testing.T) {
 	// floci #5636 and #5635: CompleteMultipartUpload needs a part, and an expected size must match.
 	up := must(c.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: b, Key: aws.String("m")}))
 	p := must(c.UploadPart(ctx, &s3.UploadPartInput{Bucket: b, Key: aws.String("m"), UploadId: up.UploadId, PartNumber: aws.Int32(1), Body: strings.NewReader("data")}))
-	for _, body := range []string{"", "<CompleteMultipartUpload/>"} {
-		if st, _, resp := hdr("POST", "/bkt/m?uploadId="+*up.UploadId, body); st != 400 || !strings.Contains(resp, "<Code>InvalidRequest</Code>") {
+	// no body at all is InvalidRequest; a document with no Part is MalformedXML (as S3 answers it)
+	for body, code := range map[string]string{"": "InvalidRequest", "<CompleteMultipartUpload/>": "MalformedXML"} {
+		if st, _, resp := hdr("POST", "/bkt/m?uploadId="+*up.UploadId, body); st != 400 || !strings.Contains(resp, "<Code>"+code+"</Code>") {
 			t.Errorf("complete with body %q: %d %s", body, st, resp)
 		}
 	}
@@ -1071,5 +1073,33 @@ func TestCompleteUploadLocationEscapesKey(t *testing.T) {
 		MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: pt.ETag, ChecksumCRC32: pt.ChecksumCRC32}}}}))
 	if !strings.HasSuffix(aws.ToString(done.Location), "/loc/two+parts%2Fx.bin") {
 		t.Fatalf("Location = %q", aws.ToString(done.Location))
+	}
+}
+
+// S3 checks a Range before SSE-C headers that don't fit the object: a range past the end is InvalidRange (416).
+func TestRangeBeforeSSECustomerMismatch(t *testing.T) {
+	c, _, _ := setup(t)
+	ctx := context.Background()
+	must := func(_ any, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("ssec")}))
+	must(c.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("ssec"), Key: aws.String("k"), Body: strings.NewReader("hello")}))
+	key := bytes.Repeat([]byte{7}, 32)
+	sum := md5.Sum(key)
+	get := func(rg *string) error {
+		_, err := c.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("ssec"), Key: aws.String("k"), Range: rg,
+			SSECustomerAlgorithm: aws.String("AES256"), SSECustomerKey: aws.String(base64.StdEncoding.EncodeToString(key)),
+			SSECustomerKeyMD5: aws.String(base64.StdEncoding.EncodeToString(sum[:]))})
+		return err
+	}
+	if got := code(get(aws.String("bytes=100-200"))); got != "InvalidRange" {
+		t.Errorf("range past the end: %s, want InvalidRange", got)
+	}
+	if got := code(get(nil)); got != "InvalidRequest" {
+		t.Errorf("no range: %s, want InvalidRequest", got)
 	}
 }

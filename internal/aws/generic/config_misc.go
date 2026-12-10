@@ -59,7 +59,10 @@ func init() {
 			}
 			items = append(items, m)
 		}
-		page, next := s2Page(items, c.In["MaxResults"], str(c.In["NextToken"]))
+		page, next, ok := s2Page(items, c.In["MaxResults"], str(c.In["NextToken"]))
+		if !ok {
+			return nil, s2Err("InvalidNextTokenException", "The nextToken provided is invalid")
+		}
 		out := map[string]any{"StoredQueryMetadata": orEmpty(page)}
 		if next != "" {
 			out["NextToken"] = next
@@ -85,7 +88,10 @@ func init() {
 		for _, r := range rs {
 			items = append(items, r.Data)
 		}
-		page, next := s2Page(items, c.In["Limit"], str(c.In["NextToken"]))
+		page, next, ok := s2Page(items, c.In["Limit"], str(c.In["NextToken"]))
+		if !ok {
+			return nil, s2Err("InvalidNextTokenException", "The nextToken provided is invalid")
+		}
 		out := map[string]any{"RetentionConfigurations": orEmpty(page)}
 		if next != "" {
 			out["NextToken"] = next

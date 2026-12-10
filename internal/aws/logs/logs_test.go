@@ -17,6 +17,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	cwsvc "github.com/nrndev/pogi/internal/aws/cloudwatch"
 	lambdasvc "github.com/nrndev/pogi/internal/aws/lambda"
 	logssvc "github.com/nrndev/pogi/internal/aws/logs"
@@ -552,5 +554,188 @@ func TestSyslogAndIntegrationsAnswerNothingThere(t *testing.T) {
 	}
 	if got := must(c.ListIntegrations(ctx, &cwl.ListIntegrationsInput{})); len(got.IntegrationSummaries) != 0 {
 		t.Fatalf("integrations: %v", got.IntegrationSummaries)
+	}
+}
+
+func TestKmsBearerExportAndRecords(t *testing.T) {
+	c, _ := setup(t)
+	g := aws.String("/app/kms")
+	must(c.CreateLogGroup(ctx, &cwl.CreateLogGroupInput{LogGroupName: g}))
+	// No key service here, so a well-formed key ARN is refused as AWS refuses a key it cannot use.
+	_, err := c.AssociateKmsKey(ctx, &cwl.AssociateKmsKeyInput{LogGroupName: g, KmsKeyId: aws.String("arn:aws:kms:us-east-1:000000000000:key/0")})
+	if err == nil || !strings.Contains(err.Error(), "AccessDeniedException") {
+		t.Fatalf("associate: %v", err)
+	}
+	_, err = c.AssociateKmsKey(ctx, &cwl.AssociateKmsKeyInput{LogGroupName: g, KmsKeyId: aws.String("not-an-arn")})
+	if err == nil || !strings.Contains(err.Error(), "The specified KMS Key Id could not be found.") {
+		t.Fatalf("associate bad id: %v", err)
+	}
+	must(c.PutBearerTokenAuthentication(ctx, &cwl.PutBearerTokenAuthenticationInput{LogGroupIdentifier: g, BearerTokenAuthenticationEnabled: aws.Bool(true)}))
+	d := must(c.DescribeLogGroups(ctx, &cwl.DescribeLogGroupsInput{LogGroupNamePrefix: g}))
+	if !aws.ToBool(d.LogGroups[0].BearerTokenAuthenticationEnabled) {
+		t.Fatal("bearer token switch not kept")
+	}
+	// A missing bucket is refused before any task exists, and an unknown task cannot be cancelled.
+	_, err = c.CreateExportTask(ctx, &cwl.CreateExportTaskInput{LogGroupName: g, From: aws.Int64(0), To: aws.Int64(10), Destination: aws.String("nobucket")})
+	if err == nil || !strings.Contains(err.Error(), "The given bucket does not exist") {
+		t.Fatalf("export: %v", err)
+	}
+	if _, err = c.CancelExportTask(ctx, &cwl.CancelExportTaskInput{TaskId: aws.String("nope")}); err == nil || !strings.Contains(err.Error(), "ResourceNotFoundException") {
+		t.Fatalf("cancel: %v", err)
+	}
+	if _, err = c.CancelImportTask(ctx, &cwl.CancelImportTaskInput{ImportId: aws.String("not-a-uuid")}); err == nil || !strings.Contains(err.Error(), "ImportId must be a valid UUID format") {
+		t.Fatalf("cancel import: %v", err)
+	}
+	// A pointer from an Insights result gives back its event.
+	must(c.CreateLogStream(ctx, &cwl.CreateLogStreamInput{LogGroupName: g, LogStreamName: aws.String("s")}))
+	now := time.Now()
+	put(c, "/app/kms", "s", now.Add(-time.Minute).UnixMilli(), `{"action":"login"}`)
+	id := must(c.StartQuery(ctx, &cwl.StartQueryInput{LogGroupName: g, QueryString: aws.String("fields @ptr, @message"),
+		StartTime: aws.Int64(now.Add(-time.Hour).Unix()), EndTime: aws.Int64(now.Unix())})).QueryId
+	res := must(c.GetQueryResults(ctx, &cwl.GetQueryResultsInput{QueryId: id}))
+	var ptr string
+	for _, f := range res.Results[0] {
+		if aws.ToString(f.Field) == "@ptr" {
+			ptr = aws.ToString(f.Value)
+		}
+	}
+	rec := must(c.GetLogRecord(ctx, &cwl.GetLogRecordInput{LogRecordPointer: aws.String(ptr)}))
+	if rec.LogRecord["action"] != "login" || rec.LogRecord["@logStream"] != "s" {
+		t.Fatalf("record = %v", rec.LogRecord)
+	}
+	if _, err = c.GetLogRecord(ctx, &cwl.GetLogRecordInput{LogRecordPointer: aws.String("bogus")}); err == nil || !strings.Contains(err.Error(), "Unable to deserialize token") {
+		t.Fatalf("bogus pointer: %v", err)
+	}
+}
+
+func TestEmbeddedMetricsAndIncomingUsage(t *testing.T) {
+	_, url := core.ServeTest(t,
+		func(h *core.Hub) core.Service { return logssvc.New(h) },
+		func(h *core.Hub) core.Service { return cwsvc.New(h) })
+	cfg := awstest.Config(t, url)
+	c, m := cwl.NewFromConfig(cfg), cloudwatch.NewFromConfig(cfg)
+	must(c.CreateLogGroup(ctx, &cwl.CreateLogGroupInput{LogGroupName: aws.String("emf")}))
+	must(c.CreateLogStream(ctx, &cwl.CreateLogStreamInput{LogGroupName: aws.String("emf"), LogStreamName: aws.String("s")}))
+	line := `{"_aws":{"CloudWatchMetrics":[{"Namespace":"Emf/App","Dimensions":[["Svc"]],"Metrics":[{"Name":"Hits","Unit":"Count"}]}]},"Svc":"web","Hits":7}`
+	put(c, "emf", "s", time.Now().UnixMilli(), line, "plain")
+	sum := func(ns, name string, dims ...cwtypes.Dimension) float64 {
+		q := must(m.GetMetricData(ctx, &cloudwatch.GetMetricDataInput{StartTime: aws.Time(time.Now().Add(-5 * time.Minute)), EndTime: aws.Time(time.Now().Add(time.Minute)),
+			MetricDataQueries: []cwtypes.MetricDataQuery{{Id: aws.String("q"), MetricStat: &cwtypes.MetricStat{Period: aws.Int32(3600), Stat: aws.String("Sum"),
+				Metric: &cwtypes.Metric{Namespace: aws.String(ns), MetricName: aws.String(name), Dimensions: dims}}}}}))
+		var total float64
+		for _, v := range q.MetricDataResults[0].Values {
+			total += v
+		}
+		return total
+	}
+	web := cwtypes.Dimension{Name: aws.String("Svc"), Value: aws.String("web")}
+	grp := cwtypes.Dimension{Name: aws.String("LogGroupName"), Value: aws.String("emf")}
+	if got := sum("Emf/App", "Hits", web); got != 7 {
+		t.Fatalf("EMF Hits = %v", got)
+	}
+	if got := sum("AWS/Logs", "IncomingLogEvents", grp); got != 2 {
+		t.Fatalf("IncomingLogEvents = %v", got)
+	}
+}
+
+// noPrefix stops the SDK adding "stream-" to the test host name.
+func noPrefix(o *cwl.Options) {
+	o.APIOptions = append(o.APIOptions, func(st *middleware.Stack) error {
+		return st.Initialize.Add(middleware.InitializeMiddlewareFunc("noHostPrefix", func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+			return next.HandleInitialize(smithyhttp.DisableEndpointHostPrefix(ctx, true), in)
+		}), middleware.Before)
+	})
+}
+
+func TestLiveTailStreamsNewEventsAndRefusesBadCalls(t *testing.T) {
+	c, _ := setup(t)
+	must(c.CreateLogGroup(ctx, &cwl.CreateLogGroupInput{LogGroupName: aws.String("tail")}))
+	must(c.CreateLogStream(ctx, &cwl.CreateLogStreamInput{LogGroupName: aws.String("tail"), LogStreamName: aws.String("s")}))
+	arn := "arn:aws:logs:us-east-1:000000000000:log-group:tail"
+	put(c, "tail", "s", time.Now().UnixMilli(), "before")
+
+	_, err := c.StartLiveTail(ctx, &cwl.StartLiveTailInput{LogGroupIdentifiers: []string{arn + "x"}}, noPrefix)
+	if err == nil || !strings.Contains(err.Error(), "Provided LogGroup doesn't exist.") {
+		t.Fatalf("missing group: %v", err)
+	}
+	_, err = c.StartLiveTail(ctx, &cwl.StartLiveTailInput{LogGroupIdentifiers: []string{arn}, LogStreamNames: []string{"s"}, LogStreamNamePrefixes: []string{"s"}}, noPrefix)
+	if err == nil || !strings.Contains(err.Error(), "LogStreamNames provided with LogStreamPrefixes") {
+		t.Fatalf("names with prefixes: %v", err)
+	}
+
+	tctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out := must(c.StartLiveTail(tctx, &cwl.StartLiveTailInput{LogGroupIdentifiers: []string{arn}, LogEventFilterPattern: aws.String("keep")}, noPrefix))
+	stream := out.GetStream()
+	defer stream.Close()
+	ev := <-stream.Events()
+	if s, ok := ev.(*types.StartLiveTailResponseStreamMemberSessionStart); !ok || s.Value.LogGroupIdentifiers[0] != arn {
+		t.Fatalf("first event: %#v", ev)
+	}
+	put(c, "tail", "s", time.Now().UnixMilli(), "drop this", "keep this")
+	for ev := range stream.Events() {
+		if u, ok := ev.(*types.StartLiveTailResponseStreamMemberSessionUpdate); ok && len(u.Value.SessionResults) > 0 {
+			if n := len(u.Value.SessionResults); n != 1 || aws.ToString(u.Value.SessionResults[0].Message) != "keep this" {
+				t.Fatalf("results: %#v", u.Value.SessionResults)
+			}
+			return
+		}
+	}
+	t.Fatalf("no update with the event: %v", stream.Err())
+}
+
+func TestInsightsJsonPathsLimitAndPages(t *testing.T) {
+	c, _ := setup(t)
+	must(c.CreateLogGroup(ctx, &cwl.CreateLogGroupInput{LogGroupName: aws.String("q")}))
+	must(c.CreateLogStream(ctx, &cwl.CreateLogStreamInput{LogGroupName: aws.String("q"), LogStreamName: aws.String("s")}))
+	now := time.Now().UnixMilli()
+	put(c, "q", "s", now, `{"n":1,"raw":"{\"a\":{\"l\":[{\"k\":\"x\"}]},\"u.v\":\"w\"}"}`, `{"n":2,"raw":"plain"}`, `{"n":3,"raw":"[5]"}`)
+	run := func(q string, limit *int32) *cwl.GetQueryResultsOutput {
+		id := must(c.StartQuery(ctx, &cwl.StartQueryInput{LogGroupName: aws.String("q"), StartTime: aws.Int64(now/1000 - 60), EndTime: aws.Int64(now/1000 + 60), QueryString: aws.String(q), Limit: limit})).QueryId
+		return must(c.GetQueryResults(ctx, &cwl.GetQueryResultsInput{QueryId: id}))
+	}
+	out := run("fields n, jsonParse(raw) as d | fields n, d.a.l[0].k as k, d.`u.v` as u, d[0] as h | sort n asc | display n, k, u, h", nil)
+	var cells []string
+	for _, row := range out.Results {
+		for _, f := range row {
+			cells = append(cells, aws.ToString(f.Field)+"="+aws.ToString(f.Value))
+		}
+	}
+	if got := strings.Join(cells, ","); !strings.Contains(got, "k=x") || !strings.Contains(got, "u=w") || !strings.Contains(got, "h=5") || strings.Count(got, "k=") != 1 {
+		t.Fatalf("json paths: %s", got)
+	}
+	if n := len(run("fields n | sort n asc | limit 1", aws.Int32(2)).Results); n != 2 { // the parameter replaces the command
+		t.Fatalf("limit parameter gave %d rows", n)
+	}
+	id := must(c.StartQuery(ctx, &cwl.StartQueryInput{LogGroupName: aws.String("q"), StartTime: aws.Int64(now/1000 - 60), EndTime: aws.Int64(now/1000 + 60), QueryString: aws.String("fields n | sort n asc")})).QueryId
+	first := must(c.GetQueryResults(ctx, &cwl.GetQueryResultsInput{QueryId: id, MaxItems: aws.Int32(2)}))
+	rest := must(c.GetQueryResults(ctx, &cwl.GetQueryResultsInput{QueryId: id, MaxItems: aws.Int32(2), NextToken: first.NextToken}))
+	if len(first.Results) != 2 || len(rest.Results) != 1 || rest.NextToken != nil {
+		t.Fatalf("pages: %d, %d, %v", len(first.Results), len(rest.Results), rest.NextToken)
+	}
+}
+
+func TestGrokCapturesAndLimits(t *testing.T) {
+	c, _ := setup(t)
+	try := func(match, msg string) (string, error) {
+		out, err := c.TestTransformer(ctx, &cwl.TestTransformerInput{
+			TransformerConfig: []types.Processor{{Grok: &types.Grok{Match: aws.String(match)}}}, LogEventMessages: []string{msg}})
+		if err != nil {
+			return "", err
+		}
+		return aws.ToString(out.TransformedLogs[0].TransformedEventMessage), nil
+	}
+	if got, err := try("%{IP:ip} %{WORD:verb} %{URIHOST:host}", "10.0.0.1 GET a.io:8080"); err != nil || got != `{"ip":"10.0.0.1","verb":"GET","host":"a.io:8080","port":"8080"}` {
+		t.Fatalf("captures: %s %v", got, err)
+	}
+	if _, err := try("%{WORD:w}", "two words"); err == nil || !strings.Contains(err.Error(), "unable to capture any fields") {
+		t.Fatalf("no match: %v", err)
+	}
+	many := strings.Repeat("%{WORD:w} ", 21)
+	if _, err := try(many, "x"); err == nil || !strings.Contains(err.Error(), "maximum of 20 patterns") {
+		t.Fatalf("21 patterns: %v", err)
+	}
+	if _, err := try(strings.Repeat("%{DATA:d} ", 6), "x"); err == nil || !strings.Contains(err.Error(), "Pattern 'DATA' is used more than the allowed limit of 5 times") {
+		t.Fatalf("6 DATA: %v", err)
 	}
 }

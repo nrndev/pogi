@@ -27,12 +27,21 @@ type qerr struct {
 	msg        string
 	begin, end int // offsets in the caller's text; end is inclusive
 	span       bool
+	whole      bool // an arity error whose span is the whole command (see inCommand)
+	line, col  int  // for a token that cannot stand: where it is; line 0 means no token
 }
 
 func (e *qerr) Error() string { return e.msg }
 
 // format is the message with the span shifted by lead, the length of the text AWS puts in front.
 func (e *qerr) format(lead int) string {
+	if e.line > 0 {
+		col := e.col
+		if e.line == 1 {
+			col += lead
+		}
+		return e.msg + fmt.Sprintf(" at line %d and position %d", e.line, col)
+	}
 	if !e.span {
 		return e.msg
 	}
@@ -217,8 +226,26 @@ func (p *exParser) atom() (*ex, error) {
 		p.i += j + 2
 		return mk(&ex{kind: 'f', text: name}), nil
 	}
-	for p.i < len(p.src) && (unicode.IsLetter(rune(p.src[p.i])) || unicode.IsDigit(rune(p.src[p.i])) || strings.IndexByte("_@.-", p.src[p.i]) >= 0 && p.src[p.i] != '-') {
-		p.i++
+scan:
+	for p.i < len(p.src) {
+		switch c := p.src[p.i]; {
+		case unicode.IsLetter(rune(c)) || unicode.IsDigit(rune(c)) || c == '_' || c == '@' || c == '.':
+			p.i++
+		case c == '[' && p.i > start: // a list index such as lines[1]
+			j := strings.IndexByte(p.src[p.i:], ']')
+			if j < 2 || strings.Trim(p.src[p.i+1:p.i+j], "0123456789") != "" {
+				break scan
+			}
+			p.i += j + 1
+		case c == '`' && p.i > start && p.src[p.i-1] == '.': // a key with dots, such as doc.`user.id`
+			j := strings.IndexByte(p.src[p.i+1:], '`')
+			if j < 0 {
+				break scan
+			}
+			p.i += j + 2
+		default:
+			break scan
+		}
 	}
 	if p.i == start {
 		return nil, errCannotCompile
@@ -279,10 +306,82 @@ func (r *rrow) get(name string) (any, bool) {
 	if v, ok := r.set[name]; ok {
 		return v, v != nil
 	}
+	var v any
+	var ok bool
 	if r.base != nil {
-		return r.base(name)
+		if v, ok = r.base(name); ok {
+			return v, true
+		}
 	}
-	return nil, false
+	// a key or index inside a map or list a field holds, such as doc.items after jsonParse(...) as doc
+	segs := pathSegs(name)
+	if len(segs) < 2 || segs[0].idx >= 0 {
+		return nil, false
+	}
+	cur, ok := r.set[segs[0].key]
+	if !ok && r.base != nil {
+		cur, ok = r.base(segs[0].key)
+	}
+	for _, sg := range segs[1:] {
+		if !ok {
+			return nil, false
+		}
+		switch x := cur.(type) {
+		case map[string]any:
+			if sg.idx >= 0 {
+				return nil, false
+			}
+			cur, ok = x[sg.key]
+		case []any:
+			if sg.idx < 0 || sg.idx >= len(x) {
+				return nil, false
+			}
+			cur = x[sg.idx]
+		default:
+			return nil, false
+		}
+	}
+	return cur, ok
+}
+
+// pathSeg is one step of a field path: a key, or a list index (idx 0 or more).
+type pathSeg struct {
+	key string
+	idx int
+}
+
+// pathSegs splits a path such as doc.order.lines[1].sku or doc.`user.id`.
+func pathSegs(name string) []pathSeg {
+	var out []pathSeg
+	for i := 0; i < len(name); {
+		switch {
+		case name[i] == '.':
+			i++
+		case name[i] == '[':
+			j := strings.IndexByte(name[i:], ']')
+			n, err := strconv.Atoi(name[i+1 : i+max(j, 1)])
+			if j < 0 || err != nil {
+				return nil
+			}
+			out = append(out, pathSeg{idx: n})
+			i += j + 1
+		case name[i] == '`':
+			j := strings.IndexByte(name[i+1:], '`')
+			if j < 0 {
+				return nil
+			}
+			out = append(out, pathSeg{key: name[i+1 : i+1+j], idx: -1})
+			i += j + 2
+		default:
+			j := strings.IndexAny(name[i:], ".[`")
+			if j < 0 {
+				j = len(name) - i
+			}
+			out = append(out, pathSeg{key: name[i : i+j], idx: -1})
+			i += j
+		}
+	}
+	return out
 }
 
 var aggregates = map[string]bool{"count": true, "sum": true, "avg": true, "min": true, "max": true, "stddev": true, "earliest": true,
@@ -347,6 +446,9 @@ func (e *ex) eval(r *rrow, grp []*rrow) (any, bool) {
 		return e.args[i].eval(r, grp)
 	}
 	n := func(i int) (float64, bool) { v, ok := arg(i); f, fok := numOf(v); return f, ok && fok }
+	if v, present, known := evalMore(name, e, arg); known {
+		return v, present
+	}
 	switch name {
 	case "frommillis":
 		f, ok := n(0)
@@ -399,7 +501,15 @@ func (e *ex) eval(r *rrow, grp []*rrow) (any, bool) {
 		if !ok {
 			return nil, false
 		}
-		return tsval(r.ts - ((r.ts%ms)+ms)%ms), true
+		at := r.ts
+		if name == "datefloor" && len(e.args) == 2 { // a value other than @timestamp
+			if v, ok := arg(0); ok {
+				if f, ok := numOf(v); ok {
+					at = int64(f)
+				}
+			}
+		}
+		return tsval(at - ((at%ms)+ms)%ms), true
 	}
 	return nil, false
 }
@@ -555,14 +665,14 @@ func naturalCmp(a, b string) int {
 	return cmp.Compare(len(ca), len(cb))
 }
 
-// compareVals orders values as Insights sorts them: numbers by value, text by characters.
+// compareVals orders values as Insights sorts them: numbers by value, text in natural order (see naturalCmp).
 func compareVals(a, b any) int {
 	if x, ok := numOf(a); ok {
 		if y, ok := numOf(b); ok {
 			return cmp.Compare(x, y)
 		}
 	}
-	return strings.Compare(show(a), show(b))
+	return naturalCmp(show(a), show(b))
 }
 
 // ---- the query ----
@@ -693,17 +803,27 @@ func exprList(text string, at int) ([]*ex, []string, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		if err := checkCalls(e); err != nil {
+			return nil, nil, err
+		}
 		if alias != "" {
 			e.end = at + off + len(strings.TrimRight(part, " \t\r\n")) - 1 // the span runs on through "as alias"
 		}
 		es = append(es, e)
-		names = append(names, cmp.Or(alias, strings.TrimSpace(src)))
+		shown := strings.TrimSpace(src)
+		if e.kind == 'f' && strings.HasPrefix(shown, "`") { // `odd name` is shown without its backticks
+			shown = e.text
+		}
+		names = append(names, cmp.Or(alias, shown))
 		off += len(part) + 1
 	}
 	return es, names, nil
 }
 
 func parseQuery(q string) (*insights, error) {
+	if err := checkSyntax(q); err != nil {
+		return nil, err
+	}
 	out := &insights{}
 	pos := 0
 	var stats, statsCount int
@@ -729,7 +849,7 @@ func parseQuery(q string) (*insights, error) {
 			}
 			es, names, err := exprList(rest, restAt)
 			if err != nil {
-				return nil, err
+				return nil, inCommand(err, at, cmd)
 			}
 			for _, e := range es {
 				if hasAggregate(e) {
@@ -746,6 +866,15 @@ func parseQuery(q string) (*insights, error) {
 			n, err := parseExpr(rest, false)
 			if err != nil {
 				return nil, err
+			}
+			for _, f := range leaves(n) { // a call in a condition
+				if strings.Contains(f.field, "(") {
+					if e, err := parseEx(f.field, 0); err == nil {
+						if err := checkCalls(e); err != nil {
+							return nil, inCommand(err, at, cmd)
+						}
+					}
+				}
 			}
 			if verb == "filterindex" { // only a plain field compared with = or in, joined by and
 				for _, f := range leaves(n) {
@@ -769,6 +898,9 @@ func parseQuery(q string) (*insights, error) {
 			if err != nil || n < 1 {
 				return nil, fmt.Errorf("invalid limit %q", rest)
 			}
+			if n > 100000 {
+				return nil, &qerr{msg: fmt.Sprintf("Row limit exceeded. Specified: %d. Maximum: 100000", n), span: true, begin: at, end: at + len(cmd) - 1}
+			}
 			st.limit = n
 		case "dedup":
 			for _, f := range strings.Split(rest, ",") {
@@ -785,7 +917,7 @@ func parseQuery(q string) (*insights, error) {
 			aggs, by, hasBy := splitBy(rest)
 			es, names, err := exprList(aggs, restAt)
 			if err != nil {
-				return nil, err
+				return nil, inCommand(err, at, cmd)
 			}
 			for _, e := range es {
 				if err := checkAggregates(e); err != nil {
@@ -796,7 +928,7 @@ func parseQuery(q string) (*insights, error) {
 			if hasBy {
 				byAt := restAt + len(aggs) + 2
 				if st.by, st.byName, err = exprList(by, byAt); err != nil {
-					return nil, err
+					return nil, inCommand(err, at, cmd)
 				}
 				for _, b := range st.by {
 					if b.kind == 'c' && strings.EqualFold(b.text, "bin") && len(b.args) == 1 {
@@ -817,7 +949,7 @@ func parseQuery(q string) (*insights, error) {
 		case "unnest":
 			f := strings.Fields(rest)
 			if len(f) != 3 || !strings.EqualFold(f[1], "into") {
-				return nil, &qerr{msg: "unexpected symbol found <EOF> at line 1 and position " + strconv.Itoa(at+len(cmd)+1)}
+				return nil, &qerr{msg: "unexpected symbol found <EOF>", line: 1, col: len(q)}
 			}
 			st.list, st.into = []string{f[0]}, f[2]
 			out.shown = append(out.shown, f[2])
@@ -830,6 +962,11 @@ func parseQuery(q string) (*insights, error) {
 			for _, o := range strings.Split(m[4], ",") {
 				st.lookup.out = append(st.lookup.out, strings.TrimSpace(o))
 			}
+		case "diff", "anomaly": // both read the output of pattern, which pogi does not run
+			if !slices.ContainsFunc(out.stages, func(o *stage) bool { return o.verb == "pattern" }) {
+				return nil, compileErr("%s compilation Failed : %s operation has to be used after Pattern", strings.ToUpper(verb[:1])+verb[1:], strings.ToUpper(verb[:1])+verb[1:])
+			}
+			return nil, fmt.Errorf("pogi runs the fields, filter, sort, limit, dedup, display, parse, stats, unnest and lookup commands, not %q", verb)
 		default:
 			return nil, fmt.Errorf("pogi runs the fields, filter, sort, limit, dedup, display, parse, stats, unnest and lookup commands, not %q", verb)
 		}
@@ -839,6 +976,11 @@ func parseQuery(q string) (*insights, error) {
 		return nil, compileErr("Maximum 10 stats commands are allowed")
 	}
 	if stats > 0 {
+		for _, st := range out.stages[:statsCount] { // dedup is reported before a misplaced sort or limit
+			if st.verb == "dedup" {
+				return nil, compileErr("Dedup cannot be used before stats")
+			}
+		}
 		for i, st := range out.stages[:statsCount] {
 			switch st.verb {
 			case "sort", "limit":
@@ -981,7 +1123,7 @@ func (ps *parseSpec) extract(r *rrow) {
 
 // fields resolves Insights fields of one event: @-fields, then JSON keys of the message.
 func fields(g *Group, stream string, e event) func(string) (any, bool) {
-	var doc any
+	var doc, made any
 	parsed := false
 	return func(name string) (any, bool) {
 		switch name {
@@ -999,6 +1141,12 @@ func fields(g *Group, stream string, e event) func(string) (any, bool) {
 		if !parsed {
 			parsed = true
 			_ = json.Unmarshal([]byte(e.M), &doc)
+			if e.X != "" {
+				_ = json.Unmarshal([]byte(e.X), &made)
+			}
+		}
+		if made != nil { // a transformed event is read from what the transformer made, not from the raw message
+			return lookup(made, name)
 		}
 		return lookup(doc, name)
 	}
@@ -1161,9 +1309,11 @@ func (s *stage) apply(rows []*rrow, tables map[string]*Lookup, aggregated *bool)
 	case "unnest":
 		var out []*rrow
 		for _, r := range rows {
-			v, _ := r.get(s.list[0])
+			v, ok := r.get(s.list[0])
 			l, isList := v.([]any)
-			if !isList {
+			if ok && !isList { // a map or a string counts as a list of one
+				l = []any{v}
+			} else if len(l) == 0 {
 				out = append(out, r)
 				continue
 			}

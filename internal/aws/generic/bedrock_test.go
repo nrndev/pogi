@@ -3,13 +3,26 @@ package generic_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrock"
 	"github.com/aws/aws-sdk-go-v2/service/bedrock/types"
+	"github.com/aws/smithy-go"
 	"github.com/nrndev/pogi"
 )
+
+// A guardrail id that is neither lowercase letters and digits nor a guardrail ARN fails the model's pattern
+// (recorded: ValidationException naming guardrailIdentifier).
+func TestBedrockGuardrailIdentifierPattern(t *testing.T) {
+	c := bedrock.NewFromConfig(aiStart(t, pogi.Config{}))
+	_, err := c.GetGuardrail(context.Background(), &bedrock.GetGuardrailInput{GuardrailIdentifier: aws.String("nonexistent-guardrail-id-00000")})
+	var ae smithy.APIError
+	if !errors.As(err, &ae) || ae.ErrorCode() != "ValidationException" || !strings.Contains(ae.ErrorMessage(), "at 'guardrailIdentifier' failed to satisfy constraint") {
+		t.Fatalf("got %v", err)
+	}
+}
 
 func TestBedrockGuardrail(t *testing.T) {
 	ctx := context.Background()

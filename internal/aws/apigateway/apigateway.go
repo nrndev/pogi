@@ -28,6 +28,7 @@ type Service struct {
 
 	cacheMu sync.Mutex
 	cache   map[string]*cacheEntry // stage cache entries (not saved)
+	authc   map[string]*authEntry  // authorizer results by stage, authorizer and identity (not saved)
 	buckets map[string]*bucket     // throttle buckets (not saved; guarded by mu)
 	usage   map[string]*usage      // quota counters by plan and key (not saved; guarded by mu)
 }
@@ -46,8 +47,9 @@ type state struct {
 	VpcLinks  map[string]*vpcEntry        `json:"vpcLinks"`            // VPC links by id
 	Remaining map[string]map[string]int   `json:"remaining,omitempty"` // usage plan id → API key id → remaining quota
 
-	Domains     map[string]*domain     `json:"domains"`     // v1 custom domain names by name
-	HTTPDomains map[string]*httpDomain `json:"httpDomains"` // v2 custom domain names by name
+	Domains     map[string]*domain      `json:"domains"`          // v1 custom domain names by name
+	HTTPDomains map[string]*httpDomain  `json:"httpDomains"`      // v2 custom domain names by name
+	Assocs      map[string]*DomainAssoc `json:"assocs,omitempty"` // domain name access associations by ARN
 }
 
 func newState() state {
@@ -111,7 +113,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) Reset() {
 	s.cacheMu.Lock()
-	s.cache = nil
+	s.cache, s.authc = nil, nil
 	s.cacheMu.Unlock()
 	s.mu.Lock()
 	s.st = newState()
@@ -269,6 +271,7 @@ func clone[T any](v *T) *T {
 type patchOp struct {
 	Op    string `json:"op"`
 	Path  string `json:"path"`
+	From  string `json:"from"`
 	Value string `json:"value"`
 }
 
@@ -289,8 +292,16 @@ func patch(r *http.Request, v any) error {
 	if _, ok := v.(*ApiKey); ok {
 		in.PatchOperations = slices.DeleteFunc(in.PatchOperations, func(op patchOp) bool { return op.Path == "/stages" })
 	}
+	if _, ok := v.(*UsagePlan); ok { // patchPlan has done these
+		in.PatchOperations = slices.DeleteFunc(in.PatchOperations, func(op patchOp) bool {
+			return op.Path == "/apiStages" && (op.Op == "add" || op.Op == "remove")
+		})
+	}
 	t := reflect.TypeOf(v)
 	if st, ok := v.(*Stage); ok {
+		if err := checkStageOps(in.PatchOperations); err != nil {
+			return err
+		}
 		in.PatchOperations = stageOps(st, in.PatchOperations)
 	}
 	b, _ := json.Marshal(v)
@@ -372,8 +383,26 @@ func stageOps(st *Stage, ops []patchOp) []patchOp {
 	escape := strings.NewReplacer("~", "~0", "/", "~1")
 	var out []patchOp
 	seeded := map[string]bool{}
+	canary, _ := st.CanarySettings.(map[string]any)
 	for _, op := range ops {
 		segs := strings.Split(strings.TrimPrefix(op.Path, "/"), "/")
+		switch {
+		case op.Op == "copy" && op.Path == "/deploymentId":
+			id, _ := canary["deploymentId"].(string)
+			out = append(out, patchOp{Op: "replace", Path: op.Path, Value: id})
+			continue
+		case op.Op == "copy": // /variables: the canary's overrides are merged in
+			over, _ := canary["stageVariableOverrides"].(map[string]any)
+			for _, k := range core.SortedKeys(over) {
+				v, _ := over[k].(string)
+				out = append(out, patchOp{Op: "replace", Path: "/variables/" + escape.Replace(k), Value: v})
+			}
+			continue
+		case op.Path == "/canarySettings/percentTraffic" && canary == nil && !seeded["canary"]:
+			seeded["canary"] = true // a first percentTraffic makes a canary on the stage's deployment
+			seed, _ := json.Marshal(map[string]any{"deploymentId": st.DeploymentID, "useStageCache": false})
+			out = append(out, patchOp{Op: "add", Path: "/canarySettings", Value: string(seed)})
+		}
 		if typeAt(reflect.TypeOf(st), segs[:1]) != nil {
 			out = append(out, op)
 			continue
@@ -388,6 +417,9 @@ func stageOps(st *Stage, ops []patchOp) []patchOp {
 		}
 		switch {
 		case field != "":
+			if boolSettings[field] {
+				op.Value = strconv.FormatBool(strings.EqualFold(op.Value, "true"))
+			}
 			key := methodKey(strings.Join(segs[:n-2], "/"))
 			if _, set := st.MethodSettings[key]; !set && !seeded[key] && op.Op != "remove" {
 				seeded[key] = true
@@ -400,6 +432,73 @@ func stageOps(st *Stage, ops []patchOp) []patchOp {
 		out = append(out, op)
 	}
 	return out
+}
+
+var boolSettings = map[string]bool{"metricsEnabled": true, "dataTraceEnabled": true, "cachingEnabled": true, "cacheDataEncrypted": true, "requireAuthorizationForCacheControl": true}
+
+const stagePathList = "/deploymentId, /description, /cacheClusterEnabled, /cacheClusterSize, /clientCertificateId, /accessLogSettings, /accessLogSettings/destinationArn, /accessLogSettings/format, " +
+	"/{resourcePath}/{httpMethod}/metrics/enabled, /{resourcePath}/{httpMethod}/logging/dataTrace, /{resourcePath}/{httpMethod}/logging/loglevel, " +
+	"/{resourcePath}/{httpMethod}/throttling/burstLimit/{resourcePath}/{httpMethod}/throttling/rateLimit/{resourcePath}/{httpMethod}/caching/ttlInSeconds, " +
+	"/{resourcePath}/{httpMethod}/caching/enabled, /{resourcePath}/{httpMethod}/caching/dataEncrypted, /{resourcePath}/{httpMethod}/caching/requireAuthorizationForCacheControl, " +
+	"/{resourcePath}/{httpMethod}/caching/unauthorizedCacheControlHeaderStrategy, /*/*/metrics/enabled, /*/*/logging/dataTrace, /*/*/logging/loglevel, " +
+	"/*/*/throttling/burstLimit /*/*/throttling/rateLimit /*/*/caching/ttlInSeconds, /*/*/caching/enabled, /*/*/caching/dataEncrypted, " +
+	"/*/*/caching/requireAuthorizationForCacheControl, /*/*/caching/unauthorizedCacheControlHeaderStrategy, /variables/{variable_name}, /tracingEnabled"
+
+// stageFields are the stage paths a replace may name besides method settings.
+var stageFields = []string{"/deploymentId", "/description", "/cacheClusterEnabled", "/cacheClusterSize", "/clientCertificateId", "/accessLogSettings",
+	"/variables", "/tracingEnabled", "/canarySettings", "/documentationVersion", "/webAclArn"}
+
+// checkStagePath refuses a replace or remove at a path that is neither a stage field nor a method setting.
+func checkStagePath(op patchOp) error {
+	segs := strings.Split(strings.TrimPrefix(op.Path, "/"), "/")
+	field := slices.ContainsFunc(stageFields, func(f string) bool { return op.Path == f || strings.HasPrefix(op.Path, f+"/") })
+	setting := len(segs) >= 4 && methodSettingFields[segs[len(segs)-2]+"/"+segs[len(segs)-1]] != ""
+	switch {
+	case op.Op == "replace" && op.Path == "/accessLogSettings":
+		return badRequest("Invalid accessLogSettings path. Must be one of : [/accessLogSettings/destinationArn, /accessLogSettings/format]")
+	case op.Op == "replace" && !field && !setting:
+		return badRequest("Invalid method setting path: %s. Must be one of: [%s]", op.Path, stagePathList)
+	case op.Op == "remove" && field && !slices.ContainsFunc([]string{"/canarySettings", "/variables", "/accessLogSettings"}, func(f string) bool { return strings.HasPrefix(op.Path, f) }):
+		return badRequest("Invalid patch path  '%s' specified for op 'remove'. Must be one of: /{resourcePath}/{httpMethod}", op.Path)
+	}
+	return nil
+}
+
+// checkStageOps refuses stage patches AWS refuses before it applies any.
+func checkStageOps(ops []patchOp) error {
+	for _, op := range ops {
+		switch op.Op {
+		case "copy":
+			if !(op.Path == "/deploymentId" && op.From == "/canarySettings/deploymentId" || op.Path == "/variables" && op.From == "/canarySettings/stageVariableOverrides") {
+				return badRequest("Invalid copy operation with path: %s and from %s. Valid copy:path are [/deploymentId, /variables] and valid copy:from are [/canarySettings/deploymentId, /canarySettings/stageVariableOverrides]", op.Path, op.From)
+			}
+		}
+		if err := checkStagePath(op); err != nil {
+			return err
+		}
+		if op.Op != "replace" {
+			continue
+		}
+		switch end := op.Path[strings.LastIndex(op.Path, "/")+1:]; {
+		case op.Path == "/canarySettings/percentTraffic":
+			if f, err := strconv.ParseFloat(op.Value, 64); err != nil || f < 0 || f > 100 {
+				return badRequest("Invalid traffic settings for stage canary. Must be between 0 and 100")
+			}
+		case strings.HasSuffix(op.Path, "/throttling/"+end) && (end == "rateLimit" || end == "burstLimit"):
+			if _, err := strconv.ParseFloat(op.Value, 64); err != nil {
+				return badRequest("Invalid throttling setting")
+			}
+		case end == "loglevel":
+			if !slices.Contains([]string{"OFF", "ERROR", "INFO"}, op.Value) {
+				return badRequest("Invalid logging level specified: %s", op.Value)
+			}
+		case end == "unauthorizedCacheControlHeaderStrategy":
+			if !slices.Contains([]string{"FAIL_WITH_403", "SUCCEED_WITH_RESPONSE_HEADER", "SUCCEED_WITHOUT_RESPONSE_HEADER"}, op.Value) {
+				return badRequest("Invalid unauthorized cache control header strategy")
+			}
+		}
+	}
+	return nil
 }
 
 // methodKey is the key AWS stores a method's settings under: the resource path with its slashes written ~1, then the
@@ -453,10 +552,11 @@ func coerce(t reflect.Type, s string) any {
 		case reflect.String:
 			return s
 		case reflect.Bool:
-			if b, err := strconv.ParseBool(s); err == nil {
-				return b
-			}
+			return strings.EqualFold(s, "true") // as Java's Boolean.parseBoolean: anything else is false
 		case reflect.Int, reflect.Int32, reflect.Int64, reflect.Float32, reflect.Float64:
+			if s == "" { // an empty value unsets the number
+				return nil
+			}
 			if f, err := strconv.ParseFloat(s, 64); err == nil {
 				return f
 			}

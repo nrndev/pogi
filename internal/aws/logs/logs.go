@@ -30,7 +30,8 @@ type Service struct {
 	rpc     *core.RPC
 	mu      sync.Mutex
 	st      state
-	queries []*query // recent Logs Insights queries, not persisted
+	queries []*query       // recent Logs Insights queries, not persisted
+	tails   map[*tail]bool // open Live Tail sessions, not persisted
 }
 
 type state struct {
@@ -48,6 +49,7 @@ type Group struct {
 	Retention        int                      `json:"retention,omitempty"` // days; 0 keeps events forever
 	KmsKeyID         string                   `json:"kmsKeyId,omitempty"`
 	Protected        bool                     `json:"protected,omitempty"` // deletion protection
+	BearerToken      bool                     `json:"bearerToken,omitempty"`
 	DataProtection   string                   `json:"dataProtection,omitempty"`
 	DataProtectionAt int64                    `json:"dataProtectionAt,omitempty"`
 	IndexPolicy      string                   `json:"indexPolicy,omitempty"`
@@ -75,6 +77,7 @@ type event struct {
 	T  int64  `json:"t"` // timestamp, epoch millis
 	In int64  `json:"n"` // ingestion time
 	M  string `json:"m"`
+	X  string `json:"x,omitempty"` // the fields the log group's transformer made from M, as JSON; kept beside the message
 }
 
 // MetricFilter publishes its metric to CloudWatch for each event its pattern matches.
@@ -123,6 +126,19 @@ func New(hub *core.Hub) *Service {
 		"DeleteLogGroup":                  core.H(s.deleteLogGroup),
 		"DescribeLogGroups":               core.H(s.describeLogGroups),
 		"PutRetentionPolicy":              core.H(s.putRetentionPolicy),
+		"AssociateKmsKey":                 core.H(s.associateKmsKey),
+		"DisassociateKmsKey":              core.H(s.disassociateKmsKey),
+		"PutBearerTokenAuthentication":    core.H(s.putBearerToken),
+		"CreateExportTask":                core.H(s.createExportTask),
+		"DescribeExportTasks":             core.H(s.describeExportTasks),
+		"CancelExportTask":                core.H(s.cancelExportTask),
+		"GetLogRecord":                    core.H(s.getLogRecord),
+		"GetLogObject":                    core.H(s.getLogObject),
+		"DescribeConfigurationTemplates":  core.H(s.describeConfigurationTemplates),
+		"CreateImportTask":                core.H(s.createImportTask),
+		"DescribeImportTasks":             core.H(s.describeImportTasks),
+		"DescribeImportTaskBatches":       core.H(s.describeImportTaskBatches),
+		"CancelImportTask":                core.H(s.cancelImportTask),
 		"DeleteRetentionPolicy":           core.H(s.deleteRetentionPolicy),
 		"CreateLogStream":                 core.H(s.createLogStream),
 		"DeleteLogStream":                 core.H(s.deleteLogStream),
@@ -220,7 +236,14 @@ func (s *Service) Info() core.Info {
 	return core.Info{Name: "logs", Cloud: core.AWS, Title: "CloudWatch Logs", Targets: []string{"Logs_20140328"}, Signing: []string{"logs"}, Protocol: "json"}
 }
 
-func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.rpc.ServeHTTP(w, r) }
+// ServeHTTP serves RPC; StartLiveTail answers with an event stream, which RPC cannot send.
+func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasSuffix(r.Header.Get("X-Amz-Target"), ".StartLiveTail") {
+		s.startLiveTail(w, r)
+		return
+	}
+	s.rpc.ServeHTTP(w, r)
+}
 
 func (s *Service) Reset() {
 	s.mu.Lock()
@@ -360,8 +383,14 @@ func page(n int, token string, size, def int) (start, end int, next string, err 
 // ---- log groups ----
 
 var (
-	groupNameRe = regexp.MustCompile(`^[.\-_/#A-Za-z0-9]{1,512}$`)
-	retentions  = []int{1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653}
+	groupNameRe    = regexp.MustCompile(`^[.\-_/#A-Za-z0-9]{1,512}$`)
+	retentionNames = func() (out []string) {
+		for _, r := range retentions {
+			out = append(out, strconv.Itoa(r))
+		}
+		return
+	}()
+	retentions = []int{1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653}
 )
 
 func (s *Service) createLogGroup(c *core.Ctx, in *struct {
@@ -449,7 +478,7 @@ func (g *Group) out() groupOut {
 			stored += int64(len(e.M)) + 26
 		}
 	}
-	return groupOut{g.Name, g.Created, g.Retention, len(g.Metrics), g.arn() + ":*", &stored, g.KmsKeyID, g.Class, g.arn(), &g.Protected, new(bool)}
+	return groupOut{g.Name, g.Created, g.Retention, len(g.Metrics), g.arn() + ":*", &stored, g.KmsKeyID, g.Class, g.arn(), &g.Protected, &g.BearerToken}
 }
 
 func (s *Service) describeLogGroups(c *core.Ctx, in *struct {
@@ -510,7 +539,7 @@ func (s *Service) putRetentionPolicy(c *core.Ctx, in *struct {
 	RetentionInDays int
 }) (any, error) {
 	if !slices.Contains(retentions, in.RetentionInDays) {
-		return nil, invalidParam("1 validation error detected: Value '%d' at 'retentionInDays' failed to satisfy constraint: Member must satisfy enum value set: %v", in.RetentionInDays, retentions)
+		return nil, invalidParam("Invalid retention value. Valid values are: [%s]", strings.Join(retentionNames, ", "))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -674,6 +703,13 @@ func (s *Service) add(g *Group, st *Stream, in []inputEvent, now int64) fanout {
 	for i, e := range in {
 		s.st.Seq++
 		evs[i] = event{ID: s.st.Seq, T: e.Timestamp, In: now, M: e.Message}
+		if len(g.Transformer) > 0 { // an event the transformer cannot read is stored as it came
+			if x, err := transform(g.Transformer, e.Message); err == nil {
+				evs[i].X = x
+			} else {
+				evs[i].X = "{}" // the transformer refused it: queries see the raw message only
+			}
+		}
 	}
 	inOrder := len(st.Events) == 0 || st.Events[len(st.Events)-1].T <= evs[0].T
 	st.Events = append(st.Events, evs...)
@@ -684,7 +720,12 @@ func (s *Service) add(g *Group, st *Stream, in []inputEvent, now int64) fanout {
 		st.Events = st.Events[n-maxEvents:]
 	}
 	st.Ingested = now
-	return fanout{g.subscribed(st.Name, evs), g.metricPuts(evs)}
+	s.feed(g, st.Name, evs)
+	puts := append(g.metricPuts(evs), g.incomingPuts(evs, now)...)
+	if !s.emfOff(g) {
+		puts = append(puts, g.emfPuts(evs)...)
+	}
+	return fanout{g.subscribed(st.Name, evs), puts}
 }
 
 // seqToken is the sequence token after n uploads: 56 digits, as AWS writes it.
@@ -700,6 +741,11 @@ func (s *Service) putLogEvents(c *core.Ctx, in *struct {
 	}
 	if !sort.SliceIsSorted(evs, func(i, j int) bool { return evs[i].Timestamp < evs[j].Timestamp }) {
 		return nil, invalidParam("Log events in a single PutLogEvents request must be in chronological order.")
+	}
+	for _, e := range evs {
+		if n := len(e.Message) + 26; n > 1<<20 { // AWS counts 26 bytes of overhead per event
+			return nil, invalidParam("Log event too large: %d bytes exceeds limit of %d", n, 1<<20)
+		}
 	}
 	now := time.Now().UnixMilli()
 	s.mu.Lock()
@@ -787,8 +833,8 @@ func (s *Service) getLogEvents(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
-	if g.Class == "INFREQUENT_ACCESS" {
-		return nil, validation("This operation is only supported on the Standard log class.")
+	if err := standardOnly(g); err != nil {
+		return nil, err
 	}
 	st := g.Streams[in.LogStreamName]
 	if st == nil {
@@ -898,6 +944,9 @@ func (s *Service) filterLogEvents(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	if err := standardOnly(g); err != nil {
+		return nil, err
+	}
 	for _, n := range in.LogStreamNames {
 		if g.Streams[n] == nil {
 			return nil, notFound("log stream")
@@ -999,6 +1048,9 @@ func (g *Group) subscribed(stream string, evs []event) []delivery {
 		}
 		var hit []event
 		for _, e := range evs {
+			if f.OnTransformed && e.X != "" && e.X != "{}" { // the filter reads, and delivers, the transformed event
+				e.M = e.X
+			}
 			if f.match(e.M) {
 				hit = append(hit, e)
 			}
@@ -1227,6 +1279,9 @@ func (s *Service) putMetricFilter(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	if err := standardOnly(g); err != nil {
+		return nil, err
+	}
 	created := time.Now().UnixMilli()
 	if old := g.Metrics[in.FilterName]; old != nil {
 		created = old.Created
@@ -1248,6 +1303,9 @@ func (s *Service) describeMetricFilters(c *core.Ctx, in *struct {
 	if in.LogGroupName != "" {
 		g, err := s.group(c, in.LogGroupName, "")
 		if err != nil {
+			return nil, err
+		}
+		if err := standardOnly(g); err != nil {
 			return nil, err
 		}
 		groups = []*Group{g}
@@ -1389,13 +1447,37 @@ func (s *Service) startQuery(c *core.Ctx, in *struct {
 	Limit                              int
 }) (any, error) {
 	if in.LogGroupName != "" && len(in.LogGroupNames) > 0 {
-		return nil, queryErr("InvalidParameterException", "Both logGroupName and logGroupNames cannot be specified at the same time")
+		return nil, invalidParam("Both logGroupName and logGroupNames cannot be specified at the same time")
 	}
 	names := append(slices.Clone(in.LogGroupNames), in.LogGroupIdentifiers...)
 	if in.LogGroupName != "" {
 		names = append(names, in.LogGroupName)
 	}
+	shown := in.QueryString // the text DescribeQueries lists
 	if len(names) == 0 {
+		if m := sourceRe.FindStringSubmatch(in.QueryString); m != nil { // SOURCE logGroups(namePrefix: [...]) | ...
+			prefixes := quotedRe.FindAllStringSubmatch(m[1], -1)
+			if len(prefixes) > 5 {
+				return nil, queryErr("MalformedQueryException", "Compile Error - Compilation Failed: Only up to 5 namePrefixes are allowed")
+			}
+			s.mu.Lock()
+			for _, g := range s.groups(c) {
+				if slices.ContainsFunc(prefixes, func(p []string) bool { return strings.HasPrefix(g.Name, p[1]) }) {
+					names = append(names, g.Name)
+				}
+			}
+			s.mu.Unlock()
+			if len(names) == 0 {
+				return nil, validation("No log groups were found for the query.")
+			}
+			shown, in.QueryString = in.QueryString, m[2]
+		}
+	}
+	if len(names) == 0 {
+		if lang := cmp.Or(in.QueryLanguage, "CWLI"); lang == "CWLI" { // the query reads as a SOURCE-less statement, and its first word cannot stand
+			first, _, _ := strings.Cut(strings.TrimSpace(in.QueryString), " ")
+			return nil, queryErr("MalformedQueryException", "Invalid syntax while using query definition snippets: unexpected symbol found %s at line 1 and position 0", first)
+		}
 		return nil, invalidParam("Specify a log group name or identifier.")
 	}
 	if in.EndTime < in.StartTime {
@@ -1431,7 +1513,10 @@ func (s *Service) startQuery(c *core.Ctx, in *struct {
 		}
 		return nil, queryErr("MalformedQueryException", "%s", msg)
 	}
-	text = append(text, in.QueryString)
+	text = append(text, shown)
+	if in.Limit > 0 { // the parameter replaces any limit command, whichever is larger
+		q.stages = slices.DeleteFunc(q.stages, func(st *stage) bool { return st.verb == "limit" })
+	}
 	if in.Limit > 0 {
 		text = append(text, fmt.Sprintf("limit %d", in.Limit))
 	}
@@ -1456,24 +1541,49 @@ func (s *Service) query(id string) (*query, error) {
 	return nil, core.Errorf(400, "ResourceNotFoundException", "Query %s does not exist.", id)
 }
 
-func (s *Service) getQueryResults(c *core.Ctx, in *struct{ QueryId string }) (any, error) {
+func (s *Service) getQueryResults(c *core.Ctx, in *struct {
+	QueryId, NextToken string
+	MaxItems           int
+}) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if in.QueryId == "" || len(in.QueryId) > 256 {
+		return nil, invalidParam("Query id is blank or exceeded max length 256")
+	}
 	q, err := s.query(in.QueryId)
 	if err != nil {
-		return nil, err
+		return nil, invalidParam("The provided queryId = %s is invalid ", in.QueryId)
 	}
 	stats := map[string]float64{"recordsMatched": q.stats.RecordsMatched, "recordsScanned": q.stats.RecordsScanned, "bytesScanned": q.stats.BytesScanned,
 		"estimatedBytesSkipped": 0, "estimatedRecordsSkipped": 0, "logGroupsScanned": float64(q.nGroups), "resultCount": float64(len(q.results))}
-	return map[string]any{"status": "Complete", "queryLanguage": q.lang, "results": q.results, "statistics": stats}, nil
+	out := map[string]any{"status": "Complete", "queryLanguage": q.lang, "results": q.results, "statistics": stats}
+	if in.MaxItems > 0 || in.NextToken != "" { // a page; the token names the query and the offset of the next row
+		start := 0
+		if in.NextToken != "" {
+			id, off, _ := strings.Cut(in.NextToken, ":")
+			n, err := strconv.Atoi(off)
+			if id != q.id || err != nil || n < 0 || n > len(q.results) {
+				return nil, queryErr("InvalidParameterException", "Invalid token for query")
+			}
+			start = n
+		}
+		end := len(q.results)
+		if in.MaxItems > 0 {
+			end = min(end, start+in.MaxItems)
+		}
+		out["results"] = q.results[start:end]
+		if end < len(q.results) {
+			out["nextToken"] = fmt.Sprintf("%s:%d", q.id, end)
+		}
+	}
+	return out, nil
 }
 
 func (s *Service) stopQuery(c *core.Ctx, in *struct{ QueryId string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.query(in.QueryId)
-	if err != nil {
-		return nil, err
+	if _, err := s.query(in.QueryId); err != nil {
+		return nil, core.Errorf(400, "ResourceNotFoundException", "The provided queryId=%s is invalid.", in.QueryId)
 	}
 	return map[string]bool{"success": false}, nil // it already finished
 }
@@ -1495,10 +1605,15 @@ func (s *Service) describeQueries(c *core.Ctx, in *struct {
 		QueryDuration int     `json:"queryDuration"`
 		UserIdentity  string  `json:"userIdentity"`
 	}
+	// AWS reads a language it does not know as CWLI, and shows what the caller wrote.
+	want, lang := in.QueryLanguage, in.QueryLanguage
+	if !slices.Contains([]string{"", "CWLI", "SQL", "PPL"}, want) {
+		want = "CWLI"
+	}
 	var all []info
 	for _, q := range slices.Backward(s.queries) {
-		if (in.LogGroupName == "" || q.group == in.LogGroupName) && (in.Status == "" || in.Status == "Complete") && (in.QueryLanguage == "" || q.lang == in.QueryLanguage) {
-			all = append(all, info{q.id, q.text, "Complete", q.created, q.group, q.lang, q.stats.BytesScanned, 0, "arn:aws:iam::" + c.Account + ":root"})
+		if (in.LogGroupName == "" || q.group == in.LogGroupName) && (in.Status == "" || in.Status == "Complete") && (want == "" || q.lang == want) {
+			all = append(all, info{q.id, q.text, "Complete", q.created, q.group, cmp.Or(lang, q.lang), q.stats.BytesScanned, 0, "arn:aws:iam::" + c.Account + ":root"})
 		}
 	}
 	start, end, next, err := page(len(all), in.NextToken, in.MaxResults, 1000)
@@ -1603,3 +1718,16 @@ func (s *Service) TaggedResources(account, region string) map[string]map[string]
 	}
 	return out
 }
+
+// standardOnly refuses reads and metric filters on an infrequent access log group.
+func standardOnly(g *Group) error {
+	if g.Class == "INFREQUENT_ACCESS" {
+		return validation("This operation is only supported on the Standard log class.")
+	}
+	return nil
+}
+
+var (
+	sourceRe = regexp.MustCompile(`(?is)^\s*SOURCE\s+logGroups\s*\(\s*namePrefix\s*:\s*\[(.*?)\]\s*\)\s*\|\s*(.*)$`)
+	quotedRe = regexp.MustCompile(`['"]([^'"]*)['"]`)
+)

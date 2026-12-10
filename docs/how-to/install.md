@@ -1,6 +1,6 @@
 ---
 title: Install pogi
-description: Install pogi v0.4.3 on macOS, Linux or Windows, or run it with Docker.
+description: Install pogi v0.4.4 on macOS, Linux or Windows, or run it with Docker.
 ---
 
 # Install pogi
@@ -17,14 +17,14 @@ brew install nrndev/tap/pogi
 
 ```bash tab="Linux (.deb)"
 # On Arm, use arm64 in place of amd64.
-curl -LO https://github.com/nrndev/pogi/releases/download/v0.4.3/pogi_0.4.3_linux_amd64.deb
-sudo apt install ./pogi_0.4.3_linux_amd64.deb
+curl -LO https://github.com/nrndev/pogi/releases/download/v0.4.4/pogi_0.4.4_linux_amd64.deb
+sudo apt install ./pogi_0.4.4_linux_amd64.deb
 ```
 
 ```bash tab="Linux (.rpm)"
 # On Arm, use arm64 in place of amd64.
-curl -LO https://github.com/nrndev/pogi/releases/download/v0.4.3/pogi_0.4.3_linux_amd64.rpm
-sudo dnf install ./pogi_0.4.3_linux_amd64.rpm
+curl -LO https://github.com/nrndev/pogi/releases/download/v0.4.4/pogi_0.4.4_linux_amd64.rpm
+sudo dnf install ./pogi_0.4.4_linux_amd64.rpm
 ```
 
 ```powershell tab="Windows (Scoop)"
@@ -47,7 +47,7 @@ docker run --rm -p 127.0.0.1:7644:7644 -p 127.0.0.1:10000-10002:10000-10002 ghcr
 
 ### Or download a binary
 
-1. Download the archive for your system from the [releases page](https://github.com/nrndev/pogi/releases). Builds exist for Linux, macOS and Windows, on Intel (amd64) and Arm (arm64). Windows gets a `.zip`. The others get a `.tar.gz`, and Linux also gets `.deb` and `.rpm` packages. Names look like `pogi_0.4.3_windows_amd64.zip`.
+1. Download the archive for your system from the [releases page](https://github.com/nrndev/pogi/releases). Builds exist for Linux, macOS and Windows, on Intel (amd64) and Arm (arm64). Windows gets a `.zip`. The others get a `.tar.gz`, and Linux also gets `.deb` and `.rpm` packages. Names look like `pogi_0.4.4_windows_amd64.zip`.
 2. Check the file against `checksums.txt`, which lists the SHA-256 sum of each file.
 3. Unpack it and put `pogi` (or `pogi.exe`) somewhere on your `PATH`. Until then, run it from its folder as `.\pogi.exe start`.
 
@@ -68,18 +68,18 @@ GitHub's release job signs every release, with no long-lived keys. You can check
 - With the GitHub CLI, check the archive's build provenance directly:
 
   ```bash
-  gh attestation verify pogi_0.4.3_linux_amd64.tar.gz -R nrndev/pogi
+  gh attestation verify pogi_0.4.4_linux_amd64.tar.gz -R nrndev/pogi
   ```
 
 - With [slsa-verifier](https://github.com/slsa-framework/slsa-verifier), check the archive against the release's SLSA provenance
   (a signed record of how and from what source it was built). Download `pogi.intoto.jsonl` from the release too:
 
   ```bash
-  slsa-verifier verify-artifact pogi_0.4.3_linux_amd64.tar.gz --provenance-path pogi.intoto.jsonl \
-    --source-uri github.com/nrndev/pogi --source-tag v0.4.3
+  slsa-verifier verify-artifact pogi_0.4.4_linux_amd64.tar.gz --provenance-path pogi.intoto.jsonl \
+    --source-uri github.com/nrndev/pogi --source-tag v0.4.4
   ```
 
-The Docker image is signed the same way: `cosign verify ghcr.io/nrndev/pogi:0.4.3` with the same two certificate flags.
+The Docker image is signed the same way: `cosign verify ghcr.io/nrndev/pogi:0.4.4` with the same two certificate flags.
 
 ## 2. Check that it works
 
@@ -88,7 +88,7 @@ pogi version
 ```
 
 ```text title="Output"
-pogi 0.4.3
+pogi 0.4.4
 ```
 
 ## 3. Start it

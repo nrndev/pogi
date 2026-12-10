@@ -27,7 +27,7 @@ import (
 // A reference to nothing prints as an empty string (AWS does too, where plain
 // Velocity prints the reference text).
 // ponytail: no #macro, #include, #parse or #evaluate (AWS does not offer the
-// first three either), and no setting of a property ($a.b = 1); add on demand.
+// first three either), and a property is set only in a map (#set($a.b = 1)); add on demand.
 
 // ---- values ----
 // Values are nil, bool, int64, float64, string, *vmap, *vlist and vobjects.
@@ -741,6 +741,9 @@ func (in *vinput) path(p string) (any, bool) {
 		in.doc, in.ok = d, err == nil
 	}
 	if !in.ok {
+		if in.x != nil && len(bytes.TrimSpace(in.body)) > 0 {
+			in.x.badPayload = true // $input.path and $input.json over text that is not JSON fail the call
+		}
 		return nil, false
 	}
 	return jp(in.doc, p)
@@ -812,8 +815,19 @@ func (x *call) vcontext() *vmap {
 	id := newVmap()
 	id.put("sourceIp", x.context("identity.sourceIp"))
 	id.put("userAgent", x.context("identity.userAgent"))
+	for _, k := range []string{"accountId", "userArn", "caller", "user", "accessKey"} {
+		id.put(k, x.context("identity."+k))
+	}
 	m.put("identity", id)
 	m.put("authorizer", fromGo(x.auth))
+	if x.ro == nil {
+		x.ro = newVmap()
+		x.ro.put("header", newVmap())
+	}
+	m.put("responseOverride", x.ro)
+	if x.gwerr != nil {
+		m.put("error", x.gwerr)
+	}
 	now := time.Now().UTC()
 	m.put("requestTimeEpoch", now.UnixMilli())
 	m.put("requestTime", now.Format("02/Jan/2006:15:04:05 -0700"))
@@ -992,7 +1006,14 @@ type vctx struct {
 	out        *strings.Builder
 	brk, stop  bool
 	iterations int
+	loopsCut   bool // a #foreach had more than maxLoops items
 }
+
+// maxLoops is how many passes of one #foreach API Gateway runs.
+const maxLoops = 1000
+
+// errLoopsCut comes with the output of a template whose #foreach was cut at maxLoops passes.
+var errLoopsCut = errors.New("a #foreach ran past 1000 passes")
 
 type (
 	vnode func(*vctx)
@@ -1031,6 +1052,9 @@ func vtlRender(tmpl string, vars map[string]any) (out string, err error) {
 	nodes, _ := p.nodes()
 	c := &vctx{vars: vars, out: &strings.Builder{}}
 	runNodes(c, nodes)
+	if c.loopsCut {
+		return c.out.String(), errLoopsCut
+	}
 	return c.out.String(), nil
 }
 
@@ -1201,6 +1225,15 @@ func (p *vparser) block(name string) vnode {
 			p.i++
 		}
 		target := p.ident()
+		var path []string // #set($context.responseOverride.status = 418) sets a property of a map
+		for p.peek() == '.' {
+			p.i++
+			start := p.i
+			for p.i < len(p.s) && (isIdent(p.s[p.i]) || p.s[p.i] == '-') {
+				p.i++
+			}
+			path = append(path, p.s[start:p.i])
+		}
 		if p.peek() == '}' {
 			p.i++
 		}
@@ -1209,8 +1242,28 @@ func (p *vparser) block(name string) vnode {
 		p.expect(')')
 		p.eol()
 		return func(c *vctx) {
-			if v := e(c); v != nil { // Velocity leaves the variable alone when the value is null
+			v := e(c)
+			if v == nil { // Velocity leaves the variable alone when the value is null
+				return
+			}
+			if len(path) == 0 {
 				c.vars[target] = v
+				return
+			}
+			m, _ := c.vars[target].(*vmap)
+			for _, k := range path[:len(path)-1] {
+				if m == nil {
+					return
+				}
+				next, _ := m.get(k)
+				if nm, ok := next.(*vmap); ok {
+					m = nm
+				} else {
+					m = nil
+				}
+			}
+			if m != nil {
+				m.put(path[len(path)-1], v)
 			}
 		}
 	case "foreach":
@@ -1245,6 +1298,10 @@ func (p *vparser) block(name string) vnode {
 			old, hadOld := c.vars[item]
 			oldFE, hadFE := c.vars["foreach"]
 			for i, it := range items {
+				if i >= maxLoops { // API Gateway runs at most 1000 passes of one loop
+					c.loopsCut = true
+					break
+				}
 				if c.iterations++; c.iterations > maxIterations {
 					c.stop = true
 				}

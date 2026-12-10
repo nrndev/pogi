@@ -7,6 +7,42 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-10
+
+### Added
+
+- **S3: `RenameObject`** on directory buckets, with S3's checks.
+- **CloudWatch Logs: export tasks, Live Tail and KMS keys.**
+  - `CreateExportTask` writes a log group's events to S3 as gzip files, and an export can be cancelled while it waits.
+  - `StartLiveTail` streams new events as they arrive.
+  - `AssociateKmsKey` and `DisassociateKmsKey` work with pogi's KMS keys.
+  - `DescribeConfigurationTemplates` and `GetLogRecord` are added.
+
+### Changed
+
+- **S3 behaves more like S3.**
+  - Bucket ACLs given at creation and log-delivery grants are kept, and each object version has its own ACL. New buckets still have ACLs off.
+  - Lifecycle rules are checked as S3 checks them, including the S3 Express limits.
+  - `GetObjectAttributes` returns an object's parts.
+  - An SSE-KMS object's ETag is no longer the MD5 of its body, as on AWS.
+  - Directory buckets refuse versioning, notification and replication settings.
+- **CloudWatch Logs runs more of what it stores.**
+  - Logs Insights reports query syntax errors with AWS's wording and position.
+  - Grok patterns and the other transformers run on incoming events. A subscription can send the transformed event.
+  - `PutLogEvents` publishes the `AWS/Logs` usage metrics and embedded metric format metrics to CloudWatch.
+- **Lambda checks more, with AWS's wording.** Tags, aliases, event source mappings, function URLs and `AddPermission` principals are checked as AWS checks them.
+  - `DeleteFunction` with the `$LATEST` qualifier is refused.
+  - Deleting a version that an alias uses is refused with a conflict.
+  - A new event source mapping starts in the `Creating` state.
+- **API Gateway serves more like AWS.**
+  - Custom gateway responses apply per stage, and templates can override the status and headers.
+  - Gzip request bodies are read, and the default endpoint can be turned off.
+  - `GetUsage` reports what each key used and has left, and `UpdateUsage` changes it.
+  - Stage access logs reach their log group.
+  - An edge-optimized domain name needs a certificate, as on AWS.
+- **List calls refuse a page token pogi never issued.** Before, a made-up token quietly started over at page 1. Now it gets the service's own error, in many AWS, Google Cloud and Azure lists. A token past the end of a list, from a list that shrank between pages, gives an empty last page.
+- **Elastic Load Balancing checks instance ids, and AppSync checks tag keys.** `RegisterTargets` refuses an instance id that is not `i-` followed by 8 or 17 hex digits. `CreateGraphqlApi` refuses tag keys that start with `aws:`.
+
 ## [0.4.3] - 2026-12-10
 
 ### Added
@@ -503,7 +539,8 @@ at idle ([how we measured](docs/reference/benchmarks.md)).
   for Linux, macOS and Windows on amd64 and arm64. The checksums and the image are signed with
   cosign, and the archives and packages carry GitHub build attestations ([how to check a download](docs/how-to/install.md)).
 
-[Unreleased]: https://github.com/nrndev/pogi/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/nrndev/pogi/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/nrndev/pogi/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/nrndev/pogi/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/nrndev/pogi/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/nrndev/pogi/compare/v0.4.0...v0.4.1

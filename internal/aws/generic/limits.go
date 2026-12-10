@@ -95,7 +95,7 @@ type rules struct {
 }
 
 // bareNull are the "Op.member" pairs whose "must not be null" message does not say "null".
-var bareNull = map[string]bool{"GetMetricData.Period": true, "PutStorageTierPolicy.storageTier": true, "GetLogFields.dataSourceType": true}
+var bareNull = map[string]bool{"GetMetricData.Period": true, "PutStorageTierPolicy.storageTier": true, "GetLogFields.dataSourceType": true, "CancelExportTask.taskId": true}
 
 func set(names ...string) map[string]bool {
 	m := make(map[string]bool, len(names))
@@ -123,6 +123,8 @@ var (
 // javaUnicode finds Java's \uXXXX escapes, which Go writes \x{XXXX}.
 var javaUnicode = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
 
+var notWhole = regexp.MustCompile(`\(\?!\^([^()]*)\$\)`)
+
 func matches(pat, s string) bool {
 	if pat == `^(?!\s*$).+` { // Java's "not blank"; Go has no lookahead
 		return strings.TrimSpace(s) != ""
@@ -130,6 +132,9 @@ func matches(pat, s string) bool {
 	if strings.HasPrefix(pat, `^(?=[/\.\-_A-Za-z0-9]+)((?!aws\.).*)|`) { // the EventBridge source: Go has no lookahead
 		return s != "" && strings.ContainsRune(`/.-_`+"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", rune(s[0])) && !strings.HasPrefix(s, "aws.") ||
 			matches(`^\$(\.[\w_-]+(\[(\d+|\*)\])*)*$`, s)
+	}
+	if m := notWhole.FindStringSubmatch(pat); m != nil { // "(?!^X$)rest": s must not be all X (Go has no lookahead)
+		return !matches(m[1], s) && matches(notWhole.ReplaceAllString(pat, ""), s)
 	}
 	reMu.Lock()
 	re, ok := reCache[pat]
@@ -716,7 +721,7 @@ var limitSkip = map[string]map[string]bool{
 	// AWS does not enforce the 50-character bound on the keys of a TargetMaps map.
 	"ssm": {"TargetMaps": true},
 	// CloudWatch Logs checks these members itself and words their errors its own way (an empty or malformed ARN, say).
-	"logs": {"PutSubscriptionFilter.destinationArn": true, "CreateScheduledQuery.lookupTableName": true, "UpdateScheduledQuery.lookupTableName": true, "ListTagsForResource.resourceArn": true,
+	"logs": {"GetQueryResults.queryId": true, "GetQueryResults.nextToken": true, "StopQuery.queryId": true, "StartLiveTail.logGroupIdentifiers": true, "StartLiveTail.logStreamNames": true, "StartLiveTail.logStreamNamePrefixes": true, "AssociateKmsKey.logGroupName": true, "DeleteIndexPolicy.logGroupIdentifier": true, "DescribeIndexPolicies.logGroupIdentifiers": true, "PutSubscriptionFilter.destinationArn": true, "CreateScheduledQuery.lookupTableName": true, "UpdateScheduledQuery.lookupTableName": true, "ListTagsForResource.resourceArn": true,
 		"DeleteDelivery.id": true, "PutIntegration.retentionDays": true, "PutIntegration.dataSourceRoleArn": true, "PutSyslogConfiguration.vpcEndpointId": true, "DeleteSyslogConfiguration.vpcEndpointId": true, "ListAggregateLogGroupSummaries.limit": true, "ListAggregateLogGroupSummaries.dataSources": true, "ListAggregateLogGroupSummaries.logGroupNamePattern": true, "GetLogAnomalyDetector.anomalyDetectorArn": true, "DeleteLogAnomalyDetector.anomalyDetectorArn": true, "UpdateLogAnomalyDetector.anomalyDetectorArn": true,
 		"UpdateAnomaly.anomalyDetectorArn": true, "ListAnomalies.anomalyDetectorArn": true, "ListAnomalies.limit": true, "ListLogAnomalyDetectors.filterLogGroupArn": true, "DeleteScheduledQuery.identifier": true, "CreateDelivery.suffixPath": true, "UpdateDeliveryConfiguration.suffixPath": true, "GetDelivery.id": true, "UpdateDeliveryConfiguration.id": true, "DeleteDeliverySource.name": true, "DeleteDeliveryDestination.name": true, "DeleteDeliveryDestinationPolicy.deliveryDestinationName": true,
 		"DescribeDeliveries.deliverySourceNames": true, "DescribeDeliveryDestinations.names": true, "DescribeDeliverySources.names": true, "DescribeDeliverySources.resourceArns": true},

@@ -228,6 +228,13 @@ func init() {
 			return id, map[string]any{"Id": id}, err
 		},
 		del: func(c *pctx, phys string, p map[string]any) error {
+			// the plan cannot be deleted with stages on it: like AWS's own handler, take them off first
+			stages, _ := p["ApiStages"].([]any)
+			for _, st := range stages {
+				if m, ok := st.(map[string]any); ok {
+					c.rest("apigateway", "PATCH", "/usageplans/"+phys, map[string]any{"patchOperations": []map[string]any{{"op": "remove", "path": "/apiStages", "value": str(m["ApiId"]) + ":" + str(m["Stage"])}}}, nil)
+				}
+			}
 			return c.rest("apigateway", "DELETE", "/usageplans/"+phys, nil, nil)
 		},
 	})

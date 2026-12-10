@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ type Mapping struct {
 	Bisect            bool              `json:"bisect,omitempty"`
 	MaxConcurrency    int               `json:"maxConcurrency,omitempty"` // ScalingConfig.MaximumConcurrency, kept but not used to limit polling
 	OnFailure         string            `json:"onFailure,omitempty"`
+	KMSKeyArn         string            `json:"kmsKeyArn,omitempty"`
 	Topics            []string          `json:"topics,omitempty"`        // self-managed Kafka
 	Endpoints         []string          `json:"endpoints,omitempty"`     // its KAFKA_BOOTSTRAP_SERVERS
 	Access            []accessConfig    `json:"access,omitempty"`        // its SourceAccessConfigurations
@@ -49,13 +51,32 @@ func (m *Mapping) state() string {
 	return "Disabled"
 }
 
+func (m *Mapping) sqs() bool {
+	svc, _, _, _, _ := core.ParseARN(m.SourceArn)
+	return svc == "sqs"
+}
+
+// reason is the StateTransitionReason AWS gives: SQS mappings word it differently from stream ones.
+func (m *Mapping) reason() string {
+	if m.sqs() {
+		return "USER_INITIATED"
+	}
+	return "User action"
+}
+
 func (m *Mapping) json() map[string]any {
 	out := map[string]any{
 		"UUID": m.UUID, "FunctionArn": m.FunctionArn, "BatchSize": m.BatchSize,
-		"MaximumBatchingWindowInSeconds": m.Window, "State": m.state(), "StateTransitionReason": "USER_INITIATED",
-		"LastModified": core.Unix(m.Modified), "LastProcessingResult": or(m.LastResult, "No records processed"),
+		"MaximumBatchingWindowInSeconds": m.Window, "State": m.state(), "StateTransitionReason": m.reason(),
+		"LastModified":          core.Unix(m.Modified),
 		"EventSourceMappingArn": core.ARN("lambda", m.Region, m.Account, "event-source-mapping:"+m.UUID),
 		"FunctionResponseTypes": orList(m.ResponseTypes, []string{}),
+	}
+	if m.KMSKeyArn != "" {
+		out["KMSKeyArn"] = m.KMSKeyArn
+	}
+	if m.LastResult != "" || !m.sqs() { // an SQS mapping that has processed nothing leaves it out; stream mappings say so
+		out["LastProcessingResult"] = or(m.LastResult, "No records processed")
 	}
 	if m.kafka() {
 		sources := []map[string]string{}
@@ -109,8 +130,9 @@ type mappingInput struct {
 	ScalingConfig                  *struct{ MaximumConcurrency *int }
 	MaximumRetryAttempts           *int
 	BisectBatchOnFunctionError     *bool
-	DestinationConfig              *struct{ OnFailure struct{ Destination string } }
+	DestinationConfig              *struct{ OnFailure, OnSuccess struct{ Destination string } }
 	Tags                           map[string]string
+	KMSKeyArn                      *string
 
 	Topics                              []string
 	SelfManagedEventSource              *struct{ Endpoints map[string][]string }
@@ -124,7 +146,7 @@ func (s *Service) apply(c *core.Ctx, m *Mapping, in *mappingInput) error {
 	if in.FunctionName != "" {
 		f, q, err := s.function(c, in.FunctionName)
 		if err != nil {
-			return err
+			return invalid("Function does not exist")
 		}
 		m.FunctionArn = f.arn()
 		if q != "" {
@@ -144,7 +166,7 @@ func (s *Service) apply(c *core.Ctx, m *Mapping, in *mappingInput) error {
 		m.Filters = nil
 		for _, f := range in.FilterCriteria.Filters {
 			if _, err := pattern.Compile(f.Pattern); err != nil {
-				return invalid("Invalid filter pattern definition: %v", err)
+				return invalid("Invalid filter pattern definition.")
 			}
 			m.Filters = append(m.Filters, f.Pattern)
 		}
@@ -165,7 +187,16 @@ func (s *Service) apply(c *core.Ctx, m *Mapping, in *mappingInput) error {
 		m.Bisect = *in.BisectBatchOnFunctionError
 	}
 	if in.DestinationConfig != nil {
+		if svc, _, _, _, _ := core.ParseARN(m.SourceArn); in.DestinationConfig.OnSuccess.Destination != "" && (svc == "kinesis" || svc == "dynamodb") {
+			return invalid("OnSuccess configuration is not supported for event source mappings.")
+		}
 		m.OnFailure = in.DestinationConfig.OnFailure.Destination
+	}
+	if k := in.KMSKeyArn; k != nil {
+		if svc, _, _, res, ok := core.ParseARN(*k); *k != "" && (!ok || svc != "kms" || !strings.HasPrefix(res, "key/")) {
+			return invalid("Lambda was unable to use your KMS key because the KMS key ARN provided was invalid. Please check the validity of your KMS key ARN")
+		}
+		m.KMSKeyArn = *k
 	}
 	if in.SourceAccessConfigurations != nil {
 		m.Access = nil
@@ -173,7 +204,7 @@ func (s *Service) apply(c *core.Ctx, m *Mapping, in *mappingInput) error {
 			m.Access = append(m.Access, accessConfig{a.Type, a.URI})
 		}
 	}
-	if svc, _, _, res, _ := core.ParseARN(m.SourceArn); svc == "sqs" && !strings.HasSuffix(res, ".fifo") && m.BatchSize > 10 && m.Window == 0 {
+	if m.sqs() && m.BatchSize > 10 && m.Window == 0 {
 		return invalid("Maximum batch window in seconds must be greater than 0 if maximum batch size is greater than 10")
 	}
 	m.Modified = time.Now().UTC()
@@ -196,7 +227,10 @@ func (s *Service) createMapping(w http.ResponseWriter, r *http.Request, c *core.
 		return s.createKafkaMapping(w, c, &in)
 	}
 	if !ok || svc != "sqs" && svc != "dynamodb" && svc != "kinesis" {
-		return invalid("Unsupported event source %q (pogi polls SQS, DynamoDB Streams, Kinesis, Amazon MSK and self-managed Kafka)", in.EventSourceArn)
+		return invalid("Unrecognized event source. Unsupported source arn : %s", in.EventSourceArn)
+	}
+	if svc == "dynamodb" && in.StartingPosition == "AT_TIMESTAMP" {
+		return invalid("Unsupported starting position for arn type: %s", in.EventSourceArn)
 	}
 	if svc != "sqs" && in.StartingPosition == "" {
 		return invalid("1 validation error detected: Value null at 'startingPosition' failed to satisfy constraint: Member must not be null")
@@ -219,9 +253,14 @@ func (s *Service) createMapping(w http.ResponseWriter, r *http.Request, c *core.
 	s.st.Mappings[m.UUID] = m
 	out := m.json()
 	s.mu.Unlock()
+	if m.Enabled || !m.sqs() { // Create answers before the mapping is ready; a later Get says Enabled or Disabled
+		out["State"] = "Creating"
+	}
 	core.RESTJSON(w, c, 202, out)
 	return nil
 }
+
+var topicName = regexp.MustCompile(`^[^.][a-zA-Z0-9\-_.]+$`)
 
 // createKafkaMapping makes a mapping that reads a topic of an Amazon MSK cluster (EventSourceArn) or of
 // self-managed Kafka brokers. An MSK mapping looks up the cluster's broker each time it polls.
@@ -233,6 +272,8 @@ func (s *Service) createKafkaMapping(w http.ResponseWriter, c *core.Ctx, in *map
 	switch {
 	case in.EventSourceArn == "" && len(servers) == 0:
 		return invalid("SelfManagedEventSource needs Endpoints with KAFKA_BOOTSTRAP_SERVERS.")
+	case len(in.Topics) == 1 && !topicName.MatchString(in.Topics[0]):
+		return core.Errorf(400, "ValidationException", "1 validation error detected: Value '[%s]' at 'topics' failed to satisfy constraint: Member must satisfy constraint: [Member must have length less than or equal to 249, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: [^.]([a-zA-Z0-9\\-_.]+), Member must not be null]", in.Topics[0])
 	case len(in.Topics) != 1 || in.Topics[0] == "":
 		return invalid("A Kafka event source mapping reads exactly one topic: set Topics to one name.")
 	case in.BatchSize != nil && (*in.BatchSize < 1 || *in.BatchSize > 10000):
@@ -265,7 +306,7 @@ func (s *Service) mapping(id string) (*Mapping, error) {
 	if m := s.st.Mappings[id]; m != nil {
 		return m, nil
 	}
-	return nil, core.Errorf(404, "ResourceNotFoundException", "The resource you requested does not exist. (Service: Lambda, Status Code: 404, Request ID: %s)", core.UUID())
+	return nil, core.Errorf(404, "ResourceNotFoundException", "The resource you requested does not exist.")
 }
 
 func (s *Service) getMapping(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {

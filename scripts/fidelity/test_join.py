@@ -23,5 +23,16 @@ class T(unittest.TestCase):
             self.assertEqual(join.join(t / "none", t / "out2")[0], 0)  # no input: zero rows, the caller fails
 
 
+    def test_join_reads_one_shard_without_its_folder(self):
+        # With one shard, download-artifact puts wire/ and behavioral/ straight into the folder.
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            d = t / "in" / "wire"
+            d.mkdir(parents=True)
+            with open(d / "results.csv", "w", newline="") as fh:
+                csv.writer(fh).writerows([["service", "check", "result"], ["logs", "c", "passed"]])
+            self.assertEqual(join.join(t / "in", t / "out")[0], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

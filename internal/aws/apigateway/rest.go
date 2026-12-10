@@ -47,6 +47,13 @@ type EndpointConfiguration struct {
 }
 
 // restAPI is a REST API with everything under it.
+// liveSettings is what a deployment copies from the API: the stages keep serving it until the next deployment.
+type liveSettings struct {
+	Set            bool
+	Disabled       bool
+	MinCompression *int
+}
+
 type restAPI struct {
 	RestApi
 	Account     string                 `json:"account"`
@@ -55,6 +62,7 @@ type restAPI struct {
 	Deployments map[string]*Deployment `json:"deployments"`
 	Stages      map[string]*Stage      `json:"stages"`
 	Authorizers map[string]*Authorizer `json:"authorizers"`
+	Live        liveSettings           `json:"live,omitempty"` // the API-level settings the stages serve: they change with a deployment
 	// stored for templates and clients; requests are not checked against them
 	Models       map[string]*Model            `json:"models,omitempty"`           // by name
 	Validators   map[string]*RequestValidator `json:"validators,omitempty"`       // by id
@@ -159,10 +167,42 @@ type Integration struct {
 
 type IntegrationResponse struct {
 	StatusCode         string            `json:"statusCode"`
-	SelectionPattern   string            `json:"selectionPattern,omitempty"`
+	SelectionPattern   string            `json:"selectionPattern"`
 	ResponseParameters map[string]string `json:"responseParameters,omitempty"`
 	ResponseTemplates  map[string]string `json:"responseTemplates,omitempty"`
 	ContentHandling    string            `json:"contentHandling,omitempty"`
+}
+
+// nullEmpty shows a template that was set to "" as null, as AWS does.
+func nullEmpty(m map[string]string) map[string]*string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]*string, len(m))
+	for k, v := range m {
+		if v != "" {
+			out[k] = &v
+		} else {
+			out[k] = nil
+		}
+	}
+	return out
+}
+
+func (ir IntegrationResponse) MarshalJSON() ([]byte, error) {
+	type plain IntegrationResponse
+	return json.Marshal(struct {
+		plain
+		ResponseTemplates map[string]*string `json:"responseTemplates,omitempty"`
+	}{plain(ir), nullEmpty(ir.ResponseTemplates)})
+}
+
+func (in Integration) MarshalJSON() ([]byte, error) {
+	type plain Integration
+	return json.Marshal(struct {
+		plain
+		RequestTemplates map[string]*string `json:"requestTemplates,omitempty"`
+	}{plain(in), nullEmpty(in.RequestTemplates)})
 }
 
 // apiSummary is a deployment's snapshot: resource path, then verb, then the method's auth settings.
@@ -224,6 +264,7 @@ type Stage struct {
 	CanarySettings       any               `json:"canarySettings,omitempty"`
 	TracingEnabled       bool              `json:"tracingEnabled"`
 	WebAclArn            string            `json:"webAclArn,omitempty"`
+	ClientCertificateID  string            `json:"clientCertificateId,omitempty"`
 	Tags                 map[string]string `json:"tags,omitempty"`
 	CreatedDate          Time              `json:"createdDate"`
 	LastUpdatedDate      Time              `json:"lastUpdatedDate"`
@@ -308,6 +349,16 @@ func (s *Service) v1Stage(h restHandler) handler {
 	}
 }
 
+// v1Resource is v1 for PutMethod: AWS answers a missing API with the resource message.
+func (s *Service) v1Resource(h restHandler) handler {
+	return func(r *http.Request, c *core.Ctx) (int, any, error) {
+		if a := s.st.Rest[r.PathValue("api")]; a == nil || a.Account != c.Account || a.Region != c.Region {
+			return 0, nil, notFound("Invalid Resource identifier specified")
+		}
+		return s.v1(h)(r, c)
+	}
+}
+
 // view is the REST API as a read answers it: tags are {} when there are none (Create leaves them out).
 func (a *restAPI) view() *restApiView {
 	out := &restApiView{RestApi: a.RestApi, Tags: a.Tags}
@@ -321,6 +372,17 @@ func (a *restAPI) view() *restApiView {
 type restApiView struct {
 	RestApi
 	Tags map[string]string `json:"tags"`
+}
+
+// checkEnums refuses a key source or access mode AWS does not know; it runs after an update.
+func (a *RestApi) checkEnums() error {
+	if !slices.Contains([]string{"HEADER", "AUTHORIZER"}, cmp.Or(a.ApiKeySource, "HEADER")) {
+		return badRequest("Invalid Api Key Source.")
+	}
+	if !slices.Contains([]string{"", "STRICT", "BASIC"}, a.EndpointAccessMode) {
+		return badRequest("Invalid endpoint access mode")
+	}
+	return nil
 }
 
 func (a *restAPI) resource(id string) (*Resource, error) { return find(a.Resources, id, "Resource") }
@@ -339,8 +401,8 @@ func (a *restAPI) method(r *http.Request) (res *Resource, m *Method, err error) 
 // integration returns the integration of the method named in the path.
 func (a *restAPI) integration(r *http.Request) (*Integration, error) {
 	res, m, err := a.method(r)
-	if res != nil && m == nil { // a missing method has no integration either
-		return nil, notFound("Invalid Integration identifier specified")
+	if res != nil && m == nil {
+		return nil, notFound("Invalid Method identifier specified")
 	}
 	if err != nil {
 		return nil, err
@@ -371,8 +433,16 @@ func (s *Service) restRoutes() {
 		return 200, a.view(), nil
 	}))
 	s.route("PATCH "+api, "UpdateRestApi", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
+		before := a.RestApi
 		err := patch(r, &a.RestApi)
-		return 200, a.view(), err
+		if err == nil {
+			err = a.checkEnums()
+		}
+		if err != nil {
+			a.RestApi = before
+			return 0, nil, err
+		}
+		return 200, a.view(), nil
 	}))
 	s.route("PUT "+api, "PutRestApi", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
 		upd := clone(a) // a bad document leaves the API untouched
@@ -389,6 +459,17 @@ func (s *Service) restRoutes() {
 		return 200, out, nil
 	}))
 	s.route("DELETE "+api, "DeleteRestApi", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
+		var used []string
+		for _, name := range core.SortedKeys(s.st.Domains) {
+			for _, bm := range s.st.Domains[name].Mappings {
+				if bm.RestAPIID == a.ID && !slices.Contains(used, name) {
+					used = append(used, name)
+				}
+			}
+		}
+		if len(used) > 0 {
+			return 0, nil, badRequest("Deleting RestApi %s failed. Please remove all base path mappings related to the RestApi in your domains: %s", a.ID, strings.Join(used, ", "))
+		}
 		delete(s.st.Rest, a.ID)
 		return http.StatusAccepted, nil, nil
 	}))
@@ -403,7 +484,7 @@ func (s *Service) restRoutes() {
 		out, err := pageOf(r, views)
 		return 200, out, err
 	}))
-	s.route("GET "+res, "GetResource", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
+	s.route("GET "+res, "GetResource", s.v1Resource(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
 		res, err := a.resource(r.PathValue("res"))
 		if err != nil {
 			return 0, nil, err
@@ -429,7 +510,7 @@ func (s *Service) restRoutes() {
 	}))
 
 	// methods and method responses
-	s.route("PUT "+verb, "PutMethod", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
+	s.route("PUT "+verb, "PutMethod", s.v1Resource(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
 		res, m, err := a.method(r)
 		if res == nil {
 			return 0, nil, err
@@ -440,6 +521,12 @@ func (s *Service) restRoutes() {
 		m = &Method{}
 		if err := decode(r, m); err != nil {
 			return 0, nil, err
+		}
+		if !slices.Contains([]string{"GET", "PUT", "POST", "DELETE", "PATCH", "OPTIONS", "HEAD", "ANY"}, strings.ToUpper(r.PathValue("verb"))) {
+			return 0, nil, badRequest("Invalid HttpMethod specified. Valid options are GET,PUT,POST,DELETE,PATCH,OPTIONS,HEAD,ANY")
+		}
+		if id := m.RequestValidatorID; id != "" && a.Validators[id] == nil {
+			return 0, nil, badRequest("Invalid Request Validator identifier specified")
 		}
 		if (m.AuthorizationType == "CUSTOM" || m.AuthorizationType == "COGNITO_USER_POOLS") && a.Authorizers[m.AuthorizerID] == nil {
 			return 0, nil, badRequest("Invalid authorizer ID specified. Setting the authorization type to CUSTOM or COGNITO_USER_POOLS requires a valid authorizer.")
@@ -497,6 +584,14 @@ func (s *Service) restRoutes() {
 			return 0, nil, err
 		}
 		mr.StatusCode = r.PathValue("code")
+		if m.MethodResponses[mr.StatusCode] != nil {
+			return 0, nil, conflict("Response already exists for this resource")
+		}
+		for _, name := range core.SortedKeys(mr.ResponseModels) {
+			if md := mr.ResponseModels[name]; a.Models[md] == nil {
+				return 0, nil, badRequest("Invalid model identifier specified: %s", md)
+			}
+		}
 		if m.MethodResponses == nil {
 			m.MethodResponses = map[string]*MethodResponse{}
 		}
@@ -546,6 +641,9 @@ func (s *Service) restRoutes() {
 		if err := in.validate(); err != nil {
 			return 0, nil, err
 		}
+		if err := m.checkMappings(in.RequestParameters); err != nil {
+			return 0, nil, err
+		}
 		in.CacheNamespace = cmp.Or(in.CacheNamespace, res.ID)
 		m.MethodIntegration = in
 		return http.StatusCreated, in, nil
@@ -559,7 +657,9 @@ func (s *Service) restRoutes() {
 		if err != nil {
 			return 0, nil, err
 		}
-		return 200, in, patch(r, in)
+		err = patch(r, in)
+		in.hideMockConnection()
+		return 200, in, err
 	}))
 	s.route("DELETE "+integ, "DeleteIntegration", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
 		_, m, err := a.method(r)
@@ -665,7 +765,21 @@ func (s *Service) restRoutes() {
 		a.Stages[st.StageName] = st
 		return http.StatusCreated, st, nil
 	}))
-	crud1(s, api+"/stages", "Stage", func(a *restAPI) map[string]*Stage { return a.Stages }, nil)
+	crud1(s, api+"/stages", "Stage", func(a *restAPI) map[string]*Stage { return a.Stages }, func(a *restAPI, st *Stage) error {
+		var doms []string
+		for _, name := range core.SortedKeys(s.st.Domains) {
+			for _, bm := range s.st.Domains[name].Mappings {
+				if bm.RestAPIID == a.ID && bm.Stage == st.StageName {
+					doms = append(doms, name)
+					break
+				}
+			}
+		}
+		if len(doms) > 0 {
+			return badRequest("Deleting stage %s failed. Please remove all base path mappings related to the stage in your domains: %s", st.StageName, strings.Join(doms, ","))
+		}
+		return nil
+	})
 
 	// authorizers
 	s.route("POST "+api+"/authorizers", "CreateAuthorizer", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
@@ -682,6 +796,9 @@ func (s *Service) restRoutes() {
 		if t := au.AuthorizerResultTtlInSeconds; t != nil && (*t < 0 || *t > 3600) {
 			return 0, nil, badRequest(ttlRange)
 		}
+		if au.Type == "TOKEN" && au.IdentitySource != "" && !tokenSource.MatchString(au.IdentitySource) {
+			return 0, nil, badRequest("Invalid token source expression: %s. The source must be a method request header, matching 'method.request.header.[a-zA-Z0-9._-]+'", au.IdentitySource)
+		}
 		if au.Type != "COGNITO_USER_POOLS" {
 			if au.AuthorizerURI == "" {
 				return 0, nil, badRequest("URI is a required field in an Authorizer")
@@ -694,12 +811,19 @@ func (s *Service) restRoutes() {
 				au.AuthorizerResultTtlInSeconds = &ttl
 			}
 			au.AuthType = cmp.Or(au.AuthType, "custom")
+		} else {
+			au.AuthType = cmp.Or(au.AuthType, "cognito_user_pools")
 		}
 		au.ID = newID6()
 		a.Authorizers[au.ID] = au
 		return http.StatusCreated, au, nil
 	}))
-	crud1(s, api+"/authorizers", "Authorizer", func(a *restAPI) map[string]*Authorizer { return a.Authorizers }, nil)
+	crud1(s, api+"/authorizers", "Authorizer", func(a *restAPI) map[string]*Authorizer { return a.Authorizers }, func(a *restAPI, au *Authorizer) error {
+		if res, m := a.methodWhere(func(m *Method) bool { return m.AuthorizerID == au.ID }); m != nil {
+			return conflict("Cannot delete authorizer '%s', is referenced in method: %s/%s", au.Name, m.HTTPMethod, res.Path)
+		}
+		return nil
+	})
 
 	s.route("POST "+api+"/models", "CreateModel", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
 		m := &Model{}
@@ -708,6 +832,10 @@ func (s *Service) restRoutes() {
 		}
 		if m.Name == "" {
 			return 0, nil, badRequest("A model needs a name")
+		}
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(core.Body(r), &raw); string(raw["contentType"]) == `""` {
+			return 0, nil, badRequest("Invalid content type specified: ")
 		}
 		if a.Models[m.Name] != nil {
 			return 0, nil, conflict("Model name already exists for this REST API")
@@ -722,7 +850,15 @@ func (s *Service) restRoutes() {
 		a.Models[m.Name] = m
 		return http.StatusCreated, m, nil
 	}))
-	crud1(s, api+"/models", "Model", func(a *restAPI) map[string]*Model { return a.Models }, nil)
+	crud1(s, api+"/models", "Model", func(a *restAPI) map[string]*Model { return a.Models }, func(a *restAPI, md *Model) error {
+		if res, m := a.methodWhere(func(m *Method) bool { return slices.Contains(slices.Collect(maps.Values(m.RequestModels)), md.Name) }); m != nil {
+			return conflict("Cannot delete model '%s', is referenced in method request: %s/%s", md.Name, res.Path, m.HTTPMethod)
+		}
+		if res, m := a.methodWhere(func(m *Method) bool { return m.responseUses(md.Name) }); m != nil {
+			return conflict("Cannot delete model '%s', is referenced in method response: %s/%s", md.Name, res.Path, m.HTTPMethod)
+		}
+		return nil
+	})
 	s.route("POST "+api+"/requestvalidators", "CreateRequestValidator", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
 		v := &RequestValidator{}
 		if err := decode(r, v); err != nil {
@@ -735,7 +871,12 @@ func (s *Service) restRoutes() {
 		a.Validators[v.ID] = v
 		return http.StatusCreated, v, nil
 	}))
-	crud1(s, api+"/requestvalidators", "RequestValidator", func(a *restAPI) map[string]*RequestValidator { return a.Validators }, nil)
+	crud1(s, api+"/requestvalidators", "RequestValidator", func(a *restAPI) map[string]*RequestValidator { return a.Validators }, func(a *restAPI, v *RequestValidator) error {
+		if res, m := a.methodWhere(func(m *Method) bool { return m.RequestValidatorID == v.ID }); m != nil {
+			return conflict("Cannot delete Request Validator '%s' referenced in method: %s/%s", v.Name, m.HTTPMethod, res.Path)
+		}
+		return nil
+	})
 	s.gatewayResponseRoutes()
 
 	s.keyRoutes()
@@ -745,6 +886,40 @@ func (s *Service) restRoutes() {
 // crud1 serves GetXs, GetX, UpdateX (patch operations) and DeleteX of one v1
 // sub-resource kind; deletable can veto a delete.
 // look is find with the wording AWS uses for each kind: models are named, stages and validators read differently.
+// methodWhere finds the first method (in path, then verb order) that match accepts.
+func (a *restAPI) methodWhere(match func(*Method) bool) (*Resource, *Method) {
+	for _, id := range slices.SortedFunc(maps.Keys(a.Resources), func(x, y string) int { return strings.Compare(a.Resources[x].Path, a.Resources[y].Path) }) {
+		res := a.Resources[id]
+		for _, verb := range core.SortedKeys(res.ResourceMethods) {
+			if m := res.ResourceMethods[verb]; match(m) {
+				return res, m
+			}
+		}
+	}
+	return nil, nil
+}
+
+func (m *Method) responseUses(model string) bool {
+	for _, mr := range m.MethodResponses {
+		if slices.Contains(slices.Collect(maps.Values(mr.ResponseModels)), model) {
+			return true
+		}
+	}
+	return false
+}
+
+// boolQuery reads a true/false query parameter; anything else is refused as AWS does.
+func boolQuery(r *http.Request, name string) (bool, error) {
+	switch v := r.URL.Query().Get(name); v {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, core.Errorf(400, "SerializationException", "'%s' can not be converted to Boolean", v)
+	}
+}
+
 func look[T any](m map[string]*T, id, name string) (*T, error) {
 	switch name {
 	case "Model":
@@ -796,6 +971,8 @@ func crud1[T any](s *Service, path, name string, of func(*restAPI) map[string]*T
 		if au, ok := any(v).(*Authorizer); ok && err == nil {
 			if t := au.AuthorizerResultTtlInSeconds; t != nil && (*t < 0 || *t > 3600) {
 				err = badRequest(ttlRange)
+			} else if au.Type != "COGNITO_USER_POOLS" && (t != nil && *t != 0) && strings.TrimSpace(au.IdentitySource) == "" {
+				err = badRequest("Invalid request input")
 			}
 			if err != nil {
 				*v = before
@@ -808,6 +985,9 @@ func crud1[T any](s *Service, path, name string, of func(*restAPI) map[string]*T
 				} else if al.DestinationArn != "" && !strings.HasPrefix(al.DestinationArn, "arn:") {
 					err = badRequest("Invalid ARN specified in the request. ARNs must start with 'arn:': %s", al.DestinationArn)
 				}
+			}
+			if id := st.ClientCertificateID; err == nil && id != "" && (s.st.Certs[id] == nil || s.st.Certs[id].Account != c.Account) {
+				err = badRequest("Invalid client certificate id specified")
 			}
 			if err != nil {
 				*v = before
@@ -834,6 +1014,8 @@ func crud1[T any](s *Service, path, name string, of func(*restAPI) map[string]*T
 
 const ttlRange = "Authorizer result TTL outside allowable range. TTL must be between 0 and 3600 seconds."
 
+var tokenSource = regexp.MustCompile(`^method\.request\.header\.[a-zA-Z0-9._-]+$`)
+
 var methodParam = regexp.MustCompile(`^method\.request\.(querystring|header|path)\.[^.]+$`)
 
 var versionKey = regexp.MustCompile(`"(swagger|openapi)"\s*:`)
@@ -858,14 +1040,27 @@ func keyView(k *ApiKey) any {
 func (s *Service) checkPlan(c *core.Ctx, p *UsagePlan) error {
 	if q, ok := p.Quota.(map[string]any); ok {
 		period, _ := q["period"].(string)
+		if period != "" && !slices.Contains([]string{"DAY", "WEEK", "MONTH"}, period) {
+			return badRequest("Invalid Usage Plan quota period specified. Must be one of [DAY, WEEK, MONTH]")
+		}
 		if lim, ok := q["limit"].(float64); ok && lim < 0 {
 			return badRequest("Usage Plan quota limit must be a non-negative numeric")
 		}
 		off, _ := q["offset"].(float64)
+		if period == "DAY" && off != 0 {
+			return badRequest("Usage Plan quota offset must be zero in the DAY period")
+		}
 		if max := map[string]float64{"WEEK": 6, "MONTH": 27}[period]; period != "" && (off < 0 || off > max) {
 			return badRequest("Usage Plan quota offset must be between 0 and %d inclusive in the %s period", int(max), period)
 		}
 		q["offset"] = off
+	}
+	if t, ok := p.Throttle.(map[string]any); ok {
+		rate, _ := t["rateLimit"].(float64)
+		burst, _ := t["burstLimit"].(float64)
+		if rate < 0 || burst < 0 {
+			return badRequest("Usage Plan throttle rate limit and burst limit must be numeric and greater than zero")
+		}
 	}
 	for _, st := range p.ApiStages {
 		a := s.st.Rest[st.ApiID]
@@ -887,7 +1082,11 @@ func (s *Service) checkPlan(c *core.Ctx, p *UsagePlan) error {
 
 // stageKey is "<api id>/<stage>" for a stage of one of the caller's REST APIs.
 func (s *Service) stageKey(c *core.Ctx, api, stage string) (string, error) {
-	if a := s.st.Rest[api]; a == nil || a.Account != c.Account || a.Region != c.Region || a.Stages[stage] == nil {
+	a := s.st.Rest[api]
+	if a == nil || a.Account != c.Account || a.Region != c.Region {
+		return "", notFound("Invalid API identifier specified %s:%s", c.Account, api)
+	}
+	if a.Stages[stage] == nil {
 		return "", notFound("Invalid stage identifier specified")
 	}
 	return api + "/" + stage, nil
@@ -972,6 +1171,10 @@ func (s *Service) keyRoutes() {
 		return &out
 	}
 	s.route("GET /apikeys", "GetApiKeys", func(r *http.Request, c *core.Ctx) (int, any, error) {
+		show, err := boolQuery(r, "includeValues")
+		if err != nil {
+			return 0, nil, err
+		}
 		list := []*ApiKey{}
 		for _, id := range core.SortedKeys(s.st.Keys) {
 			if _, err := owned(s.st.Keys, s.st.KeyOwner, c.Account, id, ""); err != nil {
@@ -980,7 +1183,7 @@ func (s *Service) keyRoutes() {
 			if n := r.URL.Query().Get("name"); n != "" && !strings.HasPrefix(s.st.Keys[id].Name, n) {
 				continue
 			}
-			list = append(list, withValue(s.st.Keys[id], r.URL.Query().Get("includeValues") == "true"))
+			list = append(list, withValue(s.st.Keys[id], show))
 		}
 		out, err := pageOf(r, list)
 		return 200, out, err
@@ -990,7 +1193,11 @@ func (s *Service) keyRoutes() {
 		if err != nil {
 			return 0, nil, err
 		}
-		return 200, keyView(withValue(k, r.URL.Query().Get("includeValue") == "true")), nil
+		show, err := boolQuery(r, "includeValue")
+		if err != nil {
+			return 0, nil, err
+		}
+		return 200, keyView(withValue(k, show)), nil
 	})
 	s.route("PATCH /apikeys/{id}", "UpdateApiKey", func(r *http.Request, c *core.Ctx) (int, any, error) {
 		k, err := owned(s.st.Keys, s.st.KeyOwner, c.Account, r.PathValue("id"), "API Key")
@@ -1029,7 +1236,11 @@ func (s *Service) keyRoutes() {
 		}
 		p.ID = newID()
 		s.st.Plans[p.ID], s.st.PlanOwner[p.ID] = p, c.Account
-		return http.StatusCreated, p, nil
+		out := struct { // the create answer leaves out empty tags; reads show {}
+			*UsagePlan
+			Tags map[string]string `json:"tags,omitempty"`
+		}{p, p.Tags}
+		return http.StatusCreated, out, nil
 	})
 	s.route("GET /usageplans", "GetUsagePlans", func(r *http.Request, c *core.Ctx) (int, any, error) {
 		mine := map[string]*UsagePlan{}
@@ -1054,11 +1265,25 @@ func (s *Service) keyRoutes() {
 		if err != nil {
 			return 0, nil, err
 		}
-		return 200, p, patch(r, p)
+		before := *p
+		before.ApiStages = slices.Clone(p.ApiStages)
+		err = s.patchPlan(r, p)
+		if err == nil {
+			err = s.checkPlan(c, p)
+		}
+		if err != nil {
+			*p = before
+			return 0, nil, err
+		}
+		return 200, p, nil
 	})
 	s.route("DELETE /usageplans/{id}", "DeleteUsagePlan", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		if _, err := s.plan(c.Account, r.PathValue("id")); err != nil {
+		p, err := s.plan(c.Account, r.PathValue("id"))
+		if err != nil {
 			return 0, nil, err
+		}
+		if len(p.ApiStages) > 0 {
+			return 0, nil, badRequest("Cannot delete Usage Plan %s because there are API Stages associated with it, including %s:%s", p.ID, p.ApiStages[0].ApiID, p.ApiStages[0].Stage)
 		}
 		delete(s.st.Plans, r.PathValue("id"))
 		delete(s.st.PlanOwner, r.PathValue("id"))
@@ -1091,19 +1316,21 @@ func (s *Service) keyRoutes() {
 		return http.StatusCreated, planKey(k), nil
 	})
 	s.route("GET /usageplans/{id}/keys", "GetUsagePlanKeys", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		if _, err := s.plan(c.Account, r.PathValue("id")); err != nil {
-			return 0, nil, err
-		}
 		list := []any{}
+		if _, err := s.plan(c.Account, r.PathValue("id")); err != nil {
+			return 200, map[string]any{"item": list}, nil // AWS lists no keys for a plan that is gone
+		}
 		for _, id := range s.st.PlanKeys[r.PathValue("id")] {
-			list = append(list, planKey(s.st.Keys[id]))
+			if k := s.st.Keys[id]; strings.HasPrefix(k.Name, r.URL.Query().Get("name")) {
+				list = append(list, planKey(k))
+			}
 		}
 		out, err := pageOf(r, list)
 		return 200, out, err
 	})
 	s.route("GET /usageplans/{id}/keys/{key}", "GetUsagePlanKey", func(r *http.Request, c *core.Ctx) (int, any, error) {
 		if _, err := s.plan(c.Account, r.PathValue("id")); err != nil {
-			return 0, nil, err
+			return 0, nil, notFound("Invalid API Key identifier specified") // AWS looks the key up first
 		}
 		if !slices.Contains(s.st.PlanKeys[r.PathValue("id")], r.PathValue("key")) {
 			if s.st.Keys[r.PathValue("key")] == nil {
@@ -1119,6 +1346,9 @@ func (s *Service) keyRoutes() {
 		}
 		keys := s.st.PlanKeys[r.PathValue("id")]
 		if !slices.Contains(keys, r.PathValue("key")) {
+			if s.st.Keys[r.PathValue("key")] == nil {
+				return 0, nil, notFound("Invalid API Key identifier specified")
+			}
 			return 0, nil, notFound("Invalid Usage Plan ID specified")
 		}
 		s.st.PlanKeys[r.PathValue("id")] = slices.DeleteFunc(keys, func(k string) bool { return k == r.PathValue("key") })
@@ -1133,6 +1363,19 @@ func (s *Service) createRestApi(r *http.Request, c *core.Ctx) (int, any, error) 
 		c.Op = "ImportRestApi"
 	} else if err := decode(r, &in); err != nil {
 		return 0, nil, err
+	}
+	if !importing {
+		var raw map[string]json.RawMessage
+		json.Unmarshal(core.Body(r), &raw)
+		if in.Name == "" {
+			return 0, nil, badRequest("Name cannot be an empty string")
+		}
+		if d, ok := raw["description"]; ok && string(d) == `""` {
+			return 0, nil, badRequest("Description cannot be an empty string")
+		}
+		if ec := in.EndpointConfiguration; ec != nil && slices.ContainsFunc(ec.Types, func(t string) bool { return !slices.Contains([]string{"PRIVATE", "EDGE", "REGIONAL"}, t) }) {
+			return 0, nil, core.Errorf(400, "ValidationException", "1 validation error detected: Value '[%s]' at 'createRestApiInput.endpointConfiguration.types' failed to satisfy constraint: Member must satisfy constraint: [Member must satisfy enum value set: [PRIVATE, EDGE, REGIONAL]]", strings.Join(ec.Types, ", "))
+		}
 	}
 	if in.SecurityPolicy == "TLS_1_2" && in.EndpointConfiguration != nil && !slices.Contains(in.EndpointConfiguration.Types, "EDGE") {
 		return 0, nil, badRequest("Specified security policy is not supported: TLS_1_2")
@@ -1222,24 +1465,78 @@ func (a *restAPI) child(parent *Resource, part string) *Resource {
 	return res
 }
 
+// hideMockConnection drops the connection type of a MOCK integration: AWS never reports one.
+func (in *Integration) hideMockConnection() {
+	if in.Type == "MOCK" {
+		in.ConnectionType = ""
+	}
+}
+
+var integrationParam = regexp.MustCompile(`^integration\.request\.(querystring|header|path)\.[^.]+$`)
+
+// checkMappings refuses integration request parameters AWS refuses: a target that is not a header, query string or
+// path name, and a source that names a method request parameter the method does not declare.
+func (m *Method) checkMappings(params map[string]string) error {
+	for _, k := range core.SortedKeys(params) {
+		if !integrationParam.MatchString(k) {
+			return badRequest("Invalid mapping expression specified: Validation Result: warnings : [], errors : [Invalid mapping expression specified: %s]", k)
+		}
+		if v := params[k]; methodParam.MatchString(v) {
+			if _, ok := m.RequestParameters[v]; !ok {
+				return badRequest("Invalid mapping expression specified: Validation Result: warnings : [], errors : [Invalid mapping expression parameter specified: %s]", v)
+			}
+		}
+	}
+	return nil
+}
+
 func (in *Integration) validate() error {
 	switch in.Type {
 	case "MOCK":
 	case "AWS", "AWS_PROXY", "HTTP", "HTTP_PROXY":
-		if in.URI == "" || in.HTTPMethod == "" {
+		if in.URI != "" && in.HTTPMethod == "" {
+			return badRequest("Enumeration value for HttpMethod must be non-empty")
+		}
+		if in.URI == "" {
 			return badRequest("Integrations of type %s require a uri and an httpMethod", in.Type)
+		}
+		if strings.HasPrefix(in.URI, "arn:") && strings.HasPrefix(in.Type, "AWS") && !strings.Contains(in.URI, ":path/") && !strings.Contains(in.URI, ":action/") {
+			return badRequest("AWS ARN for integration must contain path or action")
 		}
 	default:
 		return badRequest("Invalid integration type %q: use AWS, AWS_PROXY, HTTP, HTTP_PROXY or MOCK", in.Type)
 	}
+	size := 0
+	for _, t := range in.RequestTemplates {
+		size += len(t)
+	}
+	if size > 300*1024 {
+		return badRequest("The resource being saved is too large. Consider reducing the number of modeled parameters, the number of response mappings, or perhaps the size of your VTL templates if used.")
+	}
+	if in.TimeoutInMillis != 0 && (in.TimeoutInMillis < 50 || in.TimeoutInMillis > 29000) {
+		return badRequest("Timeout should be between 50 ms and 29000 ms")
+	}
 	if in.TimeoutInMillis == 0 {
 		in.TimeoutInMillis = 29000
+	}
+	if !slices.Contains([]string{"", "WHEN_NO_MATCH", "NEVER", "WHEN_NO_TEMPLATES"}, in.PassthroughBehavior) {
+		return badRequest("Invalid PassthroughBehavior specified. Valid options are WHEN_NO_MATCH,NEVER,WHEN_NO_TEMPLATES")
+	}
+	if strings.HasPrefix(in.Type, "HTTP") && !strings.HasPrefix(in.URI, "http://") && !strings.HasPrefix(in.URI, "https://") && !strings.HasPrefix(in.URI, "${") {
+		return badRequest("Invalid HTTP endpoint specified for URI")
+	}
+	if in.Credentials != "" && !strings.HasPrefix(in.Credentials, "arn:") {
+		return badRequest("Invalid ARN specified in the request")
+	}
+	if in.ConnectionType == "VPC_LINK" && in.ConnectionID == "" {
+		return badRequest("ConnectionId should be set to the vpcLinkId or stage variable on connection type VPC_LINK")
 	}
 	if in.CacheKeyParameters == nil {
 		in.CacheKeyParameters = []string{} // AWS answers [], not a missing field
 	}
 	in.PassthroughBehavior = cmp.Or(in.PassthroughBehavior, "WHEN_NO_MATCH")
 	in.ConnectionType = cmp.Or(in.ConnectionType, "INTERNET")
+	in.hideMockConnection()
 	in.ResponseTransferMode = cmp.Or(in.ResponseTransferMode, "BUFFERED")
 	return nil
 }
@@ -1251,6 +1548,9 @@ func createDeployment(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error
 		Description      string            `json:"description"`
 		Variables        map[string]string `json:"variables"`
 		CanarySettings   map[string]any    `json:"canarySettings"`
+		TracingEnabled   *bool             `json:"tracingEnabled"`
+		CacheEnabled     *bool             `json:"cacheClusterEnabled"`
+		CacheSize        string            `json:"cacheClusterSize"`
 	}
 	if err := decode(r, &in); err != nil {
 		return 0, nil, err
@@ -1260,6 +1560,9 @@ func createDeployment(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error
 	}
 	if in.StageName != "" && !stageName.MatchString(in.StageName) {
 		return 0, nil, badRequest("Stage name only allows a-zA-Z0-9_")
+	}
+	if in.CanarySettings != nil && in.StageName == "" {
+		return 0, nil, badRequest("Invalid deployment content specified.Non null and non empty stageName must be provided for canary deployment. Provided value is null")
 	}
 	if in.CanarySettings != nil && a.Stages[in.StageName] == nil {
 		return 0, nil, badRequest("Invalid deployment content specified.Stage %s must already be created before making a canary release deployment", in.StageName)
@@ -1279,6 +1582,7 @@ func createDeployment(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error
 	now := Time(time.Now())
 	d := &Deployment{ID: newID6(), Description: in.Description, CreatedDate: now}
 	a.Deployments[d.ID] = d
+	a.Live = liveSettings{true, a.DisableExecuteApiEndpoint, a.MinimumCompressionSize}
 	snap := apiSummary{}
 	for _, res := range a.Resources {
 		for verb, m := range res.ResourceMethods {
@@ -1312,6 +1616,16 @@ func createDeployment(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error
 		if in.Variables != nil {
 			st.Variables = in.Variables
 		}
+		if in.TracingEnabled != nil {
+			st.TracingEnabled = *in.TracingEnabled
+		}
+		if in.CacheEnabled != nil {
+			st.CacheClusterEnabled = *in.CacheEnabled
+		}
+		if in.CacheSize != "" {
+			st.CacheClusterSize = in.CacheSize
+		}
+		st.defaults()
 	}
 	return http.StatusCreated, d, nil
 }
@@ -1343,6 +1657,11 @@ func (a *restAPI) load(body []byte, overwrite bool, basepath string) (warnings [
 		} `json:"components"`
 		Definitions map[string]json.RawMessage `json:"definitions"`
 		BasePath    string                     `json:"basePath"`
+		GatewayResp map[string]struct {
+			StatusCode         string            `json:"statusCode"`
+			ResponseParameters map[string]string `json:"responseParameters"`
+			ResponseTemplates  map[string]string `json:"responseTemplates"`
+		} `json:"x-amazon-apigateway-gateway-responses"`
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, badRequest("Invalid swagger definition - request body was empty")
@@ -1496,6 +1815,8 @@ func (a *restAPI) load(body []byte, overwrite bool, basepath string) (warnings [
 				in := x.Integration
 				in.Type, in.HTTPMethod = strings.ToUpper(in.Type), strings.ToUpper(in.HTTPMethod)
 				in.URI, in.Credentials = cfnVars(in.URI, a), cfnVars(in.Credentials, a)
+				in.PassthroughBehavior, in.CacheNamespace = strings.ToUpper(in.PassthroughBehavior), res.ID
+				resolveVars(a, in.RequestTemplates, in.RequestParameters)
 				if err := in.validate(); err != nil {
 					return nil, err
 				}
@@ -1506,6 +1827,7 @@ func (a *restAPI) load(body []byte, overwrite bool, basepath string) (warnings [
 					if in.IntegrationResponses == nil {
 						in.IntegrationResponses = map[string]*IntegrationResponse{}
 					}
+					resolveVars(a, ir.ResponseTemplates, ir.ResponseParameters)
 					if ir.StatusCode != "" {
 						in.IntegrationResponses[ir.StatusCode] = &ir
 					}
@@ -1517,6 +1839,14 @@ func (a *restAPI) load(body []byte, overwrite bool, basepath string) (warnings [
 			}
 			res.ResourceMethods[verb] = m
 		}
+	}
+	for _, typ := range core.SortedKeys(doc.GatewayResp) {
+		g := doc.GatewayResp[typ]
+		resolveVars(a, g.ResponseParameters, g.ResponseTemplates)
+		if a.GatewayResps == nil {
+			a.GatewayResps = map[string]*GatewayResponse{}
+		}
+		a.GatewayResps[typ] = &GatewayResponse{ResponseType: typ, StatusCode: g.StatusCode, ResponseParameters: g.ResponseParameters, ResponseTemplates: g.ResponseTemplates}
 	}
 	return warnings, nil
 }
@@ -1566,6 +1896,15 @@ func (a *restAPI) importAuthorizer(name string, sc securityScheme) string {
 
 // cfnVars fills in the CloudFormation-style variables that AWS resolves when
 // it imports a spec: ${AWS::Partition}, ${AWS::Region} and ${AWS::AccountId}.
+// resolveVars applies cfnVars to the values of the maps.
+func resolveVars(a *restAPI, maps ...map[string]string) {
+	for _, m := range maps {
+		for k, v := range m {
+			m[k] = cfnVars(v, a)
+		}
+	}
+}
+
 func cfnVars(s string, a *restAPI) string {
 	return strings.NewReplacer("${AWS::Partition}", core.Partition(a.Region), "${AWS::Region}", a.Region, "${AWS::AccountId}", a.Account).Replace(s)
 }
@@ -1615,11 +1954,14 @@ func (s *Service) importKeys(r *http.Request, c *core.Ctx) (int, any, error) {
 	}
 	ids := []string{}
 	for _, v := range order {
-		dup := false
+		dup := ""
 		for _, k := range s.st.Keys {
-			dup = dup || k.Value == v && s.st.KeyOwner[k.ID] == c.Account
+			if k.Value == v && s.st.KeyOwner[k.ID] == c.Account {
+				dup = k.ID
+			}
 		}
-		if dup {
+		if dup != "" { // a value that is already a key of the account answers that key's id
+			ids = append(ids, dup)
 			continue
 		}
 		k := byValue[v]
@@ -1652,3 +1994,29 @@ func (a *restAPI) checkSchema(schema string) error {
 }
 
 var refPattern = regexp.MustCompile(`"\$ref"\s*:\s*"#/definitions/([^"]+)"`)
+
+// patchPlan applies an UpdateUsagePlan: add and remove of "/apiStages" (value "<api id>:<stage>") are done here, the rest by patch.
+func (s *Service) patchPlan(r *http.Request, p *UsagePlan) error {
+	var in struct{ PatchOperations []patchOp }
+	if err := decode(r, &in); err != nil {
+		return err
+	}
+	for _, op := range in.PatchOperations {
+		if op.Path != "/apiStages" || op.Op != "add" && op.Op != "remove" {
+			continue
+		}
+		api, stage, _ := strings.Cut(op.Value, ":")
+		st := ApiStage{ApiID: api, Stage: stage}
+		switch i := slices.IndexFunc(p.ApiStages, func(x ApiStage) bool { return x.ApiID == api && x.Stage == stage }); {
+		case op.Op == "add" && i >= 0:
+			return conflict("Stage already associated with the usage plan")
+		case op.Op == "add":
+			p.ApiStages = append(p.ApiStages, st)
+		case i >= 0:
+			p.ApiStages = slices.Delete(p.ApiStages, i, i+1)
+		default:
+			return badRequest("Invalid patch path /apiStages: stage %s:%s is not associated with the usage plan", api, stage)
+		}
+	}
+	return patch(r, p)
+}

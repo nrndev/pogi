@@ -75,3 +75,43 @@ func TestStageCacheAndFlush(t *testing.T) {
 		t.Fatalf("after flush = %s", body)
 	}
 }
+
+// Something a method uses cannot be deleted: AWS refuses with a 409 that names the method, and the delete works once
+// the method lets go.
+func TestDeleteInUseConflicts(t *testing.T) {
+	e := setup(t)
+	api := must(e.gw.CreateRestApi(ctx, &apigateway.CreateRestApiInput{Name: aws.String("conf")}))
+	v := must(e.gw.CreateRequestValidator(ctx, &apigateway.CreateRequestValidatorInput{RestApiId: api.Id, Name: aws.String("val")}))
+	m := must(e.gw.CreateModel(ctx, &apigateway.CreateModelInput{RestApiId: api.Id, Name: aws.String("Pet"), ContentType: aws.String("application/json"), Schema: aws.String(`{"type":"object"}`)}))
+	must(e.gw.PutMethod(ctx, &apigateway.PutMethodInput{RestApiId: api.Id, ResourceId: api.RootResourceId, HttpMethod: aws.String("POST"), AuthorizationType: aws.String("NONE"),
+		RequestValidatorId: v.Id, RequestModels: map[string]string{"application/json": "Pet"}}))
+	_, err := e.gw.DeleteRequestValidator(ctx, &apigateway.DeleteRequestValidatorInput{RestApiId: api.Id, RequestValidatorId: v.Id})
+	if err == nil || !strings.Contains(err.Error(), "Cannot delete Request Validator 'val' referenced in method: POST//") {
+		t.Fatalf("validator delete = %v", err)
+	}
+	_, err = e.gw.DeleteModel(ctx, &apigateway.DeleteModelInput{RestApiId: api.Id, ModelName: m.Name})
+	if err == nil || !strings.Contains(err.Error(), "Cannot delete model 'Pet', is referenced in method request: //POST") {
+		t.Fatalf("model delete = %v", err)
+	}
+	must(e.gw.DeleteMethod(ctx, &apigateway.DeleteMethodInput{RestApiId: api.Id, ResourceId: api.RootResourceId, HttpMethod: aws.String("POST")}))
+	must(e.gw.DeleteRequestValidator(ctx, &apigateway.DeleteRequestValidatorInput{RestApiId: api.Id, RequestValidatorId: v.Id}))
+	must(e.gw.DeleteModel(ctx, &apigateway.DeleteModelInput{RestApiId: api.Id, ModelName: m.Name}))
+}
+
+// A customized gateway response shapes the error a stage answers with: its status, header and body, and a
+// type that is customized itself does not take DEFAULT_4XX's header.
+func TestGatewayResponseAtStage(t *testing.T) {
+	e := setup(t)
+	id := e.mockAPI(t, "gw", "ok", "NONE", "dev", `{}`)
+	must(e.gw.PutGatewayResponse(ctx, &apigateway.PutGatewayResponseInput{RestApiId: id, ResponseType: types.GatewayResponseTypeDefault4xx,
+		ResponseParameters: map[string]string{"gatewayresponse.header.X-Gw": "'d4'"}, ResponseTemplates: map[string]string{"application/json": `{"custom":$context.error.messageString}`}}))
+	url := e.url + "/_aws/execute-api/" + *id + "/dev/nope"
+	st, body, h := call(t, "GET", url, "", nil)
+	if st != 403 || body != `{"custom":"Missing Authentication Token"}` || h.Get("X-Gw") != "d4" {
+		t.Fatalf("default 4xx: %d %s %v", st, body, h)
+	}
+	must(e.gw.PutGatewayResponse(ctx, &apigateway.PutGatewayResponseInput{RestApiId: id, ResponseType: types.GatewayResponseTypeMissingAuthenticationToken, StatusCode: aws.String("404")}))
+	if st, _, h = call(t, "GET", url, "", nil); st != 404 || h.Get("X-Gw") != "" {
+		t.Fatalf("specific: %d %v", st, h)
+	}
+}
