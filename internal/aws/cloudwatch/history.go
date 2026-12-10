@@ -59,6 +59,7 @@ func configFields(a Alarm) []kv {
 	}
 	add(a.AlarmDescription != "", "alarmDescription", a.AlarmDescription)
 	f = append(f, kv{"alarmArn", a.AlarmArn}, kv{"alarmConfigurationUpdatedTimestamp", time.Time(a.AlarmConfigurationUpdatedTimestamp).UTC().Format(isoMillis)})
+	add(a.AlarmRule != "", "alarmRule", a.AlarmRule)
 	add(a.Namespace != "", "namespace", a.Namespace)
 	add(a.MetricName != "", "metricName", a.MetricName)
 	stat := a.ExtendedStatistic
@@ -114,7 +115,11 @@ func stateData(now time.Time, stat string, period int, thr float64, recent []flo
 	for _, v := range recent {
 		pts = append(pts, double(v))
 	}
-	pairs := []kv{{"version", "1.0"}, {"queryDate", now.UTC().Format(isoMillis)}, {"statistic", stat}, {"period", period}, {"recentDatapoints", pts}, {"threshold", double(thr)}}
+	pairs := []kv{{"version", "1.0"}, {"queryDate", now.UTC().Format(isoMillis)}}
+	if stat != "" { // an expression alarm names no statistic
+		pairs = append(pairs, kv{"statistic", stat})
+	}
+	pairs = append(pairs, kv{"period", period}, kv{"recentDatapoints", pts}, kv{"threshold", double(thr)})
 	if unknown > 0 {
 		ev := []json.RawMessage{}
 		for k := range unknown {
@@ -125,11 +130,37 @@ func stateData(now time.Time, stat string, period int, thr float64, recent []flo
 	return string(object(pairs...))
 }
 
+// stateDataCited is stateData for an alarm that had datapoints: the evaluated ones are listed newest first.
+func stateDataCited(now, start time.Time, stat string, period int, thr float64, recent []float64, cited []datapointAt) string {
+	pts := []json.RawMessage{}
+	for _, v := range recent {
+		pts = append(pts, double(v))
+	}
+	ev := []json.RawMessage{}
+	for i := len(cited) - 1; i >= 0; i-- {
+		d := cited[i]
+		pairs := []kv{{"timestamp", d.t.UTC().Format(isoMillis)}}
+		if d.count != nil {
+			pairs = append(pairs, kv{"sampleCount", double(*d.count)})
+		}
+		ev = append(ev, object(append(pairs, kv{"value", double(d.v)})...))
+	}
+	pairs := []kv{{"version", "1.0"}, {"queryDate", now.UTC().Format(isoMillis)}, {"startDate", start.UTC().Format(isoMillis)}}
+	if stat != "" {
+		pairs = append(pairs, kv{"statistic", stat})
+	}
+	return string(object(append(pairs, kv{"period", period}, kv{"recentDatapoints", pts}, kv{"threshold", double(thr)}, kv{"evaluatedDatapoints", ev})...))
+}
+
 // stateHistory is the HistoryData of a StateUpdate item.
-func stateHistory(old, oldReason, state, reason, data string) string {
+func stateHistory(old, oldReason, oldData, state, reason, data string) string {
+	oldState := []kv{{"stateValue", old}, {"stateReason", oldReason}}
+	if oldData != "" {
+		oldState = append(oldState, kv{"stateReasonData", json.RawMessage(oldData)})
+	}
 	n := []kv{{"stateValue", state}, {"stateReason", reason}}
 	if data != "" {
 		n = append(n, kv{"stateReasonData", json.RawMessage(data)})
 	}
-	return string(object(kv{"version", "1.0"}, kv{"oldState", object(kv{"stateValue", old}, kv{"stateReason", oldReason})}, kv{"newState", object(n...)}))
+	return string(object(kv{"version", "1.0"}, kv{"oldState", object(oldState...)}, kv{"newState", object(n...)}))
 }

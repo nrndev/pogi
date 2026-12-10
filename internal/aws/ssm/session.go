@@ -57,6 +57,11 @@ func (s *Service) createActivation(c *core.Ctx, in *struct {
 	if !strings.Contains(trust, "ssm.amazonaws.com") {
 		return nil, validation("Nonexistent role or missing ssm service principal in trust policy: %s", core.GlobalARN("iam", "", c.Account, "role/"+in.IamRole))
 	}
+	if in.ExpirationDate > 0 {
+		if d := time.Until(time.Unix(int64(in.ExpirationDate), 0)); d <= 0 || d > 30*24*time.Hour {
+			return nil, validation("expirationDate must be greater than now and lesser than 30 days.")
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := make([]byte, 15)
@@ -138,16 +143,73 @@ func (s *Service) getCalendarState(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state := "OPEN"
+	at := time.Now().UTC()
+	if in.AtTime != "" {
+		t, err := time.Parse(time.RFC3339, in.AtTime)
+		if err != nil {
+			return nil, validation("AtTime must be an ISO 8601 date and time.")
+		}
+		at = t.UTC()
+	}
+	closed := false
+	var next time.Time
 	for _, n := range in.CalendarNames {
 		d := s.document(c, n)
-		if d == nil || d.Type != "ChangeCalendar" {
-			return nil, errNoDocument(n)
+		if d == nil {
+			return nil, core.Errorf(400, "InvalidDocument", "The specified Change Calendar Document '%s' does not exist.", n)
 		}
-		// ponytail: only the calendar's default state is read; events that open or close it are ignored.
-		if v := d.Versions[len(d.Versions)-1]; strings.Contains(v.Content, "X-CALENDAR-TYPE:DEFAULT_CLOSED") {
-			state = "CLOSED"
+		if d.Type != "ChangeCalendar" {
+			return nil, core.Errorf(400, "InvalidDocumentType", "A document exists with the name '%s', but it is not of type 'ChangeCalendar'.", n)
+		}
+		isClosed, nt := calendarState(d.Versions[len(d.Versions)-1].Content, at)
+		closed = closed || isClosed
+		if !nt.IsZero() && (next.IsZero() || nt.Before(next)) {
+			next = nt
 		}
 	}
-	return map[string]any{"State": state, "AtTime": orDefault(in.AtTime, time.Now().UTC().Format(time.RFC3339))}, nil
+	out := map[string]any{"State": map[bool]string{true: "CLOSED", false: "OPEN"}[closed], "AtTime": at.Format(time.RFC3339)}
+	if !next.IsZero() {
+		out["NextTransitionTime"] = next.Format(time.RFC3339)
+	}
+	return out, nil
+}
+
+// calendarState reads an iCalendar change calendar: closed at the time, and when that next changes. An event
+// runs from DTSTART (included) to DTEND (not included), in UTC. Repeat rules are not read.
+func calendarState(text string, at time.Time) (bool, time.Time) {
+	type span struct{ from, to time.Time }
+	var events []span
+	var cur *span
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r", ""), "\n") {
+		k, v, _ := strings.Cut(strings.TrimSpace(line), ":")
+		switch k = strings.ToUpper(k); {
+		case k == "BEGIN" && v == "VEVENT":
+			cur = &span{}
+		case k == "END" && v == "VEVENT" && cur != nil:
+			events = append(events, *cur)
+			cur = nil
+		case cur != nil && strings.HasPrefix(k, "DTSTART"):
+			cur.from, _ = time.Parse("20060102T150405Z", v)
+		case cur != nil && strings.HasPrefix(k, "DTEND"):
+			cur.to, _ = time.Parse("20060102T150405Z", v)
+		}
+	}
+	defaultClosed := strings.Contains(text, "X-CALENDAR-TYPE:DEFAULT_CLOSED")
+	closedAt := func(t time.Time) bool {
+		in := false
+		for _, e := range events {
+			in = in || (!t.Before(e.from) && t.Before(e.to))
+		}
+		return in != defaultClosed
+	}
+	now := closedAt(at)
+	var next time.Time
+	for _, e := range events {
+		for _, b := range []time.Time{e.from, e.to} {
+			if b.After(at) && closedAt(b) != now && (next.IsZero() || b.Before(next)) {
+				next = b
+			}
+		}
+	}
+	return now, next
 }

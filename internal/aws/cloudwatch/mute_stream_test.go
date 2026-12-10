@@ -115,12 +115,12 @@ func TestInsightRulesOTelAndAnomalyDetectors(t *testing.T) {
 	_, base := core.ServeTest(t, func(h *core.Hub) core.Service { return cw.New(h) })
 	c := cloudwatch.NewFromConfig(awstest.Config(t, base))
 	def := `{"Schema":{"Name":"CloudWatchLogRule","Version":1},"LogGroupNames":["/g"],"LogFormat":"JSON","Contribution":{"Keys":["$.ip"],"Filters":[]},"AggregateOn":"Count"}`
-	must(c.PutInsightRule(ctx, &cloudwatch.PutInsightRuleInput{RuleName: aws.String("r"), RuleDefinition: aws.String(def)}))
+	must(c.PutInsightRule(ctx, &cloudwatch.PutInsightRuleInput{RuleName: aws.String("rr"), RuleDefinition: aws.String(def)}))
 	_, err := c.PutInsightRule(ctx, &cloudwatch.PutInsightRuleInput{RuleName: aws.String("bad"), RuleDefinition: aws.String(`{"Schema":{"Name":"CloudWatchLogRule","Version":1}}`)})
 	if _, msg := apiCode(err); msg != "INVALID_RULE_BODY: MissingKey encountered at Contribution in the RuleBody." {
 		t.Errorf("bad rule body = %q", msg)
 	}
-	must(c.DisableInsightRules(ctx, &cloudwatch.DisableInsightRulesInput{RuleNames: []string{"r"}}))
+	must(c.DisableInsightRules(ctx, &cloudwatch.DisableInsightRulesInput{RuleNames: []string{"rr"}}))
 	if l := must(c.DescribeInsightRules(ctx, &cloudwatch.DescribeInsightRulesInput{})); len(l.InsightRules) != 1 || *l.InsightRules[0].State != "DISABLED" || *l.InsightRules[0].Schema != "CloudWatchLogRule/1" {
 		t.Errorf("rules = %+v", l.InsightRules)
 	}

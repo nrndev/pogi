@@ -2,6 +2,7 @@ package cloudwatch
 
 import (
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/nrndev/pogi/internal/core"
@@ -13,6 +14,21 @@ import (
 type streamFilter struct {
 	Namespace   string
 	MetricNames []string `json:",omitempty"`
+}
+
+var (
+	percentileStat = regexp.MustCompile(`^p(\d{1,2}(\.\d+)?)$`)
+	trimmedStat    = regexp.MustCompile(`^((TM|WM|TS)\(\d+(\.\d+)?%?:\d+(\.\d+)?%?\)|PR\(\d+(\.\d+)?:\d+(\.\d+)?\)|IQM)$`)
+)
+
+// streamStatistic reports whether a stream may add the statistic: a percentile strictly between 0 and
+// 100 anywhere, and the trimmed, winsorized and range statistics only for the json format.
+func streamStatistic(stat, format string) bool {
+	if m := percentileStat.FindStringSubmatch(stat); m != nil {
+		v, _ := strconv.ParseFloat(m[1], 64)
+		return v > 0 && v < 100
+	}
+	return format == "json" && trimmedStat.MatchString(stat)
 }
 
 type statsConfig struct {
@@ -95,6 +111,28 @@ func (s *Service) putMetricStream(c *core.Ctx, in *struct {
 			}
 		}
 	}
+	for _, f := range []struct {
+		name string
+		fs   []streamFilter
+	}{{"IncludeFilters", in.IncludeFilters}, {"ExcludeFilters", in.ExcludeFilters}} {
+		n := len(f.fs) // a filter and each metric name under it count against the same budget
+		for _, x := range f.fs {
+			n += len(x.MetricNames)
+		}
+		if n > 1000 {
+			return nil, invalid("%s greater than 1,000", f.name)
+		}
+	}
+	for _, sc := range in.StatisticsConfigurations {
+		if len(sc.AdditionalStatistics) < 1 {
+			return nil, invalid("AdditionalStatistics less than 1")
+		}
+		for _, stat := range sc.AdditionalStatistics {
+			if !streamStatistic(stat, in.OutputFormat) {
+				return nil, invalid("Unsupported statistic %s for selected OutputFormat", stat)
+			}
+		}
+	}
 	now := time.Now().UTC()
 	st := &metricStream{Name: in.Name, Account: c.Account, Region: c.Region, FirehoseArn: in.FirehoseArn, RoleArn: in.RoleArn, OutputFormat: in.OutputFormat,
 		State: "running", Include: in.IncludeFilters, Exclude: in.ExcludeFilters, Stats: in.StatisticsConfigurations,
@@ -104,9 +142,7 @@ func (s *Service) putMetricStream(c *core.Ctx, in *struct {
 	k := scope(c) + in.Name
 	if old := s.st.Streams[k]; old != nil { // an update keeps the creation time, the state and the tags
 		st.Created, st.State = old.Created, old.State
-		if in.Tags == nil {
-			st.Tags = old.Tags
-		}
+		st.Tags = old.Tags // tags only apply when the call creates the stream
 	}
 	s.st.Streams[k] = st
 	return &struct{ Arn string }{streamARN(c, in.Name)}, nil

@@ -1,6 +1,7 @@
 package ssm
 
 import (
+	"strconv"
 	"strings"
 	"time"
 
@@ -119,16 +120,61 @@ func (s *Service) syncExists(c *core.Ctx, name string) error {
 	return nil
 }
 
+type sumFilter struct {
+	Key, Type string
+	Values    []string
+}
+
+// opsFilters turns summary filters on AWS:OpsItem attributes into the filters DescribeOpsItems uses.
+func opsFilters(in []sumFilter) []opsFilter {
+	var out []opsFilter
+	for _, f := range in {
+		if k, ok := strings.CutPrefix(f.Key, "AWS:OpsItem."); ok {
+			out = append(out, opsFilter{Key: k, Operator: "Equal", Values: f.Values})
+		}
+	}
+	return out
+}
+
+// getOpsSummary answers the aggregators on OpsItems: a count of the items for each value of an attribute.
+// Other types have no data in pogi.
 func (s *Service) getOpsSummary(c *core.Ctx, in *struct {
-	SyncName string
-	Filters  []struct{ Key string }
+	SyncName    string
+	Filters     []sumFilter
+	Aggregators []struct {
+		AggregatorType, TypeName, AttributeName string
+		Filters                                 []sumFilter
+	}
 }) (any, error) {
 	for _, f := range in.Filters {
 		if !strings.Contains(f.Key, ".") {
 			return nil, core.Errorf(400, "InvalidFilter", "Invalid filter key %s. The key format must be TypeName.AttributeName, such as AWS:Application.Name.", f.Key)
 		}
 	}
-	return map[string]any{"Entities": []any{}}, s.syncExists(c, in.SyncName)
+	if err := s.syncExists(c, in.SyncName); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entities := []any{}
+	for _, a := range in.Aggregators {
+		if a.TypeName != "AWS:OpsItem" {
+			continue
+		}
+		fs := append(opsFilters(in.Filters), opsFilters(a.Filters)...)
+		counts := map[string]int{}
+		for _, o := range s.st.OpsItems {
+			if o.Account == c.Account && o.Region == c.Region && o.matches(fs) {
+				counts[o.field(a.AttributeName)]++
+			}
+		}
+		rows := []any{}
+		for _, v := range core.SortedKeys(counts) {
+			rows = append(rows, map[string]string{"Count": strconv.Itoa(counts[v]), a.AttributeName: v})
+		}
+		entities = append(entities, map[string]any{"Data": map[string]any{"AWS:OpsItem": map[string]any{"Content": rows}}})
+	}
+	return map[string]any{"Entities": entities}, nil
 }
 
 // The integrated experience (nodes across accounts) is never switched on in pogi.

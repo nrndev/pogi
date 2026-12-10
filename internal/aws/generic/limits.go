@@ -57,6 +57,7 @@ type checker struct {
 	memberMap   bool                // a structure in a map is at "<map>.<key>.member"
 	bareLen     map[string]bool     // "Op.member" pairs worded "Value at 'Name'" for a length or range failure, not a pattern failure
 	nullBare    bool                // every "must not be null" message says "Value at", not "Value null at" (Transfer)
+	memberNull  map[string]bool     // string shapes whose list message also says "Member must not be null" (Systems Manager's InstanceId)
 	errs        []string
 }
 
@@ -91,11 +92,12 @@ type rules struct {
 	memberMap   bool                // see checker.memberMap
 	bareLen     map[string]bool     // see checker.bareLen
 	nullBare    bool                // see checker.nullBare
+	memberNull  map[string]bool     // see checker.memberNull
 	raw         []byte              // the request body, for messages that print it (set per request)
 }
 
 // bareNull are the "Op.member" pairs whose "must not be null" message does not say "null".
-var bareNull = map[string]bool{"GetMetricData.Period": true, "PutStorageTierPolicy.storageTier": true, "GetLogFields.dataSourceType": true, "CancelExportTask.taskId": true}
+var bareNull = map[string]bool{"GetMetricData.Period": true, "PutStorageTierPolicy.storageTier": true, "GetLogFields.dataSourceType": true, "CancelExportTask.taskId": true, "DescribeSessions.State": true, "DescribeInstanceInformation.Key": true, "DescribeInstanceInformation.Values": true}
 
 func set(names ...string) map[string]bool {
 	m := make(map[string]bool, len(names))
@@ -150,7 +152,7 @@ func matches(pat, s string) bool {
 // AWS's message ("2 validation errors detected: Value ..."), or "" when the input is fine. rl says which
 // patterns to check and how to word the failures.
 func validate(sh *shape, in map[string]any, required bool, skip map[string]bool, rl rules, op string) string {
-	ck := &checker{required: required, skip: skip, omit: rl.omits(op), patterns: rl.patterns, bare: rl.bare, reverse: rl.reverse, op: op, raw: rl.raw, input: rl.input, coll: rl.coll, enums: rl.enums, reveal: rl.reveal, java: rl.java, ellipsis: rl.ellipsis, unsized: rl.unsized, exempt: rl.exempt, patFirst: rl.patFirst, patFirstAll: rl.patFirstAll, lenFirst: rl.lenFirst[op], zeroMin: rl.zeroMin, unchecked: rl.unchecked, order: rl.order, anchorless: rl.anchorless, plainPat: rl.plainPat, emptyBare: rl.emptyBare, floatDot: rl.floatDot, hashOrder: rl.hashOrder, memberMap: rl.memberMap, bareLen: rl.bareLen, nullBare: rl.nullBare}
+	ck := &checker{required: required, skip: skip, omit: rl.omits(op), patterns: rl.patterns, bare: rl.bare, reverse: rl.reverse, op: op, raw: rl.raw, input: rl.input, coll: rl.coll, enums: rl.enums, reveal: rl.reveal, java: rl.java, ellipsis: rl.ellipsis, unsized: rl.unsized, exempt: rl.exempt, patFirst: rl.patFirst, patFirstAll: rl.patFirstAll, lenFirst: rl.lenFirst[op], zeroMin: rl.zeroMin, unchecked: rl.unchecked, order: rl.order, anchorless: rl.anchorless, plainPat: rl.plainPat, emptyBare: rl.emptyBare, floatDot: rl.floatDot, hashOrder: rl.hashOrder, memberMap: rl.memberMap, bareLen: rl.bareLen, nullBare: rl.nullBare, memberNull: rl.memberNull}
 	ck.structure(sh, in, "")
 	switch len(ck.errs) {
 	case 0:
@@ -328,7 +330,7 @@ func (ck *checker) value(sh *shape, x any, path string) {
 		n := float64(utf8.RuneCountInString(s))
 		badPat := sh.Pattern != "" && ck.patterns[sh.Name] && !matches(sh.Pattern, s)
 		tooLong := sh.Max != nil && n > *sh.Max
-		first := badPat && (ck.patFirst[sh.Name] || ck.patFirstAll && !(ck.lenFirst && tooLong))
+		first := badPat && (ck.patFirst[sh.Name] || ck.patFirst[ck.op+"."+sh.Name] || ck.patFirstAll && !(ck.lenFirst && tooLong))
 		if first {
 			fail("satisfy regular expression pattern: " + ck.pattern(sh.Pattern))
 		}
@@ -392,6 +394,9 @@ func (ck *checker) collection(m *shape, path, what string, whole any, fail func(
 	}
 	if len(enum) > 0 {
 		rules = append(rules, "Member must satisfy enum value set: ["+strings.Join(enum, ", ")+"]")
+	}
+	if ck.memberNull[m.Name] {
+		rules = append(rules, "Member must not be null")
 	}
 	v := "Value at"
 	if !ck.omit { // a service that shows values shows the whole list or map here
@@ -660,7 +665,11 @@ func loadLimits(dir string) (*model, error) {
 	if md.Protocol == "smithy-rpc-v2-cbor" {
 		md.Protocol = "json"
 	}
-	return link(md, doc.M.Operations, doc.M.Shapes), nil
+	m := link(md, doc.M.Operations, doc.M.Shapes)
+	if f := modelPatches[dir]; f != nil { // rules the SDK model lacks (ssm_limits.go)
+		f(m)
+	}
+	return m, nil
 }
 
 // restXMLCode is the code a rest-xml service answers a bad input with.
@@ -710,16 +719,17 @@ var limitSkip = map[string]map[string]bool{
 	"cloudwatch": {"GetMetricStatistics.Statistics": true, "GetMetricStatistics.Unit": true, "GetMetricStatistics.Period": true,
 		"GetMetricStatistics.Dimensions": true, "PutMetricData.MetricData": true, "ListMetrics.RecentlyActive": true, "ListMetrics.Dimensions": true,
 		"DescribeAlarms.StateValue": true, "DescribeAlarms.AlarmTypes": true, "SetAlarmState.StateValue": true, "DescribeAlarmHistory.HistoryItemType": true,
-		"DescribeAlarmHistory.ScanBy": true, "DescribeAlarmsForMetric.Statistic": true, "PutMetricAlarm.ComparisonOperator": true, "DescribeAlarms.AlarmNames": true, "PutMetricStream.OutputFormat": true, "DescribeInsightRules.MaxResults": true},
+		"DescribeAlarmHistory.ScanBy": true, "DescribeAlarmsForMetric.Statistic": true, "PutMetricAlarm.ComparisonOperator": true, "DescribeAlarms.AlarmNames": true, "PutMetricStream.OutputFormat": true, "DescribeInsightRules.MaxResults": true,
+		"EnableInsightRules.RuleNames": true, "DisableInsightRules.RuleNames": true, "DeleteInsightRules.RuleNames": true},
 	// CodeBuild words a bad sort order, sort field and queued timeout override its own way.
 	"codebuild":   {"sortOrder": true, "ListProjects.sortBy": true, "BatchGetBuilds.ids": true, "BatchDeleteBuilds.ids": true, "CreateProject.timeoutInMinutes": true, "UpdateProject.timeoutInMinutes": true, "BatchGetProjects.names": true, "RetryBuildBatch.retryType": true, "DescribeCodeCoverages.minLineCoveragePercentage": true, "DescribeCodeCoverages.maxLineCoveragePercentage": true, "StartBuild.queuedTimeoutInMinutesOverride": true},
-	"cognito-idp": {"Session": true},
+	"cognito-idp": {"Session": true, "GetClientToken.Scopes": true, "GetClientToken.Secret": true},
 	// SNS words an empty or malformed ARN, and a bad tag key list, its own way.
 	"sns": {"CreateSMSSandboxPhoneNumber.PhoneNumber": true, "ListTagsForResource.ResourceArn": true, "UntagResource.TagKeys": true},
 	// Athena checks the size of a capacity reservation itself ("Capacity must be requested in increments of 4.").
 	"athena": {"CreateCapacityReservation.TargetDpus": true, "UpdateCapacityReservation.TargetDpus": true},
 	// AWS does not enforce the 50-character bound on the keys of a TargetMaps map.
-	"ssm": {"TargetMaps": true},
+	"ssm": {"TargetMaps": true, "CreateAssociationBatch.Name": true, "AddTagsToResource.ResourceType": true, "AddTagsToResource.Tags": true},
 	// CloudWatch Logs checks these members itself and words their errors its own way (an empty or malformed ARN, say).
 	"logs": {"GetQueryResults.queryId": true, "GetQueryResults.nextToken": true, "StopQuery.queryId": true, "StartLiveTail.logGroupIdentifiers": true, "StartLiveTail.logStreamNames": true, "StartLiveTail.logStreamNamePrefixes": true, "AssociateKmsKey.logGroupName": true, "DeleteIndexPolicy.logGroupIdentifier": true, "DescribeIndexPolicies.logGroupIdentifiers": true, "PutSubscriptionFilter.destinationArn": true, "CreateScheduledQuery.lookupTableName": true, "UpdateScheduledQuery.lookupTableName": true, "ListTagsForResource.resourceArn": true,
 		"DeleteDelivery.id": true, "PutIntegration.retentionDays": true, "PutIntegration.dataSourceRoleArn": true, "PutSyslogConfiguration.vpcEndpointId": true, "DeleteSyslogConfiguration.vpcEndpointId": true, "ListAggregateLogGroupSummaries.limit": true, "ListAggregateLogGroupSummaries.dataSources": true, "ListAggregateLogGroupSummaries.logGroupNamePattern": true, "GetLogAnomalyDetector.anomalyDetectorArn": true, "DeleteLogAnomalyDetector.anomalyDetectorArn": true, "UpdateLogAnomalyDetector.anomalyDetectorArn": true,
