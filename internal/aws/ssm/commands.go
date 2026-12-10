@@ -2,6 +2,8 @@ package ssm
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -397,15 +399,42 @@ func (s *Service) applyAssociation(c *core.Ctx, a *Association, d *Document) {
 	})
 }
 
+// checkParams refuses parameters the document does not take, a value outside its allowed values, and a required
+// parameter left out. A built-in document's parameters are read from its content like any other's.
+func checkParams(d *Document, v *DocVersion, given map[string][]string) error {
+	spec, _ := parseDoc(v.Content, v.Format)
+	if spec == nil || spec.Parameters == nil && len(given) == 0 {
+		return nil
+	}
+	bad := core.Errorf(400, "InvalidParameters", "Parameters provided in document are invalid or not supported.")
+	for k, vals := range given {
+		p, ok := spec.Parameters[k]
+		if !ok {
+			return bad
+		}
+		for _, x := range vals {
+			if len(p.Allowed) > 0 && !slices.Contains(p.Allowed, x) {
+				return bad
+			}
+		}
+	}
+	for name, p := range spec.Parameters {
+		if p.Default == nil && given[name] == nil {
+			return bad
+		}
+	}
+	return nil
+}
+
 // ---- operations ----
 
 func (s *Service) sendCommand(c *core.Ctx, in *struct {
-	DocumentName, DocumentVersion, Comment, MaxConcurrency, MaxErrors, ServiceRoleArn, OutputS3BucketName, OutputS3KeyPrefix string
-	InstanceIds                                                                                                              []string
-	Targets                                                                                                                  []target
-	Parameters                                                                                                               map[string][]string
-	TimeoutSeconds                                                                                                           int
-	NotificationConfig, CloudWatchOutputConfig                                                                               json.RawMessage
+	DocumentName, DocumentVersion, Comment, MaxConcurrency, MaxErrors, ServiceRoleArn, OutputS3BucketName, OutputS3KeyPrefix, DocumentHash, DocumentHashType string
+	InstanceIds                                                                                                                                              []string
+	Targets                                                                                                                                                  []target
+	Parameters                                                                                                                                               map[string][]string
+	TimeoutSeconds                                                                                                                                           int
+	NotificationConfig, CloudWatchOutputConfig                                                                                                               json.RawMessage
 }) (any, error) {
 	switch {
 	case in.DocumentName == "":
@@ -420,16 +449,17 @@ func (s *Service) sendCommand(c *core.Ctx, in *struct {
 	if seen := map[string]bool{}; slices.ContainsFunc(in.InstanceIds, func(id string) bool { dup := seen[id]; seen[id] = true; return dup }) {
 		return nil, core.Errorf(400, "DuplicateInstanceId", "Duplicate instanceIds not allowed.")
 	}
+	for _, t := range in.Targets {
+		if t.Key != "InstanceIds" && t.Key != "tag-key" && !strings.HasPrefix(t.Key, "tag:") && !strings.HasPrefix(t.Key, "resource-groups:") {
+			return nil, validation("The target key is not valid. You can specify instance IDs, or use tag:name=value, tag-key=value or resource-groups:attribute=value.")
+		}
+	}
 	// ponytail: tag and resource-group targets are not resolved, so they match no instance.
 	named := slices.DeleteFunc(slices.Clone(in.Targets), func(t target) bool { return t.Key != "InstanceIds" })
 	ids, err := targetIDs(in.InstanceIds, named)
 	switch {
 	case err != nil:
 		return nil, err
-	case len(ids) == 0 && len(named) < len(in.Targets):
-		// the command reaches no node and ends at once
-	case len(ids) == 0:
-		return nil, core.Errorf(400, "InvalidTarget", "The command must name InstanceIds or Targets.")
 	case len(ids) > 50:
 		return nil, validation("1 validation error detected: Value '%v' at 'instanceIds' failed to satisfy constraint: Member must have length less than or equal to 50", ids)
 	}
@@ -442,6 +472,22 @@ func (s *Service) sendCommand(c *core.Ctx, in *struct {
 	v := d.version(in.DocumentVersion, "")
 	if v == nil {
 		return nil, core.Errorf(400, "InvalidDocumentVersion", "The document version is not valid or does not exist.")
+	}
+	if err := checkParams(d, v, in.Parameters); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 && len(in.Targets) == 0 {
+		return nil, validation("You must specify instance IDs or a target value. Targets can include tag-key names, tag key-pair values, or resource group names.")
+	}
+	if in.DocumentHash != "" {
+		sum := sha256.Sum256([]byte(v.Content))
+		if !strings.EqualFold(in.DocumentHash, hex.EncodeToString(sum[:])) {
+			return nil, core.Errorf(400, "InvalidDocument", "Document hash does not match")
+		}
+	}
+	var notify struct{ NotificationArn string }
+	if json.Unmarshal(in.NotificationConfig, &notify) == nil && len(in.NotificationConfig) > 2 && notify.NotificationArn == "" {
+		return nil, core.Errorf(400, "InvalidNotificationConfig", "NotificationArn is a required parameter to enable notification.")
 	}
 	var bad []string
 	for _, id := range ids {
@@ -510,7 +556,12 @@ var cmdStatuses = []string{"Pending", "InProgress", "Cancelling", "Cancelled", "
 // ListCommandInvocations adds Delayed.
 func checkCmdFilters(filters []cmdFilter, invocations bool) error {
 	extra := map[bool]string{true: "Delayed", false: "Incomplete"}[invocations]
+	seen := map[string]bool{}
 	for _, f := range filters {
+		if seen[f.Key] {
+			return validation("Cannot specify duplicate filter %s", f.Key)
+		}
+		seen[f.Key] = true
 		if f.Key == "Status" && f.Value != extra && !slices.Contains(cmdStatuses, f.Value) {
 			return validation("Invalid filter value %s for filter key Status", f.Value)
 		}
@@ -641,7 +692,7 @@ func (s *Service) getCommandInvocation(c *core.Ctx, in *struct{ CommandId, Insta
 		}
 	}
 	if inv == nil {
-		return nil, core.Errorf(400, "InvocationDoesNotExist", "An error occurred (InvocationDoesNotExist) when calling the GetCommandInvocation operation")
+		return nil, core.Errorf(400, "InvocationDoesNotExist", "Invocation not found for %s, %s", in.CommandId, in.InstanceId)
 	}
 	status, code, output, name := inv.Status, 0, "", "Unknown"
 	start, end := inv.Start, inv.End

@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"regexp"
@@ -335,6 +336,14 @@ func publicParam(name, region string) *Param {
 func key(account, region, name string) string { return account + "/" + region + "/" + name }
 
 // errNotFound is AWS's answer for a parameter that does not exist: no message at all.
+// oneLevel drops the leading slash of a parameter name that has no other slash: AWS names it that way in messages.
+func oneLevel(name string) string {
+	if n := strings.TrimPrefix(name, "/"); !strings.Contains(n, "/") {
+		return n
+	}
+	return name
+}
+
 func errNotFound(string) error { return core.Errorf(400, "ParameterNotFound", "") }
 
 func validation(format string, a ...any) error {
@@ -406,7 +415,7 @@ func (s *Service) get(c *core.Ctx, ref string) (*Param, *Version, string, error)
 	if sel != "" {
 		if v = p.version(sel); v == nil {
 			if _, err := strconv.Atoi(sel); err == nil {
-				return nil, nil, "", core.Errorf(400, "ParameterVersionNotFound", "Systems Manager could not find version %s of %s. Verify the version and try again.", sel, name)
+				return nil, nil, "", core.Errorf(400, "ParameterVersionNotFound", "Systems Manager could not find version %s of %s. Verify the version and try again.", sel, oneLevel(name))
 			}
 			return nil, nil, "", core.Errorf(400, "ParameterVersionNotFound", "Systems Manager could not find a version of %s that has the specified label, %s. Verify the parameter label and try again.", strings.TrimPrefix(name, "/"), sel)
 		}
@@ -644,7 +653,9 @@ func (s *Service) putParameter(c *core.Ctx, in *struct {
 		}
 		s.st.Params[k] = p
 	}
-	// ponytail: the oldest of 100 versions is dropped even when labeled (AWS refuses then).
+	if n := len(p.Versions); n >= 100 && len(p.Versions[0].Labels) > 0 { // the oldest is dropped; a label keeps it
+		return nil, core.Errorf(400, "ParameterMaxVersionLimitExceeded", "You attempted to create a new version of %s by calling the PutParameter API with the overwrite flag. Version %d, the oldest version, can\u2019t be deleted because it has a label associated with it. Move the label to another version of the parameter, and try again.", strings.TrimLeft(in.Name, "/"), p.Versions[0].Version)
+	}
 	if p.Versions = append(p.Versions, v); len(p.Versions) > 100 {
 		p.Versions = p.Versions[len(p.Versions)-100:]
 	}
@@ -758,7 +769,7 @@ func checkFilters(filters []stringFilter, keys ...string) error {
 		if !slices.Contains(keys, f.Key) && !strings.HasPrefix(f.Key, "tag:") {
 			return core.Errorf(400, "InvalidFilterKey", "The following filter key is not valid: %s. Valid filter keys include: [%s].", f.Key, strings.Join(keys, ", "))
 		}
-		if !(f.Option == "" || f.Option == "Equals" || f.Key == "Name" && (f.Option == "BeginsWith" || f.Option == "Contains") ||
+		if !(f.Option == "" || f.Option == "Equals" || strings.HasPrefix(f.Key, "tag:") && f.Option == "BeginsWith" || f.Key == "Name" && (f.Option == "BeginsWith" || f.Option == "Contains") ||
 			f.Key == "Path" && (f.Option == "Recursive" || f.Option == "OneLevel")) {
 			return core.Errorf(400, "InvalidFilterOption", "The following filter option is not valid: %s. Valid options include: [Equals, BeginsWith, Contains] for Name and [Recursive, OneLevel] for Path.", f.Option)
 		}
@@ -803,6 +814,16 @@ func checkPathFilters(in []pathFilter) ([]stringFilter, error) {
 		return nil, err
 	}
 	for _, f := range filters {
+		if f.Key == "Label" && f.Option != "" && f.Option != "Equals" {
+			return nil, core.Errorf(400, "InvalidFilterOption", "The following filter option is not valid: %s. Valid options include: [Equals].", f.Option)
+		}
+		if f.Key == "Type" && f.Option == "BeginsWith" {
+			for _, v := range f.Values {
+				if !slices.Contains([]string{"String", "StringList", "SecureString"}, v) {
+					return nil, core.Errorf(400, "InvalidFilterValue", "The following filter value is not valid: %s. Valid values include: [String, StringList, SecureString].", v)
+				}
+			}
+		}
 		if f.Option != "" && f.Option != "Equals" && f.Option != "BeginsWith" {
 			return nil, core.Errorf(400, "InvalidFilterOption", "The following filter option is not valid: %s. Valid options include: [BeginsWith, Equals].", f.Option)
 		}
@@ -867,7 +888,7 @@ func (p *Param) match(v *Version, filters []stringFilter) bool {
 func page(n int, token string, size, def int) (start, end int, next string, err error) {
 	if token != "" {
 		if start, err = strconv.Atoi(token); err != nil || start < 0 {
-			return 0, 0, "", core.Errorf(400, "InvalidNextToken", "The specified token isn't valid.")
+			return 0, 0, "", core.Errorf(400, "InvalidNextToken", "")
 		}
 	}
 	if size <= 0 {
@@ -948,12 +969,15 @@ func (s *Service) describeParameters(c *core.Ctx, in *struct {
 	}
 	filters := in.ParameterFilters
 	for _, f := range in.Filters { // the legacy Name filter matches by prefix
+		if len(f.Values) >= 50 {
+			return nil, validation("The input query conditions are invalid.")
+		}
 		if f.Key == "Name" {
 			f.Option = "BeginsWith"
 		}
 		filters = append(filters, f)
 	}
-	if err := checkFilters(filters, "Name", "Type", "KeyId", "Path", "Tier", "DataType", "Label"); err != nil {
+	if err := checkFilters(filters, "Path", "Name", "Type", "KeyId", "Tier", "DataType"); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -1108,16 +1132,77 @@ func (s *Service) tagged(c *core.Ctx, typ, id string) (*map[string]string, error
 		if a := s.st.Assocs[key(c.Account, c.Region, id)]; a != nil {
 			return &a.Tags, nil
 		}
+	case "PatchBaseline":
+		if b := s.st.PatchBL[key(c.Account, c.Region, id)]; b != nil {
+			return &b.Tags, nil
+		}
 	default:
-		return nil, core.Errorf(400, "InvalidResourceType", "The resource type %s isn't supported by pogi's SSM; Parameter, Document and Association are.", typ)
+		return nil, core.Errorf(400, "InvalidResourceType", "The resource type %s isn't supported by pogi's SSM; Parameter, Document, MaintenanceWindow, PatchBaseline and Association are.", typ)
 	}
-	return nil, core.Errorf(400, "InvalidResourceId", "The resource ID \"%s\" isn't valid. Verify the ID and try again.", id)
+	return nil, core.Errorf(400, "InvalidResourceId", "") // AWS gives no message
+}
+
+var (
+	tagCharsRe    = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$`)
+	tagCharsMsg   = `^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$`
+	resourceTypes = []string{"Document", "ManagedInstance", "MaintenanceWindow", "Parameter", "PatchBaseline", "OpsItem", "OpsMetadata", "Automation", "Association", "CloudConnector"}
+)
+
+// checkAddTags is AWS's input check for AddTagsToResource, in its order: the resource type, the tag count, then
+// each key and value. It reports every failure of the tags at once.
+func checkAddTags(typ string, tags []tag) error {
+	if !slices.Contains(resourceTypes, typ) {
+		return validation("1 validation error detected: Value at 'resourceType' failed to satisfy constraint: Member is not a valid resourceType")
+	}
+	if len(tags) > 1000 {
+		return validation("1 validation error detected: Value at 'tags' failed to satisfy constraint: Member must have length less than or equal to 1000")
+	}
+	if len(tags) > 200 {
+		parts := make([]string, len(tags))
+		for i, t := range tags {
+			parts[i] = t.Key + "=" + t.Value
+		}
+		return validation("1 validation error detected: Value '{%s}' at 'addedTags' failed to satisfy constraint: Member must have length less than or equal to 200", strings.Join(parts, ", "))
+	}
+	var errs []string
+	for i, t := range tags {
+		at := fmt.Sprintf("Value at 'tags.%d.member.", i+1)
+		if n := utf8.RuneCountInString(t.Key); n < 1 {
+			errs = append(errs, at+"key' failed to satisfy constraint: Member must have length greater than or equal to 1")
+		} else if n > 128 {
+			errs = append(errs, at+"key' failed to satisfy constraint: Member must have length less than or equal to 128")
+		}
+		if !tagCharsRe.MatchString(t.Key) {
+			errs = append(errs, at+"key' failed to satisfy constraint: Member must satisfy regular expression pattern: "+tagCharsMsg)
+		}
+		if utf8.RuneCountInString(t.Value) > 256 {
+			errs = append(errs, at+"value' failed to satisfy constraint: Member must have length less than or equal to 256")
+		}
+		if !tagCharsRe.MatchString(t.Value) {
+			errs = append(errs, at+"value' failed to satisfy constraint: Member must satisfy regular expression pattern: "+tagCharsMsg)
+		}
+	}
+	return validations(errs)
+}
+
+// validations is AWS's one answer for several failed constraints: "2 validation errors detected: a; b".
+func validations(errs []string) error {
+	switch len(errs) {
+	case 0:
+		return nil
+	case 1:
+		return validation("1 validation error detected: %s", errs[0])
+	}
+	return validation("%d validation errors detected: %s", len(errs), strings.Join(errs, "; "))
 }
 
 func (s *Service) addTagsToResource(c *core.Ctx, in *struct {
 	ResourceType, ResourceId string
 	Tags                     []tag
 }) (any, error) {
+	if err := checkAddTags(in.ResourceType, in.Tags); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tags, err := s.tagged(c, in.ResourceType, in.ResourceId)
@@ -1134,7 +1219,7 @@ func (s *Service) addTagsToResource(c *core.Ctx, in *struct {
 		for _, t := range in.Tags {
 			delete(*tags, t.Key)
 		}
-		return nil, core.Errorf(400, "TooManyTagsError", "The Targets parameter includes too many tags. Remove one or more tags and try the request again.")
+		return nil, core.Errorf(400, "TooManyTagsError", "") // AWS gives no message
 	}
 	return nil, nil
 }

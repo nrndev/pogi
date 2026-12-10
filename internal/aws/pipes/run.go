@@ -475,7 +475,7 @@ func transform(p *Pipe, params params, batch []json.RawMessage) []json.RawMessag
 	out := make([]json.RawMessage, len(batch))
 	for i, ev := range batch {
 		v := view(ev)
-		res := events.Render(tpl, func(name string) (json.RawMessage, bool) {
+		res := events.Render(tpl, false, func(name string) (json.RawMessage, bool) {
 			switch {
 			case name == "aws.pipes.event":
 				return ev, true

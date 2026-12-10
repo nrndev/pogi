@@ -869,7 +869,8 @@ func (s *Service) putObjectTagging(w http.ResponseWriter, r *http.Request, c *co
 	}
 	var in taggingXML
 	xml.Unmarshal(body, &in)
-	return s.withBucket(bucket, true, func(b *Bucket) error {
+	var ev []pending
+	err = s.withBucket(bucket, true, func(b *Bucket) error {
 		o, err := lookup(w, b, key, r.URL.Query().Get("versionId"))
 		if err != nil {
 			return err
@@ -884,12 +885,18 @@ func (s *Service) putObjectTagging(w http.ResponseWriter, r *http.Request, c *co
 			w.Header().Set("x-amz-version-id", o.VersionID)
 		}
 		w.WriteHeader(http.StatusOK)
+		ev = s.eventsFor(c.RequestID, b, "ObjectTagging:Put", o)
 		return nil
 	})
+	if err == nil {
+		s.notify(c.Trace, ev)
+	}
+	return err
 }
 
 func (s *Service) deleteObjectTagging(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
-	return s.withBucket(bucket, true, func(b *Bucket) error {
+	var ev []pending
+	err := s.withBucket(bucket, true, func(b *Bucket) error {
 		o, err := lookup(w, b, key, r.URL.Query().Get("versionId"))
 		if err != nil {
 			return err
@@ -900,8 +907,13 @@ func (s *Service) deleteObjectTagging(w http.ResponseWriter, r *http.Request, c 
 			w.Header().Set("x-amz-version-id", o.VersionID)
 		}
 		w.WriteHeader(http.StatusNoContent)
+		ev = s.eventsFor(c.RequestID, b, "ObjectTagging:Delete", o)
 		return nil
 	})
+	if err == nil {
+		s.notify(c.Trace, ev)
+	}
+	return err
 }
 
 // grantHeaders are the x-amz-grant-* request headers and the permission each gives.
@@ -946,7 +958,8 @@ func (s *Service) putObjectAcl(w http.ResponseWriter, r *http.Request, c *core.C
 	if err != nil {
 		return err
 	}
-	return s.withBucket(bucket, true, func(b *Bucket) error {
+	var ev []pending
+	err = s.withBucket(bucket, true, func(b *Bucket) error {
 		if isDirectoryName(bucket) {
 			return core.Errorf(501, "NotSupported", "This bucket does not support ACLs")
 		}
@@ -963,8 +976,13 @@ func (s *Service) putObjectAcl(w http.ResponseWriter, r *http.Request, c *core.C
 			w.Header().Set("x-amz-version-id", o.VersionID)
 		}
 		w.WriteHeader(http.StatusOK)
+		ev = s.eventsFor(c.RequestID, b, "ObjectAcl:Put", o)
 		return nil
 	})
+	if err == nil {
+		s.notify(c.Trace, ev)
+	}
+	return err
 }
 
 // grantsXML renders the <Grant> elements for the grantees in x-amz-grant-* header

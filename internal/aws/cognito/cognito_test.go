@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
@@ -711,6 +713,7 @@ func TestOAuth(t *testing.T) {
 func TestMFA(t *testing.T) {
 	a, svc := setup(t)
 	pool := a.pool(M{"MfaConfiguration": "ON"})
+	a.must("SetUserPoolMfaConfig", M{"UserPoolId": pool, "MfaConfiguration": "ON", "SoftwareTokenMfaConfiguration": M{"Enabled": true}})
 	id := str(a.client(M{"UserPoolId": pool, "ClientName": "app", "ExplicitAuthFlows": []string{"ALLOW_USER_PASSWORD_AUTH"}}), "ClientId")
 	a.must("AdminCreateUser", M{"UserPoolId": pool, "Username": "gus", "MessageAction": "SUPPRESS", "UserAttributes": []M{{"Name": "phone_number", "Value": "+15555550100"}}})
 	a.must("AdminSetUserPassword", M{"UserPoolId": pool, "Username": "gus", "Password": "Passw0rd!", "Permanent": true})
@@ -740,7 +743,7 @@ func TestMFA(t *testing.T) {
 		t.Fatalf("challenge = %v", ch)
 	}
 	a.must("RespondToAuthChallenge", M{"ClientId": id, "ChallengeName": "SOFTWARE_TOKEN_MFA", "Session": ch["Session"],
-		"ChallengeResponses": M{"USERNAME": "gus", "SOFTWARE_TOKEN_MFA_CODE": totpNow(secret)}})
+		"ChallengeResponses": M{"USERNAME": "gus", "SOFTWARE_TOKEN_MFA_CODE": totpIn(secret, 1)}})
 }
 
 const triggers = `
@@ -935,7 +938,7 @@ func TestRefreshTokenRotation(t *testing.T) {
 	if next == "" || next == rt || str(out, "AuthenticationResult", "AccessToken") == "" {
 		t.Fatalf("rotation: %v", out)
 	}
-	a.fails("GetTokensFromRefreshToken", M{"RefreshToken": rt, "ClientId": rot}, "NotAuthorizedException")
+	a.fails("GetTokensFromRefreshToken", M{"RefreshToken": rt, "ClientId": rot}, "RefreshTokenReuseException")
 	a.must("GetUser", M{"AccessToken": str(first, "AuthenticationResult", "AccessToken")}) // earlier tokens live on
 	a.must("GetUser", M{"AccessToken": str(out, "AuthenticationResult", "AccessToken")})
 	if again := a.must("GetTokensFromRefreshToken", M{"RefreshToken": next, "ClientId": rot}); str(again, "AuthenticationResult", "RefreshToken") == "" {
@@ -944,8 +947,11 @@ func TestRefreshTokenRotation(t *testing.T) {
 
 	// grace period: the old token still works for a retry
 	rt = str(passwordLogin(a, graced, "u1"), "AuthenticationResult", "RefreshToken")
-	a.must("GetTokensFromRefreshToken", M{"RefreshToken": rt, "ClientId": graced})
-	a.must("GetTokensFromRefreshToken", M{"RefreshToken": rt, "ClientId": graced})
+	one := str(a.must("GetTokensFromRefreshToken", M{"RefreshToken": rt, "ClientId": graced}), "AuthenticationResult", "RefreshToken")
+	two := str(a.must("GetTokensFromRefreshToken", M{"RefreshToken": rt, "ClientId": graced}), "AuthenticationResult", "RefreshToken")
+	// the replay's token supersedes the first rotation's, which was never redeemed
+	a.fails("GetTokensFromRefreshToken", M{"RefreshToken": one, "ClientId": graced}, "RefreshTokenReuseException")
+	a.must("GetTokensFromRefreshToken", M{"RefreshToken": two, "ClientId": graced})
 
 	a.fails("GetTokensFromRefreshToken", M{"RefreshToken": "nope", "ClientId": plain}, "NotAuthorizedException")
 	a.fails("CreateUserPoolClient", M{"UserPoolId": pool, "ClientName": "x", "RefreshTokenRotation": M{"Feature": "MAYBE"}}, "InvalidParameterException")
@@ -1027,10 +1033,13 @@ func TestUserAuth(t *testing.T) {
 }
 
 // totpNow is a TOTP code as an authenticator app computes it (RFC 6238).
-func totpNow(secret string) string {
+func totpNow(secret string) string { return totpIn(secret, 0) }
+
+// totpIn is the code for the step `ahead` steps from now (a step's code works once, and the check allows one step either way).
+func totpIn(secret string, ahead int64) string {
 	key, _ := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret)
 	m := hmac.New(sha1.New, key)
-	binary.Write(m, binary.BigEndian, time.Now().Unix()/30)
+	binary.Write(m, binary.BigEndian, time.Now().Unix()/30+ahead)
 	sum := m.Sum(nil)
 	o := sum[len(sum)-1] & 0xf
 	return fmt.Sprintf("%06d", (binary.BigEndian.Uint32(sum[o:o+4])&0x7fffffff)%1000000)
@@ -1082,7 +1091,7 @@ func TestSoftwareTokenMFA(t *testing.T) {
 	if _, err := code("123456"); err == nil || !strings.Contains(err.Error(), "CodeMismatchException") {
 		t.Fatalf("123456 for a user with a token: %v", err)
 	}
-	done, err = code(totpNow(secret))
+	done, err = code(totpIn(secret, 1))
 	if err != nil || str(done, "AuthenticationResult", "AccessToken") == "" {
 		t.Fatalf("real code: %v %v", done, err)
 	}
@@ -1369,3 +1378,86 @@ func TestAuthEvents(t *testing.T) {
 		t.Errorf("feedback landed wrong: %v", ev)
 	}
 }
+
+// GetClientToken: no scopes means all the client's scopes, a defined scope the client may not have is refused with
+// its own message, and a short secret is a wrong one.
+func TestGetClientToken(t *testing.T) {
+	a, _ := setup(t)
+	pool := a.pool(M{})
+	a.must("CreateResourceServer", M{"UserPoolId": pool, "Identifier": "api", "Name": "api",
+		"Scopes": []M{{"ScopeName": "read", "ScopeDescription": "r"}, {"ScopeName": "write", "ScopeDescription": "w"}}})
+	cl := a.client(M{"UserPoolId": pool, "ClientName": "m2m", "GenerateSecret": true, "ExplicitAuthFlows": []string{"ALLOW_CLIENT_TOKEN_AUTH"},
+		"AllowedOAuthScopes": []string{"api/read"}})
+	id, secret := str(cl, "ClientId"), str(cl, "ClientSecret")
+	if out := a.must("GetClientToken", M{"ClientId": id, "Secret": secret}); str(out, "ClientAuthenticationResult", "AccessToken") == "" {
+		t.Fatalf("no token: %v", out)
+	}
+	if e := a.fails("GetClientToken", M{"ClientId": id, "Secret": secret, "Scopes": []string{"api/write"}}, "NotAuthorizedException"); e.Message != "Client is not allowed to request these scopes" {
+		t.Errorf("message = %q", e.Message)
+	}
+	if e := a.fails("GetClientToken", M{"ClientId": id, "Secret": secret, "Scopes": []string{"api/nope"}}, "NotAuthorizedException"); e.Message != "Invalid scopes requested" {
+		t.Errorf("message = %q", e.Message)
+	}
+	a.fails("GetClientToken", M{"ClientId": id, "Secret": secret, "Scopes": []string{"api/a b"}}, "InvalidParameterException")
+	a.fails("GetClientToken", M{"ClientId": id, "Secret": "short"}, "NotAuthorizedException")
+	a.fails("GetClientToken", M{"ClientId": id, "Secret": strings.Repeat("s", 65)}, "InvalidParameterException")
+}
+
+// A registered passkey signs in through USER_AUTH: a signature from another key, or for another challenge, is refused.
+func TestWebAuthnSignIn(t *testing.T) {
+	a, _ := setup(t)
+	pool := a.pool(M{"Policies": M{"SignInPolicy": M{"AllowedFirstAuthFactors": []string{"PASSWORD", "WEB_AUTHN"}}}})
+	a.must("SetUserPoolMfaConfig", M{"UserPoolId": pool, "WebAuthnConfiguration": M{"RelyingPartyId": "example.com"}})
+	id := str(a.client(M{"UserPoolId": pool, "ClientName": "c", "ExplicitAuthFlows": []string{"ALLOW_USER_PASSWORD_AUTH", "ALLOW_USER_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"}}), "ClientId")
+	a.must("AdminCreateUser", M{"UserPoolId": pool, "Username": "u", "MessageAction": "SUPPRESS"})
+	a.must("AdminSetUserPassword", M{"UserPoolId": pool, "Username": "u", "Password": "Passw0rd!", "Permanent": true})
+	tok := str(a.must("InitiateAuth", M{"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": id, "AuthParameters": M{"USERNAME": "u", "PASSWORD": "Passw0rd!"}}), "AuthenticationResult", "AccessToken")
+
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	credID := make([]byte, 16)
+	rand.Read(credID)
+	hash := sha256.Sum256([]byte("example.com"))
+	x, y := key.X.FillBytes(make([]byte, 32)), key.Y.FillBytes(make([]byte, 32))
+	cose := append(append([]byte{0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20}, x...), append([]byte{0x22, 0x58, 0x20}, y...)...)
+	auth := append(append(hash[:], 0x41, 0, 0, 0, 0), make([]byte, 16)...)
+	auth = append(append(append(auth, 0, byte(len(credID))), credID...), cose...)
+	opts := a.must("StartWebAuthnRegistration", M{"AccessToken": tok})["CredentialCreationOptions"].(M)
+	cd, _ := json.Marshal(M{"type": "webauthn.create", "challenge": opts["challenge"], "origin": "https://example.com"})
+	a.must("CompleteWebAuthnRegistration", M{"AccessToken": tok, "Credential": M{"id": b64.EncodeToString(credID), "response": M{"clientDataJSON": b64.EncodeToString(cd),
+		"attestationObject": b64.EncodeToString(core.EncodeCBOR(map[string]any{"fmt": "none", "attStmt": map[string]any{}, "authData": auth}))}}})
+
+	answer := func(signer *ecdsa.PrivateKey, challenge string) string {
+		get, _ := json.Marshal(M{"type": "webauthn.get", "challenge": challenge, "origin": "https://example.com"})
+		ad := append(append([]byte{}, hash[:]...), 0x01, 0, 0, 0, 1)
+		sum := sha256.Sum256(append(append([]byte{}, ad...), sha256sum(get)...))
+		sig, _ := ecdsa.SignASN1(rand.Reader, signer, sum[:])
+		cred, _ := json.Marshal(M{"id": b64.EncodeToString(credID), "response": M{"clientDataJSON": b64.EncodeToString(get),
+			"authenticatorData": b64.EncodeToString(ad), "signature": b64.EncodeToString(sig)}})
+		return string(cred)
+	}
+	start := func() (string, string) {
+		out := a.must("InitiateAuth", M{"AuthFlow": "USER_AUTH", "ClientId": id, "AuthParameters": M{"USERNAME": "u", "PREFERRED_CHALLENGE": "WEB_AUTHN"}})
+		var req struct{ Challenge string }
+		json.Unmarshal([]byte(out["ChallengeParameters"].(M)["CREDENTIAL_REQUEST_OPTIONS"].(string)), &req)
+		return str(out, "Session"), req.Challenge
+	}
+	respond := func(session, cred string) (M, error) {
+		return a.call("RespondToAuthChallenge", M{"ClientId": id, "ChallengeName": "WEB_AUTHN", "Session": session,
+			"ChallengeResponses": M{"USERNAME": "u", "CREDENTIAL": cred}})
+	}
+	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	session, ch := start()
+	if _, err := respond(session, answer(other, ch)); err == nil || !strings.Contains(err.Error(), "Invalid credential") {
+		t.Fatalf("another key: %v", err)
+	}
+	session, _ = start()
+	if _, err := respond(session, answer(key, "wrong")); err == nil {
+		t.Fatal("wrong challenge accepted")
+	}
+	session, ch = start()
+	if out, err := respond(session, answer(key, ch)); err != nil || str(out, "AuthenticationResult", "AccessToken") == "" {
+		t.Fatalf("signed in: %v %v", out, err)
+	}
+}
+
+func sha256sum(b []byte) []byte { h := sha256.Sum256(b); return h[:] }

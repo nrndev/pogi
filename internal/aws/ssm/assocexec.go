@@ -144,7 +144,7 @@ func (s *Service) startAssociationsOnce(c *core.Ctx, in *struct{ AssociationIds 
 	for _, id := range in.AssociationIds {
 		a, err := s.assocOf(c, id, "", "")
 		if err != nil {
-			return nil, err
+			return nil, core.Errorf(400, "AssociationDoesNotExist", "Association id %s does not exist", id)
 		}
 		if d := s.document(c, a.Name); d != nil {
 			s.applyAssociation(c, a, d)
@@ -158,6 +158,14 @@ func (s *Service) createAssociationBatch(c *core.Ctx, in *struct{ Entries []asso
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ok, bad := []any{}, []any{}
+	for _, e := range in.Entries { // a missing document refuses the whole call
+		if !docNameRe.MatchString(e.Name) {
+			return nil, validation("Invalid document name: %s", e.Name)
+		}
+		if s.document(c, e.Name) == nil {
+			return nil, core.Errorf(400, "InvalidDocument", "Document does not exist: %s", e.Name)
+		}
+	}
 	for _, e := range in.Entries {
 		a, err := s.newAssociation(c, &e)
 		if err != nil {

@@ -143,11 +143,11 @@ brew install nrndev/tap/pogi
 **🐧 Linux** (Debian, Ubuntu) with the `.deb` package. On Arm, use `arm64` in place of `amd64`:
 
 ```sh
-curl -LO https://github.com/nrndev/pogi/releases/download/v0.4.4/pogi_0.4.4_linux_amd64.deb
-sudo apt install ./pogi_0.4.4_linux_amd64.deb
+curl -LO https://github.com/nrndev/pogi/releases/download/v0.4.5/pogi_0.4.5_linux_amd64.deb
+sudo apt install ./pogi_0.4.5_linux_amd64.deb
 ```
 
-Fedora, RHEL and Amazon Linux use the `.rpm` from the same place: `sudo dnf install ./pogi_0.4.4_linux_amd64.rpm`.
+Fedora, RHEL and Amazon Linux use the `.rpm` from the same place: `sudo dnf install ./pogi_0.4.5_linux_amd64.rpm`.
 
 **🪟 Windows** with Scoop:
 

@@ -7,6 +7,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-10
+
+### Added
+
+- **CloudWatch: log alarms.** `PutLogAlarm` stores an alarm on a log group, and `DescribeAlarms` lists it.
+- **Systems Manager: Automation runbooks run their steps.** `aws:executeAwsApi`, `aws:assertAwsResourceProperty`,
+  `aws:waitForAwsResourceProperty`, `aws:approve`, `aws:branch`, `aws:pause` and `aws:sleep` steps run, with
+  `onFailure` and step timeouts.
+- **Cognito: passkeys.** `StartWebAuthnRegistration` and `CompleteWebAuthnRegistration` register a passkey, and
+  `USER_AUTH` sign-in accepts a password or a passkey.
+
+### Changed
+
+- **Cognito sign-in behaves more like Cognito.**
+  - Refresh tokens can rotate, and a reused one is refused. `RevokeToken` refuses an ID or access token and another client's token.
+  - Challenge sessions refuse a replay, a wrong user name and a deleted user. Software token MFA follows AWS's rules, `SELECT_MFA_TYPE` included.
+  - Pricing tiers limit the features a pool can turn on. A pool that turns on threat protection without naming a tier gets `PLUS`, as on AWS.
+  - Pre-token generation triggers follow AWS's rules for V1 and V2 claims.
+  - A user who signs up gets `email_verified` or `phone_number_verified` set to `false`. A pool that ignores letter case stores user names in lower case.
+- **EventBridge behaves more like EventBridge.**
+  - Event patterns follow AWS's rules for dotted keys, nested arrays, `exists` and exact numbers, and a bad pattern gets AWS's error. `TestEventPattern` checks the event's envelope.
+  - Targets and buses are checked as AWS checks them: dead-letter queues, role ARNs, FIFO queues, KMS keys, input paths and templates, and the `PutEvents` limits. A target that is an event bus needs a role.
+  - An archive keeps its managed rule, `DeleteEventBus` refuses a bus that still has rules, and a replay refuses a service's rule.
+  - `CreateConnection` takes exactly one kind of authorization.
+- **Step Functions sends status events.** A Standard execution puts an "Execution Status Change" event on the default bus when it starts, ends or is redriven. An `events:putEvents` task adds the execution to each event's resources, and fails with `EventBridge.FailedEntry` when an entry is refused.
+- **S3 sends more events to EventBridge:** tag and ACL changes, and deletes in versioned buckets, with the reason and deletion type.
+- **Systems Manager checks its input as AWS does.** Errors use AWS's messages, `GetOpsSummary` runs its aggregators, and a deleted OpsItem is gone about 10 seconds after `DeleteOpsItem`.
+
+- **CloudWatch reads and alarms behave more like CloudWatch.**
+  - `GetMetricData` checks its input with AWS's messages, pages with `NextToken`, and runs more metric math, `SEARCH` included.
+  - Percentile and trimmed statistics (`p99`, `tm90`, `IQM` and the like) and high-resolution metrics are read back.
+  - `GetMetricStatistics` groups datapoints by period and unit, and leaves out a period where no asked-for statistic exists.
+  - Alarms look at the last complete periods, and their reason text names the datapoints, as on AWS.
+  - `ListMetrics` pages, and dashboards, metric streams and insight rules are checked as AWS checks them.
+
 ## [0.4.4] - 2026-12-10
 
 ### Added
@@ -539,7 +574,8 @@ at idle ([how we measured](docs/reference/benchmarks.md)).
   for Linux, macOS and Windows on amd64 and arm64. The checksums and the image are signed with
   cosign, and the archives and packages carry GitHub build attestations ([how to check a download](docs/how-to/install.md)).
 
-[Unreleased]: https://github.com/nrndev/pogi/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/nrndev/pogi/compare/v0.4.5...HEAD
+[0.4.5]: https://github.com/nrndev/pogi/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/nrndev/pogi/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/nrndev/pogi/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/nrndev/pogi/compare/v0.4.1...v0.4.2

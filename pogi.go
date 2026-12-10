@@ -156,7 +156,7 @@ import (
 )
 
 // Version is set at build time with -ldflags "-X github.com/nrndev/pogi.Version=…".
-var Version = "0.4.4"
+var Version = "0.4.5"
 
 // Config configures a pogi instance; zero values get sensible defaults.
 type Config = core.Config

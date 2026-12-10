@@ -48,3 +48,33 @@ func TestMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestDottedEventKeyReachedByNestedPattern(t *testing.T) {
+	p, err := Compile(`{"detail":{"a":{"b":["x"]}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.MatchJSON([]byte(`{"detail":{"a.b":"x"}}`)) || !p.MatchJSON([]byte(`{"detail":{"a":{"b":"x"}}}`)) {
+		t.Fatal("literal dotted key and nested path must both match")
+	}
+	if p.MatchJSON([]byte(`{"detail":{"a":"x"}}`)) {
+		t.Fatal("shallow value must not match")
+	}
+	q, _ := Compile(`{"detail.a.b":["x"]}`)
+	if !q.MatchJSON([]byte(`{"detail":{"a.b":"x"}}`)) {
+		t.Fatal("top-level dotted pattern must reach a literal dotted key")
+	}
+}
+
+func TestNestedArrayAndExists(t *testing.T) {
+	p, _ := Compile(`{"detail":{"xs":["b"]}}`)
+	if !p.MatchJSON([]byte(`{"detail":{"xs":[["b"]]}}`)) || p.MatchJSON([]byte(`{"detail":{"xs":[]}}`)) {
+		t.Fatal("an array nested in the field array is searched; an empty array has no element")
+	}
+	e, _ := Compile(`{"detail":{"k":[{"exists":true}]}}`)
+	for ev, want := range map[string]bool{`{"detail":{"k":{}}}`: false, `{"detail":{"k":[]}}`: false, `{"detail":{"k":[1]}}`: true, `{"detail":{"k":null}}`: true} {
+		if got := e.MatchJSON([]byte(ev)); got != want {
+			t.Fatalf("exists:true on %s = %v, want %v", ev, got, want)
+		}
+	}
+}

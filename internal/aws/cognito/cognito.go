@@ -37,7 +37,7 @@ type Service struct {
 	mu      sync.Mutex
 	st      state
 	pending map[string]*challenge // sign-ins waiting for a challenge response
-	spent   map[string]bool       // sessions already answered, so a second answer says so
+	spent   map[string]string     // sessions already answered ("used", or "broken" by a bad Lambda reply), so a second answer says so
 	grants  map[string]*authCode  // OAuth2 authorization codes
 }
 
@@ -61,6 +61,9 @@ type Pool struct {
 	Tags       map[string]string            `json:"tags,omitempty"`
 	Domain     string                       `json:"domain,omitempty"`
 	Custom     any                          `json:"customDomain,omitempty"` // CustomDomainConfig
+	Managed    int                          `json:"managedLogin,omitempty"` // ManagedLoginVersion of the domain (1 classic, 2 managed login)
+	CloudFront string                       `json:"cloudFront,omitempty"`   // the distribution host the domain describes
+	DomainTime string                       `json:"domainTime,omitempty"`   // Version of the domain: when it was last changed
 	Clients    map[string]*Client           `json:"clients"`
 	Users      map[string]*User             `json:"users"` // by key(username)
 	Groups     map[string]*Group            `json:"groups"`
@@ -159,6 +162,7 @@ type Client struct {
 	ClientName       string
 	ClientId         string
 	ClientSecret     string `json:",omitempty"`
+	ClientType       string // always REGULAR, as AWS reports
 	CreationDate     core.Time
 	LastModifiedDate core.Time
 	clientSettings
@@ -234,9 +238,10 @@ type User struct {
 	Groups       []string              `json:"groups,omitempty"`
 	MFA          []string              `json:"mfa,omitempty"` // enabled methods
 	Preferred    string                `json:"preferredMfa,omitempty"`
-	Codes        map[string]*Pending   `json:"codes,omitempty"`   // purpose → code
-	TOTP         string                `json:"totp,omitempty"`    // base32 secret of the verified software token
-	TOTPNew      string                `json:"totpNew,omitempty"` // secret from AssociateSoftwareToken, not yet verified
+	Codes        map[string]*Pending   `json:"codes,omitempty"`    // purpose → code
+	TOTP         string                `json:"totp,omitempty"`     // base32 secret of the verified software token
+	TOTPStep     int64                 `json:"totpStep,omitempty"` // last time step a code was accepted for; a step counts once
+	TOTPNew      string                `json:"totpNew,omitempty"`  // secret from AssociateSoftwareToken, not yet verified
 	MFAOpts      []MFAOption           `json:"mfaOptions,omitempty"`
 	Devices      map[string]*Device    `json:"devices,omitempty"`
 	Events       []AuthEvent           `json:"events,omitempty"`       // sign-in history, kept only under the advanced security add-on
@@ -264,8 +269,10 @@ type Session struct {
 	Scope    string    `json:"scope"`
 	AuthTime time.Time `json:"authTime"`
 	Exp      time.Time `json:"exp"`
-	Rotated  time.Time `json:"rotated,omitempty"` // when a refresh token rotation replaced its token
-	Grace    int       `json:"grace,omitempty"`   // seconds the replaced token still works
+	Rotated  time.Time `json:"rotated,omitempty"`  // when a refresh token rotation replaced its token
+	Grace    int       `json:"grace,omitempty"`    // seconds the replaced token still works
+	Next     string    `json:"next,omitempty"`     // session of the latest token this one was rotated into
+	Replaced bool      `json:"replaced,omitempty"` // a grace-period replay minted a newer token, so this one is dead
 }
 
 // Code is a message pogi would have sent. Type is the CustomMessage trigger
@@ -323,6 +330,7 @@ func New(hub *core.Hub) *Service {
 		"CreateUserPoolDomain":   core.H(s.createUserPoolDomain),
 		"DescribeUserPoolDomain": core.H(s.describeUserPoolDomain),
 		"DeleteUserPoolDomain":   core.H(s.deleteUserPoolDomain),
+		"UpdateUserPoolDomain":   core.H(s.updateUserPoolDomain),
 		"CreateResourceServer":   core.H(s.createResourceServer),
 		"DescribeResourceServer": core.H(s.describeResourceServer),
 		"ListResourceServers":    core.H(s.listResourceServers),
@@ -456,8 +464,20 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.hosted(w, r)
 		return
 	}
-	s.rpc.ServeHTTP(w, r)
+	s.rpc.ServeHTTP(colonErrType{w}, r)
 }
+
+// colonErrType gives the error type header Cognito's trailing colon ("NotAuthorizedException:").
+type colonErrType struct{ http.ResponseWriter }
+
+func (w colonErrType) WriteHeader(code int) {
+	if h := w.Header(); h.Get("X-Amzn-ErrorType") != "" && !strings.HasSuffix(h.Get("X-Amzn-ErrorType"), ":") {
+		h.Set("X-Amzn-ErrorType", h.Get("X-Amzn-ErrorType")+":")
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w colonErrType) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Service) Reset() {
 	s.mu.Lock()
@@ -752,6 +772,14 @@ func (p *Pool) addAttr(a SchemaAttribute, custom bool) error {
 		}
 	}
 	a.AttributeDataType = cmp.Or(a.AttributeDataType, "String")
+	if a.Name != raw { // a custom attribute: AWS answers an empty constraints object, not nothing
+		if a.AttributeDataType == "String" && a.StringAttributeConstraints == nil {
+			a.StringAttributeConstraints = map[string]any{}
+		}
+		if a.AttributeDataType == "Number" && a.NumberAttributeConstraints == nil {
+			a.NumberAttributeConstraints = map[string]any{}
+		}
+	}
 	if p.def(a.Name) != nil {
 		return invalid("Entity Type: USER, Message: AttributeName: %s, DataType: %s, Error: Attribute name is not unique", raw, strings.ToUpper(a.AttributeDataType))
 	}
@@ -761,6 +789,24 @@ func (p *Pool) addAttr(a SchemaAttribute, custom bool) error {
 
 // checkSettings rejects pool settings AWS refuses: a recovery list with repeated priorities or names, or
 // admin_only beside another way, and phone verification without an SMS configuration.
+// checkTier refuses the settings the pool's pricing tier does not include. The tier defaults to ESSENTIALS.
+func checkTier(st Settings) error {
+	tier := cmp.Or(st.UserPoolTier, "ESSENTIALS")
+	var off []string
+	if ao, ok := st.UserPoolAddOns.(map[string]any); ok && tier != "PLUS" && cmp.Or(str(ao["AdvancedSecurityMode"]), "OFF") != "OFF" {
+		off = append(off, "Threat Protection")
+	}
+	if cfg, ok := st.LambdaConfig["PreTokenGenerationConfig"].(map[string]any); ok && tier == "LITE" {
+		if v := str(cfg["LambdaVersion"]); v != "" && v != "V1_0" {
+			off = append(off, "Token Customization with Pre-Token Generation Lambda "+v)
+		}
+	}
+	if len(off) > 0 {
+		return core.Errorf(400, "FeatureUnavailableInTierException", "The following features need to be disabled for the %s pricing tier configured: %s", tier, strings.Join(off, ", "))
+	}
+	return nil
+}
+
 func checkSettings(st Settings) error {
 	if m, ok := st.AccountRecoverySetting.(map[string]any); ok {
 		prios, names := map[any]bool{}, map[any]bool{}
@@ -794,6 +840,11 @@ func (p *Pool) configure(st Settings) {
 		st.Policies.PasswordPolicy.MinimumLength = 8
 	}
 	st.MfaConfiguration = cmp.Or(st.MfaConfiguration, "OFF")
+	if ao, ok := st.UserPoolAddOns.(map[string]any); ok && ao["AdvancedSecurityAdditionalFlows"] == nil && cmp.Or(str(ao["AdvancedSecurityMode"]), "OFF") != "OFF" {
+		ao = maps.Clone(ao) // threat protection on: custom auth is audited unless said otherwise
+		ao["AdvancedSecurityAdditionalFlows"] = map[string]any{"CustomAuthMode": "AUDIT"}
+		st.UserPoolAddOns = ao
+	}
 	if st.Policies.SignInPolicy == nil {
 		st.Policies.SignInPolicy = map[string]any{"AllowedFirstAuthFactors": []any{"PASSWORD"}}
 	}
@@ -842,7 +893,10 @@ func (s *Service) createUserPool(c *core.Ctx, in *poolInput) (any, error) {
 			return nil, invalid("Username attributes must be email or phone_number.")
 		}
 	}
-	if err := checkSettings(in.Settings); err != nil {
+	if ao, ok := in.UserPoolAddOns.(map[string]any); ok && in.UserPoolTier == "" && cmp.Or(str(ao["AdvancedSecurityMode"]), "OFF") != "OFF" {
+		in.UserPoolTier = "PLUS" // threat protection with no tier named: AWS makes the pool PLUS
+	}
+	if err := cmp.Or(checkSettings(in.Settings), checkTier(in.Settings)); err != nil {
 		return nil, err
 	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -902,7 +956,7 @@ func (s *Service) listUserPools(c *core.Ctx, in *listInput) (any, error) {
 	out := []map[string]any{}
 	for _, id := range ids {
 		p := s.st.Pools[id]
-		out = append(out, map[string]any{"Id": p.ID, "Name": p.Name, "LambdaConfig": orMap(p.Settings.LambdaConfig),
+		out = append(out, map[string]any{"Id": p.ID, "Name": p.Name, "LambdaConfig": orMap(p.Settings.LambdaConfig), "ReplicaRegions": []string{p.Region},
 			"CreationDate": core.Time(p.Created), "LastModifiedDate": core.Time(p.Modified)})
 	}
 	return withNext(map[string]any{"UserPools": out}, "NextToken", next), nil
@@ -918,7 +972,8 @@ func (s *Service) updateUserPool(c *core.Ctx, in *poolInput) (any, error) {
 	}
 	old := p.Settings
 	st := in.Settings
-	if err := checkSettings(st); err != nil {
+	st.UserPoolTier = cmp.Or(st.UserPoolTier, old.UserPoolTier)
+	if err := cmp.Or(checkSettings(st), checkTier(st)); err != nil {
 		return nil, err
 	}
 	if st.MfaConfiguration == "ON" && old.MfaConfiguration != "ON" {
@@ -978,6 +1033,9 @@ func (s *Service) setUserPoolMfaConfig(c *core.Ctx, in *mfaConfig) (any, error) 
 	}
 	if err := in.check(); err != nil {
 		return nil, err
+	}
+	if in.EmailMfaConfiguration != nil && p.Settings.UserPoolTier == "LITE" {
+		return nil, core.Errorf(400, "FeatureUnavailableInTierException", "The following feature is not available for the LITE pricing tier configured: Email MFA")
 	}
 	p.Mfa = *in
 	p.Mfa.UserPoolId, p.Mfa.MfaConfiguration = "", ""
@@ -1117,6 +1175,10 @@ var stdScopes = []string{"openid", "email", "phone", "profile", adminScope}
 
 // prepare validates a client's OAuth settings and fills in defaults.
 func (p *Pool) prepare(cl *Client) error {
+	cl.ClientType = "REGULAR"
+	if cl.EnablePropagateAdditionalUserContextData && cl.ClientSecret == "" {
+		return invalid("Client Secret is required to set EnablePropagateAdditionalUserContextData as true")
+	}
 	for _, t := range []struct {
 		kind     string
 		v        int
@@ -1127,7 +1189,7 @@ func (p *Pool) prepare(cl *Client) error {
 		{"refresh", cl.RefreshTokenValidity, time.Hour, 3650 * 24 * time.Hour},
 	} {
 		if d := cl.ttl(t.kind); t.v != 0 && (d < t.min || d > t.max) {
-			return invalid("Invalid %s token validity: it must be between %s and %s.", t.kind, t.min, t.max)
+			return invalid("Invalid range for token validity.")
 		}
 	}
 	if f := cl.AllowedOAuthFlows; slices.Contains(f, "client_credentials") {
@@ -1257,11 +1319,34 @@ type domainInput struct {
 	ManagedLoginVersion int
 }
 
+var domainName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?$`)
+
+// domainTier refuses managed login (version 2) on a LITE pool.
+func (p *Pool) domainTier(version int) error {
+	if version == 2 && p.Settings.UserPoolTier == "LITE" {
+		return core.Errorf(400, "FeatureUnavailableInTierException", "The following feature is not available for the LITE pricing tier configured: Managed Login Version 2")
+	}
+	return nil
+}
+
 func (s *Service) createUserPoolDomain(c *core.Ctx, in *domainInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, err := s.pool(in.UserPoolId)
 	if err != nil {
+		return nil, err
+	}
+	if in.CustomDomainConfig == nil {
+		if !domainName.MatchString(in.Domain) {
+			return nil, invalid("The domain name contains an invalid character. Domain names can only contain lower-case letters, numbers, and hyphens. Please enter a different name that follows this format: %s", domainName)
+		}
+		for _, w := range []string{"aws", "amazon", "cognito"} {
+			if strings.Contains(in.Domain, w) {
+				return nil, invalid("Domain cannot contain reserved word: %s", w)
+			}
+		}
+	}
+	if err := p.domainTier(in.ManagedLoginVersion); err != nil {
 		return nil, err
 	}
 	if p.Domain == in.Domain {
@@ -1276,25 +1361,63 @@ func (s *Service) createUserPoolDomain(c *core.Ctx, in *domainInput) (any, error
 		}
 	}
 	p.Domain, p.Custom = in.Domain, in.CustomDomainConfig
-	out := map[string]any{"ManagedLoginVersion": cmp.Or(in.ManagedLoginVersion, 1)}
+	p.Managed, p.CloudFront, p.DomainTime = cmp.Or(in.ManagedLoginVersion, 1), "d"+core.RandString(13, lowerNum)+".cloudfront.localhost", time.Now().UTC().Format("20060102150405")
+	out := map[string]any{"ManagedLoginVersion": p.Managed}
 	if in.CustomDomainConfig != nil {
-		out["CloudFrontDomain"] = "d" + core.RandString(13, lowerNum) + ".cloudfront.net"
+		out["CloudFrontDomain"] = p.CloudFront
 	}
 	return out, nil
 }
+
+// updateUserPoolDomain changes the managed login version of a domain of this pool.
+func (s *Service) updateUserPoolDomain(c *core.Ctx, in *domainInput) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, err := s.pool(in.UserPoolId)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case p.Domain == in.Domain && in.Domain != "":
+	case s.domainOwner(in.Domain) != nil:
+		return nil, invalid("The domain is not configured for this user pool.")
+	default:
+		return nil, core.Errorf(400, "ResourceNotFoundException", "User pool domain was not found.")
+	}
+	if err := p.domainTier(in.ManagedLoginVersion); err != nil {
+		return nil, err
+	}
+	if in.ManagedLoginVersion != 0 {
+		p.Managed = in.ManagedLoginVersion
+	}
+	p.DomainTime = time.Now().UTC().Format("20060102150405")
+	return map[string]any{"ManagedLoginVersion": cmp.Or(p.Managed, 1)}, nil
+}
+
+// domainOwner is the pool a domain belongs to, nil if none does; lock held.
+func (s *Service) domainOwner(domain string) *Pool {
+	for _, p := range s.st.Pools {
+		if domain != "" && p.Domain == domain {
+			return p
+		}
+	}
+	return nil
+}
+
+// airport is the airport code AWS puts in a region's Cognito assets bucket name.
+var airport = map[string]string{"us-west-2": "pdx", "us-east-1": "iad", "us-east-2": "cmh", "eu-west-1": "dub", "eu-central-1": "fra",
+	"ap-northeast-1": "nrt", "ap-southeast-1": "sin", "ap-southeast-2": "syd"}
 
 // describeUserPoolDomain returns an empty description for unknown domains, as AWS does.
 func (s *Service) describeUserPoolDomain(c *core.Ctx, in *domainInput) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := map[string]any{}
-	for _, p := range s.st.Pools {
-		if in.Domain != "" && p.Domain == in.Domain {
-			d = map[string]any{"UserPoolId": p.ID, "AWSAccountId": p.Account, "Domain": p.Domain, "Status": "ACTIVE", "Version": "1",
-				"S3Bucket": "aws-cognito-prod-assets", "CloudFrontDistribution": p.Domain + ".auth." + p.Region + ".amazoncognito.com"}
-			if p.Custom != nil {
-				d["CustomDomainConfig"] = p.Custom
-			}
+	if p := s.domainOwner(in.Domain); p != nil {
+		d = map[string]any{"UserPoolId": p.ID, "AWSAccountId": p.Account, "Domain": p.Domain, "Status": "ACTIVE", "Version": cmp.Or(p.DomainTime, "20260101000000"),
+			"S3Bucket": "aws-cognito-prod-" + cmp.Or(airport[p.Region]+"-", "") + "assets", "CloudFrontDistribution": cmp.Or(p.CloudFront, "d0000000000000.cloudfront.localhost"), "ManagedLoginVersion": cmp.Or(p.Managed, 1)}
+		if p.Custom != nil {
+			d["CustomDomainConfig"] = p.Custom
 		}
 	}
 	return map[string]any{"DomainDescription": d}, nil
@@ -1308,9 +1431,12 @@ func (s *Service) deleteUserPoolDomain(c *core.Ctx, in *domainInput) (any, error
 		return nil, err
 	}
 	if p.Domain == "" || p.Domain != in.Domain {
+		if s.domainOwner(in.Domain) != nil {
+			return nil, invalid("The domain is not configured for this user pool.")
+		}
 		return nil, invalid("No such domain or user pool exists.")
 	}
-	p.Domain, p.Custom = "", nil
+	p.Domain, p.Custom, p.Managed, p.CloudFront, p.DomainTime = "", nil, 0, "", ""
 	return nil, nil
 }
 
@@ -1715,7 +1841,7 @@ func (p *Pool) newUser(name string, attrs []Attr) (*User, error) {
 	}
 	m := attrMap(attrs)
 	sub := core.UUID()
-	username := name
+	username := p.key(name) // a case-insensitive pool keeps the name in lower case
 	if ua := p.Settings.UsernameAttributes; len(ua) > 0 {
 		switch {
 		case strings.Contains(name, "@") && slices.Contains(ua, "email"):
@@ -1738,6 +1864,16 @@ func (p *Pool) newUser(name string, attrs []Attr) (*User, error) {
 	now := time.Now()
 	u := &User{Username: username, Attrs: m, Enabled: true, Created: now, Modified: now}
 	return u, p.unique(u)
+}
+
+// markUnverified adds the *_verified=false flag beside a new address or number. AWS does this for SignUp only;
+// AdminCreateUser leaves the flag out.
+func (u *User) markUnverified() {
+	for _, k := range []string{"email", "phone_number"} {
+		if _, ok := u.Attrs[k+"_verified"]; !ok && u.Attrs[k] != "" {
+			u.Attrs[k+"_verified"] = "false"
+		}
+	}
 }
 
 // unique fails when the username or a unique attribute is taken.
