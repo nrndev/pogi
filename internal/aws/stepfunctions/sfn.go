@@ -855,6 +855,7 @@ func (s *Service) start(trace, smArn, name, input string) (*Execution, error) {
 		Start: time.Now().UTC(), cancel: cancel, done: make(chan struct{}), trace: cmp.Or(trace, core.NewTrace())}
 	addEvent(ex, 0, "ExecutionStarted", map[string]any{"input": input, "inputDetails": notTruncated, "roleArn": role})
 	s.st.Executions[arn] = ex
+	s.emitStatus(ex)
 	if len(s.st.Executions) > maxExecutions {
 		old := s.executions(func(e *Execution) bool { return e.Status != "RUNNING" })
 		for _, e := range old[max(0, len(old)-(len(s.st.Executions)-maxExecutions)):] {
@@ -895,6 +896,7 @@ func (s *Service) finish(t *thread, out any, err error) {
 	}
 	defer s.reap(s.st.Machines[ex.MachineARN])
 	ex.Stop = time.Now().UTC()
+	defer s.emitStatus(ex)
 	var f *failure
 	switch {
 	case err == nil:
@@ -921,6 +923,7 @@ func (s *Service) abort(ex *Execution, name, cause string) {
 	}
 	defer s.reap(s.st.Machines[ex.MachineARN])
 	ex.Status, ex.Stop, ex.Error, ex.Cause = "ABORTED", time.Now().UTC(), name, cause
+	defer s.emitStatus(ex)
 	addEvent(ex, len(ex.Events), "ExecutionAborted", errDetails(name, cause))
 	if ex.cancel != nil {
 		ex.cancel(errStopped)
@@ -1241,6 +1244,7 @@ func (s *Service) redriveExecution(c *core.Ctx, in *struct{ ExecutionArn, Client
 	ex.Status, ex.Stop, ex.Error, ex.Cause, ex.Output = "RUNNING", time.Time{}, "", "", ""
 	ex.Redrives++
 	ex.RedriveDate, ex.RedriveToken = time.Now().UTC(), in.ClientToken
+	s.emitStatus(ex)
 	prev := addEvent(ex, len(ex.Events), "ExecutionRedriven", map[string]any{"redriveCount": ex.Redrives})
 	t := &thread{shared: &shared{s: s, ex: ex, input: whole}, ctx: ctx, prev: prev, vars: maps.Clone(ex.ResumeVars), top: true}
 	if t.vars == nil {
@@ -1774,4 +1778,52 @@ func (s *Service) Inspect(table, id string) any {
 		}
 	}
 	return nil
+}
+
+// maxEventPayload is the size above which a status-change event leaves out the execution's input or output.
+// AWS leaves out a 250 KiB payload; the exact limit is not published, so this is a guess below that.
+const maxEventPayload = 200 * 1024
+
+// emitStatus puts an "Execution Status Change" event for a Standard execution on the default bus of its
+// account and region, as Step Functions does at the start, the end and each redrive. Lock held.
+func (s *Service) emitStatus(ex *Execution) {
+	if ex.Child || s.hub == nil || s.st.Machines[ex.MachineARN] == nil || s.st.Machines[ex.MachineARN].Type == "EXPRESS" {
+		return
+	}
+	ms := func(t time.Time) any {
+		if t.IsZero() {
+			return nil
+		}
+		return t.UnixMilli()
+	}
+	payload := func(v string, ok bool) (any, any) { // the text, and its "included" flag
+		if !ok {
+			return nil, nil
+		}
+		if len(v) > maxEventPayload {
+			return nil, map[string]bool{"included": false}
+		}
+		return v, map[string]bool{"included": true}
+	}
+	status, reason := ex.redriveState()
+	in, inDetails := payload(ex.Input, true)
+	out, outDetails := payload(ex.Output, ex.Status == "SUCCEEDED")
+	detail := map[string]any{"executionArn": ex.ARN, "stateMachineArn": ex.MachineARN, "name": ex.Name, "status": ex.Status,
+		"startDate": ms(ex.Start), "stopDate": ms(ex.Stop), "input": in, "inputDetails": inDetails, "output": out, "outputDetails": outDetails,
+		"error": nilIfEmpty(ex.Error), "cause": nilIfEmpty(ex.Cause), "stateMachineVersionArn": nilIfEmpty(ex.VersionARN), "stateMachineAliasArn": nilIfEmpty(ex.AliasARN),
+		"redriveCount": ex.Redrives, "redriveDate": nil, "redriveStatus": status, "redriveStatusReason": nilIfEmpty(reason)}
+	if !ex.RedriveDate.IsZero() {
+		detail["redriveDate"] = ex.RedriveDate.UnixMilli()
+	}
+	body, _ := json.Marshal(detail)
+	bus := core.ARN("events", ex.Region, ex.Account, "event-bus/default")
+	msg := &core.Message{Body: string(body), Source: "aws.states", DetailType: "Step Functions Execution Status Change", From: ex.ARN, Resources: []string{ex.ARN}, Trace: ex.trace}
+	core.Go("stepfunctions.event", func() { _ = s.hub.Deliver(bus, msg) })
+}
+
+func nilIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }

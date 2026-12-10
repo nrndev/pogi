@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -34,21 +35,31 @@ type Execution struct {
 	Token      string              `json:"token,omitempty"`
 	Steps      []*Step             `json:"steps,omitempty"`
 	Tags       map[string]string   `json:"tags,omitempty"`
-	signal     chan string         // Approve, Reject and Resume reach a paused step through it
+	Outputs    map[string][]string `json:"outputs,omitempty"`
+	signal     chan signal         // Approve, Reject and Resume reach a paused step through it
+	approvers  []string            // who may approve the step that waits now, as the runbook names them
+	gate       string              // the name of that step
 	cancel     context.CancelFunc
 }
 
+// signal is one SendAutomationSignal that reached a waiting step.
+type signal struct{ Type, Who, Comment, Step string }
+
 // Step is one step of an execution.
 type Step struct {
-	ID        string         `json:"id"`
-	Name      string         `json:"name"`
-	Action    string         `json:"action"`
-	Inputs    map[string]any `json:"inputs,omitempty"`
-	OnFailure string         `json:"onFailure,omitempty"`
-	Status    string         `json:"status"`
-	Failure   string         `json:"failure,omitempty"`
-	Start     time.Time      `json:"start"`
-	End       *time.Time     `json:"end,omitempty"`
+	ID        string              `json:"id"`
+	Name      string              `json:"name"`
+	Action    string              `json:"action"`
+	Inputs    map[string]any      `json:"inputs,omitempty"`
+	OnFailure string              `json:"onFailure,omitempty"`
+	Status    string              `json:"status"`
+	Failure   string              `json:"failure,omitempty"`
+	Details   map[string]any      `json:"details,omitempty"`
+	Outputs   map[string][]string `json:"outputs,omitempty"`
+	NextStep  string              `json:"nextStep,omitempty"`
+	IsEnd     bool                `json:"isEnd,omitempty"`
+	Start     time.Time           `json:"start"`
+	End       *time.Time          `json:"end,omitempty"`
 }
 
 // Preview is an execution preview; pogi answers it at once.
@@ -62,6 +73,14 @@ type Preview struct {
 	Fail     string    `json:"fail,omitempty"` // why the preview failed (an InvalidDocument message)
 }
 
+// executor is the ARN that ExecutedBy shows: AWS shows a user or a role there, so the account root is shown as a user named pogi.
+func executor(c *core.Ctx) string {
+	if p := caller(c); !strings.HasSuffix(p, ":root") {
+		return p
+	}
+	return c.GlobalARN("iam", "user/pogi")
+}
+
 func errNoExecution() error {
 	return core.Errorf(400, "AutomationExecutionNotFoundException", "The input automation execution does not exist.")
 }
@@ -72,6 +91,8 @@ func (s *Service) execution(c *core.Ctx, id string) (*Execution, error) {
 	}
 	return nil, errNoExecution()
 }
+
+var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 var isoDuration = regexp.MustCompile(`^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$`)
 
@@ -87,6 +108,14 @@ func parseDuration(s string) (time.Duration, bool) {
 		d += time.Duration(n) * unit
 	}
 	return d, true
+}
+
+func (e *Execution) outputs() map[string]any {
+	m := map[string]any{}
+	for k, v := range e.Outputs {
+		m[k] = v
+	}
+	return m
 }
 
 func (e *Execution) terminal() bool {
@@ -106,7 +135,24 @@ func (e *Execution) shown(st *Step, next string) map[string]any {
 		in[k] = string(b)
 	}
 	m := map[string]any{"StepExecutionId": st.ID, "StepName": st.Name, "Action": st.Action, "StepStatus": st.Status, "Inputs": in,
-		"ExecutionStartTime": core.Time(st.Start), "IsStepBlocked": false, "Outputs": map[string]any{}, "OverriddenParameters": map[string]any{}}
+		"IsStepBlocked": false, "OverriddenParameters": map[string]any{}}
+	if st.Status != "Pending" { // a step that has not begun has no start time and no outputs
+		m["ExecutionStartTime"] = core.Time(st.Start)
+		outs := map[string]any{}
+		for k, v := range st.Outputs {
+			outs[k] = v
+		}
+		m["Outputs"] = outs
+	}
+	if st.Details != nil {
+		m["FailureDetails"] = st.Details
+	}
+	if st.IsEnd {
+		m["IsEnd"] = true
+	}
+	if st.NextStep != "" {
+		m["NextStep"] = st.NextStep
+	}
 	if st.End != nil {
 		m["ExecutionEndTime"] = core.Time(*st.End)
 	}
@@ -122,9 +168,26 @@ func (e *Execution) shown(st *Step, next string) map[string]any {
 	return m
 }
 
+// inOrder lists the steps as AWS does: those that began in the order they began, then the Pending ones.
+func (e *Execution) inOrder() []*Step {
+	out := slices.Clone(e.Steps)
+	slices.SortStableFunc(out, func(x, y *Step) int {
+		switch {
+		case x.Status == "Pending" && y.Status != "Pending":
+			return 1
+		case y.Status == "Pending" && x.Status != "Pending":
+			return -1
+		case x.Status == "Pending":
+			return 0
+		}
+		return x.Start.Compare(y.Start)
+	})
+	return out
+}
+
 func (e *Execution) steps(names []string) []map[string]any {
 	out := make([]map[string]any, 0, len(e.Steps))
-	for i, st := range e.Steps {
+	for i, st := range e.inOrder() {
 		next := ""
 		if i+1 < len(names) {
 			next = names[i+1]
@@ -136,7 +199,7 @@ func (e *Execution) steps(names []string) []map[string]any {
 
 func (e *Execution) metadata() map[string]any {
 	m := map[string]any{"AutomationExecutionId": e.ID, "AutomationExecutionStatus": e.Status, "DocumentName": e.Doc, "DocumentVersion": e.DocVersion,
-		"ExecutedBy": e.By, "ExecutionStartTime": core.Time(e.Start), "Mode": e.Mode, "Outputs": map[string]any{}, "LogFile": "", "AutomationType": "Local",
+		"ExecutedBy": e.By, "ExecutionStartTime": core.Time(e.Start), "Mode": e.Mode, "Outputs": e.outputs(), "LogFile": "", "AutomationType": "Local",
 		"ResolvedTargets": map[string]any{"ParameterValues": []string{}, "Truncated": false}, "Targets": orEmpty(e.Targets)}
 	if e.End != nil {
 		m["ExecutionEndTime"] = core.Time(*e.End)
@@ -145,82 +208,20 @@ func (e *Execution) metadata() map[string]any {
 		m["FailureMessage"] = e.Failure
 	}
 	if e.Status == "InProgress" || e.Status == "Waiting" {
-		if n := len(e.Steps); n > 0 {
-			m["CurrentStepName"], m["CurrentAction"] = e.Steps[n-1].Name, e.Steps[n-1].Action
+		for _, st := range e.Steps {
+			if st.Status == "InProgress" || st.Status == "Waiting" {
+				m["CurrentStepName"], m["CurrentAction"] = st.Name, st.Action
+			}
 		}
 	}
 	return m
-}
-
-// run walks the steps of the runbook. It runs in its own goroutine and takes the lock only to record a change.
-func (s *Service) run(ctx context.Context, e *Execution, spec *docSpec) {
-	set := func(f func()) {
-		s.mu.Lock()
-		f()
-		s.mu.Unlock()
-	}
-	for _, def := range spec.MainSteps {
-		st := &Step{ID: core.UUID(), Name: def.Name, Action: def.Action, Inputs: def.Inputs, Start: time.Now().UTC(), Status: "InProgress"}
-		if v, ok := def.Inputs["onFailure"]; ok {
-			st.OnFailure, _ = v.(string)
-		}
-		set(func() { e.Steps = append(e.Steps, st) })
-		var failure string
-		stopped := false
-		switch def.Action {
-		case "aws:sleep":
-			d, ok := parseDuration(fmt.Sprint(def.Inputs["Duration"]))
-			if !ok {
-				failure = "Invalid Duration input for aws:sleep"
-				break
-			}
-			select {
-			case <-time.After(d):
-			case <-ctx.Done():
-				stopped = true
-			}
-		case "aws:pause":
-			set(func() { e.Status, st.Status = "Waiting", "Waiting" })
-			select {
-			case sig := <-e.signal:
-				if sig == "Reject" {
-					failure = "Step was rejected"
-				}
-			case <-ctx.Done():
-				stopped = true
-			}
-		default:
-			failure = "pogi can't run the action " + def.Action + ". It runs aws:sleep and aws:pause."
-		}
-		set(func() {
-			now := time.Now().UTC()
-			st.End = &now
-			switch {
-			case stopped || e.terminal(): // Stop already ended the run
-				st.Status = "Cancelled"
-			case failure != "":
-				st.Status, st.Failure = "Failed", failure
-				e.finish("Failed", failure)
-			default:
-				st.Status, e.Status = "Success", "InProgress"
-			}
-		})
-		if stopped || failure != "" {
-			return
-		}
-	}
-	set(func() {
-		if !e.terminal() {
-			e.finish("Success", "")
-		}
-	})
 }
 
 // cancelSteps ends the steps that are still going, so a read right after Stop shows them Cancelled.
 func (e *Execution) cancelSteps() {
 	now := time.Now().UTC()
 	for _, st := range e.Steps {
-		if st.End == nil {
+		if st.Status == "InProgress" || st.Status == "Waiting" { // a step not yet reached stays Pending
 			st.Status, st.End = "Cancelled", &now
 		}
 	}
@@ -237,6 +238,9 @@ func (s *Service) startAutomationExecution(c *core.Ctx, in *struct {
 	if in.ClientToken != "" {
 		for _, e := range s.st.Executions {
 			if e.Account == c.Account && e.Region == c.Region && e.Token == in.ClientToken {
+				if e.Doc != in.DocumentName || !maps.EqualFunc(e.Params, in.Parameters, slices.Equal) {
+					return nil, core.Errorf(400, "IdempotentParameterMismatch", "Client Token %s is already in use for another Automation execution", in.ClientToken)
+				}
 				return map[string]any{"AutomationExecutionId": e.ID}, nil
 			}
 		}
@@ -253,14 +257,40 @@ func (s *Service) startAutomationExecution(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	if _, ok := spec.Parameters[in.TargetParameterName]; in.TargetParameterName != "" && !ok {
+		return nil, core.Errorf(400, "InvalidAutomationExecutionParametersException", "Undefined execution inputs: [%s].", in.TargetParameterName)
+	}
+	for _, name := range core.SortedKeys(spec.Parameters) { // a value must fit the runbook's parameter
+		p, given := spec.Parameters[name], in.Parameters[name]
+		if _, set := in.Parameters[name]; !set && p.Default == nil && name != in.TargetParameterName {
+			return nil, core.Errorf(400, "InvalidAutomationExecutionParametersException", "Missing required parameter: %s in user inputs.", name)
+		}
+		for _, v := range given {
+			if len(p.Allowed) > 0 && !slices.Contains(p.Allowed, v) {
+				return nil, core.Errorf(400, "InvalidAutomationExecutionParametersException", "Parameter \"%s\" has value \"%s\" not found in [%s].", name, v, strings.Join(p.Allowed, ", "))
+			}
+			if _, err := strconv.Atoi(v); p.Type == "Integer" && err != nil {
+				return nil, core.Errorf(400, "InvalidAutomationExecutionParametersException", "Parameter type error. The value supplied for %s is not a valid Integer.", name)
+			}
+		}
+	}
 	id := core.UUID()
-	if in.ClientToken != "" {
+	if uuidRe.MatchString(in.ClientToken) { // a token that is a UUID becomes the execution id
 		id = in.ClientToken
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
 	e := &Execution{ID: id, Account: c.Account, Region: c.Region, Doc: d.Name, DocVersion: strconv.Itoa(v.Version), Mode: orDefault(in.Mode, "Auto"),
-		Params: in.Parameters, Targets: in.Targets, Status: "InProgress", Start: time.Now().UTC(), By: caller(c), Token: in.ClientToken,
-		Tags: tagMap(in.Tags), signal: make(chan string, 1), cancel: cancel}
+		Params: in.Parameters, Targets: in.Targets, Status: "InProgress", Start: time.Now().UTC(), By: executor(c), Token: in.ClientToken,
+		Tags: tagMap(in.Tags), signal: make(chan signal, 1), cancel: cancel}
+	if e.Mode == "Interactive" { // its steps are listed as they are started
+		e.Status = "Waiting"
+	}
+	for _, def := range spec.MainSteps { // every step is listed from the start, Pending until it begins
+		if e.Mode == "Interactive" {
+			break
+		}
+		e.Steps = append(e.Steps, &Step{ID: core.UUID(), Name: def.Name, Action: def.Action, Inputs: def.Inputs, OnFailure: def.OnFailure, NextStep: def.NextStep, IsEnd: def.IsEnd, Status: "Pending"})
+	}
 	s.st.Executions[key(c.Account, c.Region, id)] = e
 	go s.run(ctx, e, spec)
 	return map[string]any{"AutomationExecutionId": id}, nil
@@ -335,8 +365,7 @@ func (s *Service) describeAutomationExecutions(c *core.Ctx, in *struct {
 			case "AutomationType":
 				ok = ok && slices.Contains(f.Values, "Local")
 			case "CurrentAction":
-				n := len(e.Steps)
-				ok = ok && n > 0 && slices.Contains(f.Values, e.Steps[n-1].Action)
+				ok = ok && slices.Contains(f.Values, fmt.Sprint(e.metadata()["CurrentAction"]))
 			case "ParentExecutionId", "OpsItemId", "TargetResourceGroup", "AutomationSubtype":
 				ok = false // pogi has no runs with a parent, an OpsItem, a resource group or a subtype
 			}
@@ -382,7 +411,7 @@ func (s *Service) describeAutomationStepExecutions(c *core.Ctx, in *struct {
 	}
 	names := s.runbookNames(c, e)
 	var out []map[string]any
-	for i, st := range e.Steps {
+	for i, st := range e.inOrder() {
 		ok := true
 		for _, f := range in.Filters {
 			have := map[string]string{"StepName": st.Name, "Action": st.Action, "StepExecutionId": st.ID, "StepExecutionStatus": st.Status}[f.Key]
@@ -426,6 +455,9 @@ func (s *Service) stopAutomationExecution(c *core.Ctx, in *struct{ AutomationExe
 			return nil, core.Errorf(400, "InvalidAutomationStatusUpdateException", "Failed to complete automation %s, automation is running in %s mode. Completion request is only supported in Interactive mode.", e.ID, e.Mode)
 		}
 	}
+	if e.terminal() && verb == "cancel" { // cancelling a finished run changes nothing
+		return map[string]any{}, nil
+	}
 	if e.terminal() {
 		return nil, core.Errorf(400, "InvalidAutomationStatusUpdateException", "Failed to %s automation %s, automation is in %s status.", verb, e.ID, e.Status)
 	}
@@ -439,28 +471,58 @@ func (s *Service) stopAutomationExecution(c *core.Ctx, in *struct{ AutomationExe
 	return map[string]any{}, nil
 }
 
-func (s *Service) sendAutomationSignal(c *core.Ctx, in *struct{ AutomationExecutionId, SignalType, StepName string }) (any, error) {
+func (s *Service) sendAutomationSignal(c *core.Ctx, in *struct {
+	AutomationExecutionId, SignalType, StepName string
+	Payload                                     map[string][]string
+}) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, err := s.execution(c, in.AutomationExecutionId)
 	if err != nil {
 		return nil, err
 	}
-	if in.SignalType == "StopStep" && in.StepName == "" {
-		return nil, core.Errorf(400, "InvalidAutomationSignalException", "One StepName is required when signal type is StopStep.")
+	if in.SignalType == "StopStep" {
+		id := strings.Join(in.Payload["StepExecutionId"], "")
+		switch {
+		case id == "" && len(in.Payload["StepName"]) == 0 && in.StepName == "":
+			return nil, core.Errorf(400, "InvalidAutomationSignalException", "One StepName is required when signal type is StopStep.")
+		case id != "" && !slices.ContainsFunc(e.Steps, func(st *Step) bool { return st.ID == id }):
+			return nil, core.Errorf(400, "AutomationStepNotFoundException", "The step you are trying to stop doesn't exist.")
+		}
 	}
 	switch in.SignalType {
 	case "Approve", "Reject", "Resume":
 		if e.Status != "Waiting" {
 			return nil, core.Errorf(400, "InvalidAutomationSignalException", "Failed to process signal %s, automation %s is in %s status. %s signal can only be sent to automations in Waiting status.", in.SignalType, e.ID, e.Status, in.SignalType)
 		}
+		if name := strings.Join(in.Payload["StepName"], ""); in.SignalType == "Resume" && name != "" {
+			if !slices.ContainsFunc(e.Steps, func(st *Step) bool { return st.Name == name }) {
+				return nil, core.Errorf(400, "AutomationStepNotFoundException", "Failed to process signal Resume. Step %s is not defined in document: %s (version %s).", name, e.Doc, e.DocVersion)
+			}
+		}
+		who := c.Principal
+		if in.SignalType != "Resume" && e.approvers != nil {
+			if who = approverOf(c.Principal, e.approvers); who == "" {
+				return nil, core.Errorf(400, "InvalidAutomationSignalException", "%s is not in the approver list of step %s. Valid approvers: [%s].", c.Principal, e.gate, strings.Join(e.approvers, ", "))
+			}
+		}
 		select {
-		case e.signal <- in.SignalType:
+		case e.signal <- signal{in.SignalType, who, strings.Join(in.Payload["Comment"], " "), ""}:
 		default:
 		}
 	default: // StartStep and StopStep need an execution that has not ended
 		if e.terminal() {
 			return nil, core.Errorf(400, "InvalidAutomationSignalException", "Failed to process signal %s, automation %s is in %s status.", in.SignalType, e.ID, e.Status)
+		}
+		if name := strings.Join(in.Payload["StepName"], ""); in.SignalType == "StartStep" && e.Mode == "Interactive" && name != "" {
+			names := s.runbookNames(c, e)
+			if n := len(e.Steps); n < len(names) && names[n] != name {
+				return nil, core.Errorf(400, "InvalidAutomationSignalException", "Failed to process signal StartStep, cannot start step %s. The steps must be executed in the order defined in the document. You can only execute the document from the first step %s.", name, names[n])
+			}
+			select {
+			case e.signal <- signal{Type: "StartStep", Step: name}:
+			default:
+			}
 		}
 	}
 	return map[string]any{}, nil

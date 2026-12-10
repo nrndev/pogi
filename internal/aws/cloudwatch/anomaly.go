@@ -167,7 +167,7 @@ func (s *Service) describeAnomalyDetectors(c *core.Ctx, in *struct {
 	}
 	start, err := pageStart(in.NextToken)
 	if err != nil {
-		return nil, core.Errorf(400, "InvalidNextToken", "Invalid NextToken")
+		return nil, core.Errorf(400, "InvalidNextToken", "nextToken = %s, accountId = %s.", in.NextToken, c.Account)
 	}
 	type view struct {
 		AnomalyDetectorId, Namespace, MetricName, Stat, StateValue string

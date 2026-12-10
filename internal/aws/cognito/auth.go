@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"math"
 	"math/big"
 	"slices"
 	"strconv"
@@ -384,6 +385,7 @@ func (s *Service) signUp(c *core.Ctx, in *userInput) (any, error) {
 	if err == nil {
 		pre = p.trig("PreSignUp_SignUp", u.Username, cl.ClientId, map[string]any{"userAttributes": maps.Clone(u.Attrs),
 			"validationData": attrMap(in.ValidationData), "clientMetadata": in.ClientMetadata})
+		u.markUnverified()
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -597,6 +599,9 @@ func (s *Service) updateUserAttributes(c *core.Ctx, in *userInput) (any, error) 
 	for _, x := range sends {
 		list = append(list, x.details())
 	}
+	if len(list) == 0 { // AWS leaves the member out when nothing was sent
+		return map[string]any{}, nil
+	}
 	return map[string]any{"CodeDeliveryDetailsList": list}, nil
 }
 
@@ -654,6 +659,12 @@ func (s *Service) revokeToken(c *core.Ctx, in *userInput) (any, error) {
 	if cl.ClientSecret != in.ClientSecret {
 		return nil, core.Errorf(400, "NotAuthorizedException", "Client authentication failed.")
 	}
+	if strings.Count(in.Token, ".") == 2 { // a JWT (an access or ID token), not a refresh token
+		return nil, core.Errorf(400, "UnsupportedTokenTypeException", "Unsupported token type")
+	}
+	if x := p.Sessions[originJTI(in.Token)]; x != nil && x.Client != cl.ClientId {
+		return nil, core.Errorf(400, "UnauthorizedException", "Invalid client or secret")
+	}
 	if x, jti, err := p.session(cl, in.Token); err == nil && x != nil {
 		p.revoke(jti, x.Username)
 	}
@@ -689,7 +700,8 @@ type tokens struct {
 // names the session being refreshed.
 type grant struct {
 	pool, user, client, source, scope, nonce, jti string
-	meta                                          map[string]string
+	meta                                          map[string]string // ClientMetadata of the call that began the sign-in
+	rmeta                                         map[string]string // ClientMetadata of the call that finishes it: all the token triggers see
 }
 
 // challenge is a sign-in in progress, stored under its Session (or, for
@@ -860,7 +872,7 @@ func (s *Service) start(in *authInput, flow string, admin bool) (*challenge, *tr
 	ch := &challenge{grant: grant{pool: p.ID, user: u.Username, client: cl.ClientId, source: "TokenGeneration_Authentication",
 		scope: adminScope, meta: in.ClientMetadata}, flow: flow, srpA: in.AuthParameters["SRP_A"], history: []map[string]any{}}
 	pre := p.trig("PreAuthentication_Authentication", u.Username, cl.ClientId, map[string]any{"userAttributes": u.eventAttrs(),
-		"validationData": map[string]string{}, "userNotFound": false})
+		"validationData": attrMap2(in.ClientMetadata), "userNotFound": false})
 	return ch, pre, nil
 }
 
@@ -872,6 +884,8 @@ func (s *Service) password(ch *challenge, pw string) error {
 	switch {
 	case err != nil:
 		return err
+	case u.Status == "RESET_REQUIRED":
+		return core.Errorf(400, "PasswordResetRequiredException", "Password reset required for the user")
 	case !u.passwordIs(pw):
 		s.st.Pools[ch.pool].event(u, "SignIn", "Fail", "Failure")
 		return errAuth()
@@ -907,11 +921,13 @@ func (s *Service) passed(c *core.Ctx, ch *challenge) (any, error) {
 }
 
 // mfa asks for an MFA code when the pool wants one, else finishes the sign-in.
-func (s *Service) mfa(c *core.Ctx, ch *challenge) (any, error) {
+func (s *Service) mfa(c *core.Ctx, ch *challenge) (any, error) { return s.mfaAs(c, ch, "") }
+
+// mfaAs is mfa with the method already chosen ("" means work it out).
+func (s *Service) mfaAs(c *core.Ctx, ch *challenge, kind string) (any, error) {
 	s.mu.Lock()
 	p, u, _, err := s.grantee(ch.grant)
-	kind := ""
-	if err == nil {
+	if err == nil && kind == "" {
 		kind = p.mfaFor(u)
 	}
 	if kind == "" {
@@ -925,6 +941,10 @@ func (s *Service) mfa(c *core.Ctx, ch *challenge) (any, error) {
 	var sends []send
 	if kind == "MFA_SETUP" {
 		params = map[string]string{"MFAS_CAN_SETUP": `["SOFTWARE_TOKEN_MFA"]`}
+	}
+	if kind == "SELECT_MFA_TYPE" {
+		b, _ := json.Marshal(u.MFA)
+		params = map[string]string{"MFAS_CAN_CHOOSE": string(b)}
 	}
 	if kind == "SMS_MFA" {
 		ch.code = core.RandString(6, digits)
@@ -946,6 +966,8 @@ func (p *Pool) mfaFor(u *User) string {
 		return ""
 	case u.Preferred != "":
 		return u.Preferred
+	case len(u.MFA) > 1:
+		return "SELECT_MFA_TYPE"
 	case len(u.MFA) > 0:
 		return u.MFA[0]
 	case u.Attrs["phone_number"] != "":
@@ -963,7 +985,7 @@ func (s *Service) finish(c *core.Ctx, ch *challenge) (*authResult, error) {
 	var post *trig
 	if err == nil {
 		post = p.trig("PostAuthentication_Authentication", u.Username, ch.client, map[string]any{"userAttributes": u.eventAttrs(),
-			"newDeviceUsed": false, "clientMetadata": ch.meta})
+			"newDeviceUsed": false, "clientMetadata": ch.rmeta})
 	}
 	s.mu.Unlock()
 	if err == nil {
@@ -993,13 +1015,16 @@ func (s *Service) ask(ch *challenge, name string, params map[string]string) *aut
 			delete(s.pending, k)
 		}
 	}
-	b := make([]byte, 48)
+	b := make([]byte, 192) // AWS sessions are long
 	rand.Read(b)
 	ch.key, ch.name, ch.exp = base64.StdEncoding.EncodeToString(b), name, now.Add(3*time.Minute)
 	s.pending[ch.key] = ch
 	res := &authResult{ChallengeName: name, ChallengeParameters: params, Session: ch.key}
-	if name == "PASSWORD_VERIFIER" { // answered with SECRET_BLOCK, not a Session
-		params["SECRET_BLOCK"], res.Session = ch.key, ""
+	if name == "PASSWORD_VERIFIER" { // answered with SECRET_BLOCK, not a Session (USER_AUTH hands out both)
+		params["SECRET_BLOCK"] = ch.key
+		if ch.flow != "USER_AUTH" {
+			res.Session = ""
+		}
 	}
 	return res
 }
@@ -1017,23 +1042,28 @@ func (s *Service) respond(c *core.Ctx, in *authInput, admin bool) (any, error) {
 	key := in.Session
 	s.mu.Lock()
 	ch := s.pending[key]
-	if ch == nil { // PASSWORD_VERIFIER is answered with the SECRET_BLOCK
+	if ch == nil && s.pending[r["PASSWORD_CLAIM_SECRET_BLOCK"]] != nil { // PASSWORD_VERIFIER is answered with the SECRET_BLOCK
 		key = r["PASSWORD_CLAIM_SECRET_BLOCK"]
 		ch = s.pending[key]
 	}
 	delete(s.pending, key)
 	if ch != nil {
 		if s.spent == nil || len(s.spent) > 10000 {
-			s.spent = map[string]bool{}
+			s.spent = map[string]string{}
 		}
-		s.spent[key] = true
+		s.spent[key] = "used"
 	}
 	_, cl, err := s.client(in.ClientId)
+	retry := false // the answer was refused without spending the session
 	switch {
 	case err != nil:
 		err = core.Errorf(400, "ResourceNotFoundException", "Username/client id combination not found.")
-	case ch == nil && s.spent[key]:
+	case ch == nil && s.spent[key] == "broken":
+		err = core.Errorf(400, "NotAuthorizedException", "Invalid session for the user.")
+	case ch == nil && s.spent[key] != "":
 		err = core.Errorf(400, "NotAuthorizedException", "Invalid session for the user, session can only be used once.")
+	case ch == nil && !validSessionShape(key):
+		err = core.Errorf(400, "CodeMismatchException", "Invalid code/session provided")
 	case ch == nil || time.Now().After(ch.exp) || ch.client != cl.ClientId || admin && in.UserPoolId != ch.pool:
 		err = core.Errorf(400, "NotAuthorizedException", "Invalid session for the user, session is expired.")
 	case in.ChallengeName != ch.name:
@@ -1046,22 +1076,59 @@ func (s *Service) respond(c *core.Ctx, in *authInput, admin bool) (any, error) {
 			err = core.Errorf(400, "NotAuthorizedException", "The chosen MFA method cannnot be triggered.")
 		default:
 			err = core.Errorf(400, "CodeMismatchException", "Invalid code or auth state for the user.")
+			retry = true
 		}
+	case s.userGone(ch):
+		err = core.Errorf(400, "NotAuthorizedException", "Invalid session for the user.") // the user was deleted mid sign-in; the session follows the name
+		retry = true
 	default:
 		err = cl.checkHash(r["SECRET_HASH"], r["USERNAME"], ch.user)
+		retry = err != nil
+	}
+	if retry {
+		s.pending[key] = ch
+		delete(s.spent, key)
 	}
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	ch.rmeta = in.ClientMetadata
 	res, err := s.answer(c, ch, r)
 	var e *core.Error
-	if errors.As(err, &e) && (e.Code == "CodeMismatchException" || e.Code == "InvalidPasswordException") {
+	if errors.As(err, &e) && e.Code == "InvalidLambdaResponseException" { // the session ends, and says so differently
+		s.mu.Lock()
+		s.spent[key] = "broken"
+		s.mu.Unlock()
+	}
+	if errors.As(err, &e) && (e.Code == "CodeMismatchException" || e.Code == "InvalidPasswordException" || e.Code == "ExpiredCodeException") {
 		s.mu.Lock()
 		s.pending[key] = ch // the client may try again with the same session
+		delete(s.spent, key)
 		s.mu.Unlock()
 	}
 	return res, err
+}
+
+// attrMap2 is a ClientMetadata map as the event's validationData: never null.
+func attrMap2(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
+}
+
+// userGone is whether the user of a sign-in in progress was deleted since it began; lock held.
+func (s *Service) userGone(ch *challenge) bool {
+	p, err := s.pool(ch.pool)
+	return err == nil && ch.user != "" && !ch.ghost && p.Users[p.key(ch.user)] == nil
+}
+
+// validSessionShape is whether a Session looks like one pogi hands out (standard base64). AWS reads anything
+// else as a wrong code, not as a dead session.
+func validSessionShape(key string) bool {
+	_, err := base64.StdEncoding.DecodeString(key)
+	return err == nil
 }
 
 func (s *Service) answer(c *core.Ctx, ch *challenge, r map[string]string) (any, error) {
@@ -1085,13 +1152,26 @@ func (s *Service) answer(c *core.Ctx, ch *challenge, r map[string]string) (any, 
 		ch.source = "TokenGeneration_NewPasswordChallenge"
 		return s.mfa(c, ch)
 	case "SMS_MFA", "SOFTWARE_TOKEN_MFA":
-		if !s.mfaCodeOK(ch, r[ch.name+"_CODE"]) {
+		ok, err := s.mfaCodeOK(ch, r[ch.name+"_CODE"])
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
 			return nil, core.Errorf(400, "CodeMismatchException", "Invalid code received for user")
 		}
 		return s.finish(c, ch)
 	case "MFA_SETUP":
 		return s.finishSetup(c, ch)
-	case "SELECT_CHALLENGE", "PASSWORD", "EMAIL_OTP", "SMS_OTP":
+	case "SELECT_MFA_TYPE":
+		s.mu.Lock()
+		_, u, _, err := s.grantee(ch.grant)
+		ok := err == nil && slices.Contains(u.MFA, r["ANSWER"])
+		s.mu.Unlock()
+		if !ok {
+			return nil, core.Errorf(400, "NotAuthorizedException", "The chosen MFA method cannnot be triggered.")
+		}
+		return s.mfaAs(c, ch, r["ANSWER"])
+	case "SELECT_CHALLENGE", "PASSWORD", "EMAIL_OTP", "SMS_OTP", "WEB_AUTHN":
 		return s.firstFactor(c, ch, r)
 	case "CUSTOM_CHALLENGE":
 		return s.verifyCustom(c, ch, r["ANSWER"])
@@ -1220,8 +1300,8 @@ func (s *Service) refresh(c *core.Ctx, in *authInput, admin bool) (any, error) {
 	case err != nil:
 	case admin && in.UserPoolId != p.ID:
 		err = errNoClient(in.ClientId)
-	case !cl.allows("REFRESH_TOKEN_AUTH"):
-		err = invalid("REFRESH_TOKEN_AUTH flow not enabled for this client")
+	case admin && cl.rotates():
+		err = core.Errorf(400, "UnsupportedOperationException", "This API does not support refresh token rotation")
 	default:
 		if x, jti, err = p.session(cl, ap["REFRESH_TOKEN"]); err == nil {
 			err = cl.checkHash(ap["SECRET_HASH"], ap["USERNAME"], x.Username)
@@ -1232,7 +1312,7 @@ func (s *Service) refresh(c *core.Ctx, in *authInput, admin bool) (any, error) {
 		return nil, err
 	}
 	t, err := s.issue(c, grant{pool: p.ID, user: x.Username, client: cl.ClientId, source: "TokenGeneration_RefreshTokens",
-		scope: x.Scope, meta: in.ClientMetadata, jti: jti})
+		scope: x.Scope, jti: jti})
 	if err != nil {
 		return nil, err
 	}
@@ -1268,8 +1348,8 @@ func (p *Pool) session(cl *Client, refresh string) (*Session, string, error) {
 		return nil, "", core.Errorf(400, "NotAuthorizedException", "Refresh Token has different Client")
 	case time.Now().After(x.Exp):
 		return nil, "", core.Errorf(400, "NotAuthorizedException", "Refresh Token has expired")
-	case !x.Rotated.IsZero() && time.Now().After(x.Rotated.Add(time.Duration(x.Grace)*time.Second)):
-		return nil, "", core.Errorf(400, "NotAuthorizedException", "Invalid Refresh Token")
+	case x.Replaced, !x.Rotated.IsZero() && time.Now().After(x.Rotated.Add(time.Duration(x.Grace)*time.Second)):
+		return nil, "", core.Errorf(400, "RefreshTokenReuseException", "Refresh token reuse detected")
 	}
 	if u := p.Users[p.key(x.Username)]; u != nil && u.Status == "RESET_REQUIRED" {
 		return nil, "", core.Errorf(400, "PasswordResetRequiredException", "Password reset required for the user")
@@ -1407,7 +1487,7 @@ func (s *Service) issue(c *core.Ctx, g grant) (*tokens, error) {
 	var t *trig
 	if err == nil {
 		names, roles, preferred := groupClaims(p.groupsOf(u))
-		req := map[string]any{"userAttributes": u.eventAttrs(), "clientMetadata": g.meta,
+		req := map[string]any{"userAttributes": u.eventAttrs(), "clientMetadata": g.rmeta,
 			"groupConfiguration": map[string]any{"groupsToOverride": names, "iamRolesToOverride": roles, "preferredRole": preferred}}
 		if t = p.trig(g.source, u.Username, cl.ClientId, req); t != nil && t.ev["version"] != "1" {
 			req["scopes"] = strings.Fields(g.scope)
@@ -1466,9 +1546,18 @@ func (s *Service) issue(c *core.Ctx, g grant) (*tokens, error) {
 		id["cognito:groups"], access["cognito:groups"] = names, names
 	}
 	if len(roles) > 0 {
-		id["cognito:roles"], id["cognito:preferred_role"] = roles, preferred
+		id["cognito:roles"] = roles
+		if preferred != nil {
+			id["cognito:preferred_role"] = preferred
+		}
 	}
-	o.apply(id, access)
+	version := ""
+	if t != nil {
+		version, _ = t.ev["version"].(string)
+	}
+	if err := o.apply(version, cl.ClientId, id, access); err != nil {
+		return nil, err
+	}
 	out := &tokens{AccessToken: p.sign(access), ExpiresIn: int(cl.ttl("access") / time.Second), TokenType: "Bearer", RefreshToken: refresh}
 	if g.scope == adminScope || slices.Contains(strings.Fields(g.scope), "openid") {
 		out.IdToken = p.sign(id)
@@ -1476,16 +1565,32 @@ func (s *Service) issue(c *core.Ctx, g grant) (*tokens, error) {
 	return out, nil
 }
 
+// groupClaims are the group names and roles of a user's groups (sorted by precedence) and the preferred role:
+// the role of the group with the lowest precedence number, none if two such groups tie with different roles.
 func groupClaims(gs []*Group) (names, roles []string, preferred any) {
 	names, roles = []string{}, []string{}
+	prec := func(g *Group) int {
+		if g.Precedence == nil {
+			return math.MaxInt
+		}
+		return *g.Precedence
+	}
+	var first *Group
+	tie := false
 	for _, g := range gs {
 		names = append(names, g.GroupName)
-		if g.RoleArn != "" {
-			roles = append(roles, g.RoleArn)
-			if preferred == nil {
-				preferred = g.RoleArn
-			}
+		if g.RoleArn == "" {
+			continue
 		}
+		roles = append(roles, g.RoleArn)
+		if first == nil {
+			first, preferred = g, g.RoleArn
+		} else if prec(g) == prec(first) && g.RoleArn != first.RoleArn {
+			tie = true
+		}
+	}
+	if tie {
+		preferred = nil
 	}
 	return names, roles, preferred
 }
@@ -1550,36 +1655,63 @@ var reserved = map[string]bool{"acr": true, "amr": true, "aud": true, "at_hash":
 	"client_id": true, "cognito:username": true, "event_id": true, "exp": true, "iat": true, "identities": true, "iss": true,
 	"jti": true, "nbf": true, "nonce": true, "origin_jti": true, "scope": true, "sub": true, "token_use": true, "username": true, "version": true}
 
-func (o *override) apply(id, access map[string]any) {
-	if v := o.V1; v != nil {
-		v.apply(id)
+// apply edits the tokens as the reply of an event of the given version says. A V1 event reads only
+// claimsOverrideDetails (string claims, id token) and a V2 or V3 event only claimsAndScopeOverrideDetails.
+func (o *override) apply(version, client string, id, access map[string]any) error {
+	if version == "1" {
+		v := o.V1
+		if v == nil {
+			return nil
+		}
+		for k, x := range v.ClaimsToAddOrOverride {
+			switch n := x.(type) {
+			case string:
+			case float64:
+				v.ClaimsToAddOrOverride[k] = strconv.FormatFloat(n, 'f', -1, 64)
+			case bool:
+				v.ClaimsToAddOrOverride[k] = strconv.FormatBool(n)
+			default:
+				return core.Errorf(400, "InvalidLambdaResponseException", "Unrecognizable lambda output")
+			}
+		}
+		v.apply(id, "")
 		v.GroupOverrideDetails.apply(id, access)
+		return nil
 	}
 	if v := o.V2; v != nil {
-		v.IdTokenGeneration.apply(id)
-		v.AccessTokenGeneration.apply(access)
+		v.IdTokenGeneration.apply(id, "")
+		v.AccessTokenGeneration.apply(access, client)
 		v.GroupOverrideDetails.apply(id, access)
 	}
+	return nil
 }
 
-func (e *claimEdit) apply(claims map[string]any) {
+// apply suppresses claims, then adds the new ones (an override of a suppressed claim stands). The reserved claims
+// and anything with the cognito: prefix are left alone; an access token may take an aud only if it is the client.
+func (e *claimEdit) apply(claims map[string]any, audClient string) {
 	if e == nil {
 		return
 	}
-	for k, v := range e.ClaimsToAddOrOverride {
-		if !reserved[k] {
-			claims[k] = v
+	for _, k := range e.ClaimsToSuppress {
+		if !reserved[k] && !strings.HasPrefix(k, "cognito:") || k == "cognito:groups" || k == "cognito:roles" || k == "cognito:preferred_role" {
+			delete(claims, k)
+			if k == "cognito:groups" { // the roles come from the groups
+				delete(claims, "cognito:roles")
+				delete(claims, "cognito:preferred_role")
+			}
 		}
 	}
-	for _, k := range e.ClaimsToSuppress {
-		if !reserved[k] {
-			delete(claims, k)
+	for k, v := range e.ClaimsToAddOrOverride {
+		if k == "aud" && audClient != "" && v == audClient {
+			claims[k] = v
+		} else if !reserved[k] && !strings.HasPrefix(k, "cognito:") {
+			claims[k] = v
 		}
 	}
 	if sc, ok := claims["scope"].(string); ok && len(e.ScopesToAdd)+len(e.ScopesToSuppress) > 0 {
 		f := slices.DeleteFunc(strings.Fields(sc), func(x string) bool { return slices.Contains(e.ScopesToSuppress, x) })
 		for _, x := range e.ScopesToAdd {
-			if !slices.Contains(f, x) {
+			if !slices.Contains(f, x) && !strings.ContainsAny(x, " \t\n") {
 				f = append(f, x)
 			}
 		}
@@ -1587,6 +1719,7 @@ func (e *claimEdit) apply(claims map[string]any) {
 	}
 }
 
+// apply replaces the whole group configuration of the tokens: what the reply leaves out is gone.
 func (g *groupEdit) apply(id, access map[string]any) {
 	if g == nil {
 		return
@@ -1598,14 +1731,12 @@ func (g *groupEdit) apply(id, access map[string]any) {
 			m[k] = v
 		}
 	}
-	if g.GroupsToOverride != nil {
-		set(id, "cognito:groups", g.GroupsToOverride)
-		set(access, "cognito:groups", g.GroupsToOverride)
-	}
-	if g.IamRolesToOverride != nil {
-		set(id, "cognito:roles", g.IamRolesToOverride)
-	}
-	if g.PreferredRole != nil {
+	set(id, "cognito:groups", g.GroupsToOverride)
+	set(access, "cognito:groups", g.GroupsToOverride)
+	set(id, "cognito:roles", g.IamRolesToOverride)
+	if g.PreferredRole == nil || *g.PreferredRole == "" {
+		delete(id, "cognito:preferred_role")
+	} else {
 		id["cognito:preferred_role"] = *g.PreferredRole
 	}
 }
@@ -1671,7 +1802,16 @@ func (s *Service) authed(token string, scopes ...string) (*Pool, *User, string, 
 		return nil, nil, "", core.Errorf(400, "NotAuthorizedException", "Invalid Access Token")
 	case !slices.ContainsFunc(strings.Fields(scope), func(sc string) bool { return slices.Contains(scopes, sc) }):
 		return nil, nil, "", core.Errorf(400, "NotAuthorizedException", "Access Token does not have required scopes")
+	case p.Clients[client] == nil && client != "":
+		return nil, nil, "", core.Errorf(400, "ResourceNotFoundException", "User pool client %s does not exist.", client)
 	case x == nil || x.Username != name:
+		// A token of an earlier account with this name (deleted, then registered again).
+		if u := p.Users[p.key(name)]; u != nil && claims["sub"] != u.Attrs["sub"] {
+			if u.Status == "UNCONFIRMED" {
+				return nil, nil, "", core.Errorf(400, "UserNotConfirmedException", "User is not confirmed.")
+			}
+			return nil, nil, "", core.Errorf(400, "NotAuthorizedException", "Invalid access token.")
+		}
 		return nil, nil, "", core.Errorf(400, "NotAuthorizedException", "Access Token has been revoked")
 	}
 	u := p.Users[p.key(name)]

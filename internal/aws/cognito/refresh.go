@@ -24,6 +24,8 @@ func (cl *Client) rotation() (on bool, grace int) {
 	return r.Feature == "ENABLED", r.RetryGracePeriodSeconds
 }
 
+func (cl *Client) rotates() bool { on, _ := cl.rotation(); return on }
+
 // checkRotation validates RefreshTokenRotation when a client is saved.
 func (cl *Client) checkRotation() error {
 	if cl.RefreshTokenRotation == nil {
@@ -55,8 +57,6 @@ func (s *Service) getTokensFromRefreshToken(c *core.Ctx, in *struct {
 	case err != nil:
 	case cl.ClientSecret != in.ClientSecret:
 		err = core.Errorf(400, "NotAuthorizedException", "Client authentication failed.")
-	case !cl.allows("REFRESH_TOKEN_AUTH"):
-		err = invalid("REFRESH_TOKEN_AUTH flow not enabled for this client")
 	default:
 		x, jti, err = p.session(cl, in.RefreshToken)
 	}
@@ -75,13 +75,18 @@ func (s *Service) getTokensFromRefreshToken(c *core.Ctx, in *struct {
 		old := *x
 		if old.Rotated.IsZero() {
 			old.Rotated, old.Grace = time.Now(), grace
+		} else if prev := p.Sessions[old.Next]; prev != nil { // a replay inside the grace period supersedes the first rotation's token
+			dead := *prev
+			dead.Replaced = true
+			p.Sessions[old.Next] = &dead
 		}
+		old.Next = originJTI(next)
 		p.Sessions[jti] = &old
 		jti = originJTI(next)
 	}
 	s.mu.Unlock()
 	t, err := s.issue(c, grant{pool: p.ID, user: x.Username, client: cl.ClientId, source: "TokenGeneration_RefreshTokens",
-		scope: x.Scope, meta: in.ClientMetadata, jti: jti})
+		scope: x.Scope, rmeta: in.ClientMetadata, jti: jti})
 	if err != nil {
 		if next != "" { // the refresh did not happen: the old token stays as it was
 			s.mu.Lock()

@@ -374,6 +374,11 @@ func (s *Service) clientCredentials(c *core.Ctx, pool string, cl *Client, scope 
 	if len(scopes) == 0 || slices.ContainsFunc(scopes, func(x string) bool { return !slices.Contains(cl.AllowedOAuthScopes, x) }) {
 		return nil, oauthErr("invalid_scope")
 	}
+	return s.clientToken(c, pool, cl, scopes)
+}
+
+// clientToken signs a machine-to-machine access token for the scopes (none leaves the scope claim out).
+func (s *Service) clientToken(c *core.Ctx, pool string, cl *Client, scopes []string) (*tokens, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, err := s.pool(pool)
@@ -381,9 +386,12 @@ func (s *Service) clientCredentials(c *core.Ctx, pool string, cl *Client, scope 
 		return nil, err
 	}
 	now, ttl := time.Now(), cl.ttl("access")
-	tok := p.sign(map[string]any{"sub": cl.ClientId, "client_id": cl.ClientId, "token_use": "access", "scope": strings.Join(scopes, " "),
-		"auth_time": now.Unix(), "iss": issuer(c, p.ID), "iat": now.Unix(), "exp": now.Add(ttl).Unix(), "version": 2, "jti": core.UUID()})
-	return &tokens{AccessToken: tok, ExpiresIn: int(ttl / time.Second), TokenType: "Bearer"}, nil
+	claims := map[string]any{"sub": cl.ClientId, "client_id": cl.ClientId, "token_use": "access",
+		"auth_time": now.Unix(), "iss": issuer(c, p.ID), "iat": now.Unix(), "exp": now.Add(ttl).Unix(), "version": 2, "jti": core.UUID()}
+	if len(scopes) > 0 {
+		claims["scope"] = strings.Join(scopes, " ")
+	}
+	return &tokens{AccessToken: p.sign(claims), ExpiresIn: int(ttl / time.Second), TokenType: "Bearer"}, nil
 }
 
 // exchange redeems an authorization code, checking redirect_uri and the PKCE verifier.
