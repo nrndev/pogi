@@ -243,7 +243,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, c, bucket, err)
 		return
 	}
-	if slices.ContainsFunc(strings.Split(r.URL.EscapedPath(), "/"), func(seg string) bool { return seg == "." || seg == ".." }) {
+	if escapesBucket(r.URL.EscapedPath(), bucket != "" && !strings.HasPrefix(r.Host, bucket+".")) {
 		writeErr(w, r, c, bucket, core.Errorf(400, "InvalidURI", "Couldn't parse the specified URI.")) // floci #1231
 		return
 	}
@@ -261,9 +261,30 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, c, bucket, err)
 		return
 	}
+	if err := s.checkExpectedOwner(r, bucket); err != nil {
+		writeErr(w, r, c, bucket, err)
+		return
+	}
 	if err := h(w, r, c, bucket, key); err != nil {
 		writeErr(w, r, c, bucket, err)
 	}
+}
+
+// checkExpectedOwner refuses a request whose x-amz-expected-bucket-owner is not the bucket's account.
+func (s *Service) checkExpectedOwner(r *http.Request, bucket string) error {
+	want := r.Header.Get("x-amz-expected-bucket-owner")
+	if want == "" || bucket == "" {
+		return nil
+	}
+	if len(want) != 12 || strings.Trim(want, "0123456789") != "" {
+		return core.Errorf(400, "InvalidBucketOwnerAWSAccountID", "The value of the expected bucket owner parameter must be an AWS Account ID... [%s]", want)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if b := s.st.Buckets[bucket]; b != nil && b.Account != want {
+		return core.Errorf(403, "AccessDenied", "Access Denied")
+	}
+	return nil
 }
 
 // checkPaging refuses a paging parameter that is not a whole number from 0 to 2^31-1, as S3 does.
@@ -397,6 +418,8 @@ func (s *Service) route(r *http.Request, bucket, key string) (string, handler) {
 				return "PutObjectRetention", s.putObjectRetention
 			case has("legal-hold"):
 				return "PutObjectLegalHold", s.putObjectLegalHold
+			case has("renameObject"):
+				return "RenameObject", s.renameObject
 			case has("acl"):
 				return "PutObjectAcl", s.putObjectAcl
 			case r.Header.Get("x-amz-copy-source") != "":
@@ -415,6 +438,8 @@ func (s *Service) route(r *http.Request, bucket, key string) (string, handler) {
 				return "GetObjectLegalHold", s.getObjectLegalHold
 			case has("acl"):
 				return "GetObjectAcl", s.getACL
+			case has("torrent"):
+				return "GetObjectTorrent", s.getTorrent
 			case has("attributes"):
 				return "GetObjectAttributes", s.getObjectAttributes
 			}
@@ -437,7 +462,7 @@ func (s *Service) route(r *http.Request, bucket, key string) (string, handler) {
 			case has("uploadId"):
 				return "CompleteMultipartUpload", s.completeUpload
 			case has("restore"):
-				return "RestoreObject", s.accept
+				return "RestoreObject", s.restoreObject
 			}
 		}
 	}
@@ -517,7 +542,8 @@ func writeErr(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket string
 	b.WriteString("</Code><Message>")
 	xml.EscapeText(&b, []byte(e.Msg))
 	b.WriteString("</Message>")
-	if bucket != "" && bucketErrors[e.Code] {
+	var named *s3Error
+	if bucket != "" && bucketErrors[e.Code] && !(errors.As(err, &named) && slices.Contains(named.Extra, "BucketName")) {
 		b.WriteString("<BucketName>")
 		xml.EscapeText(&b, []byte(bucket))
 		b.WriteString("</BucketName>")
@@ -877,6 +903,8 @@ func urlEncode(s string) string {
 		ch := s[i]
 		if 'a' <= ch && ch <= 'z' || 'A' <= ch && ch <= 'Z' || '0' <= ch && ch <= '9' || strings.IndexByte("-_.~/", ch) >= 0 {
 			b.WriteByte(ch)
+		} else if ch == ' ' { // S3 writes a space as a plus sign, as a query string does
+			b.WriteByte('+')
 		} else {
 			fmt.Fprintf(&b, "%%%02X", ch)
 		}
@@ -891,4 +919,43 @@ func sortedKeys(m map[string][]*Object) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// getTorrent refuses GetObjectTorrent as S3 does for a bucket that has not got it on.
+func (s *Service) getTorrent(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
+	return core.Errorf(405, "MethodNotAllowed", "The specified method is not allowed against this resource.")
+}
+
+// escapesBucket is true when dot segments in a path climb out of the bucket (or the path starts with one): the
+// path names no key then. A "..", whose parent is a segment of the key, is a key like any other.
+func escapesBucket(path string, pathStyle bool) bool {
+	segs := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	if pathStyle && len(segs) > 0 {
+		if segs[0] == "." || segs[0] == ".." {
+			return true
+		}
+		segs = segs[1:]
+	}
+	depth := 0
+	for _, seg := range segs {
+		switch seg {
+		case ".":
+			return true
+		case "..":
+			if depth--; depth < 0 {
+				return true
+			}
+		default:
+			depth++
+		}
+	}
+	return false
+}
+
+// renameObject refuses RenameObject: S3 offers it for directory buckets only.
+func (s *Service) renameObject(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, key string) error {
+	if r.Header.Get("x-amz-rename-source") != "" {
+		return withExtra(core.Errorf(501, "NotImplemented", "A header you provided implies functionality that is not implemented"), "Header", "x-amz-rename-source")
+	}
+	return withExtra(core.Errorf(501, "NotImplemented", "A query parameter you provided implies functionality that is not implemented"), "QueryParameter", "renameObject")
 }

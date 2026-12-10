@@ -358,6 +358,15 @@ func (s *Service) modifyEni(c *core.Ctx, in *struct {
 	}
 	st := r.Net.Enis[n.NetworkInterfaceId]
 	if st == nil {
+		// an instance's own interface only takes the source/destination check, which lives on the instance
+		if in.SourceDestCheck != nil && len(named) == 1 {
+			for _, i := range r.Instances {
+				if i.nics()[0].NetworkInterfaceId == n.NetworkInterfaceId {
+					i.SourceDestCheck = in.SourceDestCheck.Value == nil || *in.SourceDestCheck.Value
+					return ok(), nil
+				}
+			}
+		}
 		return nil, core.Errorf(400, "OperationNotPermitted", "The network interface '%s' is the primary interface of an instance and cannot be changed this way.", n.NetworkInterfaceId)
 	}
 	switch {

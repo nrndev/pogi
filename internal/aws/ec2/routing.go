@@ -456,7 +456,7 @@ func (s *Service) associateRouteTable(c *core.Ctx, in *struct{ RouteTableId, Sub
 			return nil, core.Errorf(400, "InvalidSubnetID.NotFound", "The subnet ID '%s' does not exist", in.SubnetId)
 		}
 		if sn.VpcId != t.VpcId {
-			return nil, invalid("Route table %s and subnet %s belong to different networks", t.RouteTableId, sn.SubnetId)
+			return nil, invalid("route table %s and subnet %s belong to different networks", t.RouteTableId, sn.SubnetId)
 		}
 	} else if r.Gateways[in.GatewayId] == nil && !strings.HasPrefix(in.GatewayId, "vgw-") {
 		return nil, core.Errorf(400, "InvalidGatewayID.NotFound", "The gateway ID '%s' does not exist", in.GatewayId)

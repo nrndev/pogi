@@ -104,6 +104,9 @@ func (s *Service) generateServiceLastAccessedDetails(c *core.Ctx, in *struct{ Ar
 	}
 	docs, err := s.accessDocs(in.Arn)
 	if err != nil {
+		if e, ok := err.(*core.Error); ok && e.Code == "NoSuchEntity" {
+			return nil, core.Errorf(404, "NoSuchEntity", "ARN %s does not exist.", in.Arn)
+		}
 		return nil, err
 	}
 	var patterns []string
@@ -172,7 +175,7 @@ func (s *Service) getServiceLastAccessedDetails(c *core.Ctx, in *struct {
 	j, ok := s.jobs[in.JobId]
 	s.mu.Unlock()
 	if !ok {
-		return nil, core.Errorf(404, "NoSuchEntity", "The job %s cannot be found.", in.JobId)
+		return nil, core.Errorf(404, "NoSuchEntity", "Job %s does not exist.", in.JobId)
 	}
 	res, err := page("ServicesLastAccessed", j.Services, in.Marker, in.MaxItems)
 	if err != nil {

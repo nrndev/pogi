@@ -91,7 +91,7 @@ func (e *extras) tgw(id string) (*TransitGateway, error) {
 	if t := e.Gateways[id]; t != nil && t.State == "available" {
 		return t, nil
 	}
-	return nil, core.Errorf(400, "InvalidTransitGatewayID.NotFound", "The transit gateway '%s' does not exist", id)
+	return nil, tgwGone(id)
 }
 
 func (s *Service) createTransitGateway(c *core.Ctx, in *struct {
@@ -308,6 +308,15 @@ func (s *Service) createTgwVpcAttachment(c *core.Ctx, in *struct {
 	a := &TgwVpcAttachment{TransitGatewayAttachmentId: newID("tgw-attach"), TransitGatewayId: t.TransitGatewayId, VpcId: in.VpcId,
 		VpcOwnerId: r.Account, State: "available", SubnetIds: in.SubnetIds, CreationTime: time.Now().UTC().Format(core.ISO), Options: opt}
 	e.VpcAttach[a.TransitGatewayAttachmentId] = a
+	e.syncTables()
+	if rt := e.TgwTables[t.Options.AssociationDefaultRouteTableId]; rt != nil {
+		rt.fix(e)
+		rt.Assoc[a.TransitGatewayAttachmentId] = "associated"
+	}
+	if rt := e.TgwTables[t.Options.PropagationDefaultRouteTableId]; rt != nil {
+		rt.fix(e)
+		rt.Prop[a.TransitGatewayAttachmentId] = "enabled"
+	}
 	r.tag(a.TransitGatewayAttachmentId, typed(in.TagSpecifications, "transit-gateway-attachment"))
 	return &struct {
 		Header
@@ -377,6 +386,11 @@ func (s *Service) deleteTgwVpcAttachment(c *core.Ctx, in *struct{ TransitGateway
 		return nil, core.Errorf(400, "InvalidTransitGatewayAttachmentID.NotFound", "The transit gateway attachment '%s' does not exist", in.TransitGatewayAttachmentId)
 	}
 	a.State = "deleted"
+	for _, rt := range r.x().TgwTables {
+		delete(rt.Assoc, a.TransitGatewayAttachmentId)
+		delete(rt.Prop, a.TransitGatewayAttachmentId)
+		rt.Routes = slices.DeleteFunc(rt.Routes, func(x TgwRoute) bool { return x.Attachment == a.TransitGatewayAttachmentId })
+	}
 	out := withTags(r, a, (*TgwVpcAttachment).view)
 	out.State = "deleting"
 	return &struct {
@@ -510,8 +524,12 @@ func (s *Service) answerTgwPeering(to string) func(*core.Ctx, *struct{ TransitGa
 		if p == nil || !live(p.State) && to == "deleted" || !p.sees(c) {
 			return nil, core.Errorf(400, "InvalidTransitGatewayAttachmentID.NotFound", "The transit gateway attachment '%s' does not exist", in.TransitGatewayAttachmentId)
 		}
+		if to == "available" && p.RequesterTgwInfo.OwnerId == c.Account && p.RequesterTgwInfo.Region == c.Region &&
+			p.AccepterTgwInfo.OwnerId == c.Account && p.AccepterTgwInfo.Region == c.Region {
+			return nil, invalid("Cannot accept %s as the source of the peering request.", p.TransitGatewayAttachmentId)
+		}
 		if to != "deleted" && p.State != "pendingAcceptance" {
-			return nil, core.Errorf(400, "IncorrectState", "Transit gateway attachment %s is in state %s.", p.TransitGatewayAttachmentId, p.State)
+			return nil, core.Errorf(400, "IncorrectState", "%s is in invalid state", p.TransitGatewayAttachmentId)
 		}
 		p.set(to)
 		out := withTags(r, p, (*TgwPeering).view)
@@ -547,16 +565,19 @@ type TgwAttachment struct {
 // attachments lists the attachments the caller sees; lock held.
 func (s *Service) attachments(c *core.Ctx, r *region) []TgwAttachment {
 	e := r.x()
+	e.syncTables()
 	var out []TgwAttachment
 	for _, id := range core.SortedKeys(e.VpcAttach) {
 		a := e.VpcAttach[id]
 		x := TgwAttachment{TransitGatewayAttachmentId: id, TransitGatewayId: a.TransitGatewayId, TransitGatewayOwnerId: r.Account,
 			ResourceOwnerId: a.VpcOwnerId, ResourceType: "vpc", ResourceId: a.VpcId, State: a.State, CreationTime: a.CreationTime, TagSet: r.tagSet(id)}
-		if t := e.Gateways[a.TransitGatewayId]; t != nil && t.Options.AssociationDefaultRouteTableId != "" && a.State == "available" {
-			x.Association = &struct {
-				TransitGatewayRouteTableId string `xml:"transitGatewayRouteTableId"`
-				State                      string `xml:"state"`
-			}{t.Options.AssociationDefaultRouteTableId, "associated"}
+		for _, tid := range core.SortedKeys(e.TgwTables) {
+			if _, has := e.TgwTables[tid].Assoc[id]; has {
+				x.Association = &struct {
+					TransitGatewayRouteTableId string `xml:"transitGatewayRouteTableId"`
+					State                      string `xml:"state"`
+				}{tid, "associated"}
+			}
 		}
 		out = append(out, x)
 	}
@@ -604,60 +625,4 @@ func (s *Service) describeTgwAttachments(c *core.Ctx, in *struct {
 		}
 	}
 	return out, nil
-}
-
-// tgwRouteTableLinks serves the associations (default) or propagations of a
-// default route table: every available VPC attachment of its gateway, when
-// the gateway makes the table its default for them.
-func (s *Service) tgwRouteTableLinks(propagations bool) func(*core.Ctx, *struct {
-	TransitGatewayRouteTableId string
-	Filters                    []filter `query:"Filter"`
-}) (any, error) {
-	type link struct {
-		TransitGatewayAttachmentId string `xml:"transitGatewayAttachmentId"`
-		ResourceId                 string `xml:"resourceId"`
-		ResourceType               string `xml:"resourceType"`
-		State                      string `xml:"state"`
-	}
-	return func(c *core.Ctx, in *struct {
-		TransitGatewayRouteTableId string
-		Filters                    []filter `query:"Filter"`
-	}) (any, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		e := s.reg(c).x()
-		var links []link
-		found := false
-		for _, t := range e.Gateways {
-			if t.RouteTableId != in.TransitGatewayRouteTableId || t.State != "available" {
-				continue
-			}
-			found = true
-			linked, state := t.Options.AssociationDefaultRouteTableId, "associated"
-			if propagations {
-				linked, state = t.Options.PropagationDefaultRouteTableId, "enabled"
-			}
-			for _, id := range core.SortedKeys(e.VpcAttach) {
-				if a := e.VpcAttach[id]; a.TransitGatewayId == t.TransitGatewayId && a.State == "available" && linked == t.RouteTableId {
-					l := link{id, a.VpcId, "vpc", state}
-					if match(in.Filters, map[string][]string{"transit-gateway-attachment-id": {id}, "resource-id": {a.VpcId}, "resource-type": {"vpc"}, "state": {state}}, nil) {
-						links = append(links, l)
-					}
-				}
-			}
-		}
-		if !found {
-			return nil, core.Errorf(400, "InvalidRouteTableID.NotFound", "The transit gateway route table '%s' does not exist", in.TransitGatewayRouteTableId)
-		}
-		if propagations {
-			return &struct {
-				Header
-				Links []link `xml:"transitGatewayRouteTablePropagations>item"`
-			}{Links: links}, nil
-		}
-		return &struct {
-			Header
-			Links []link `xml:"associations>item"`
-		}{Links: links}, nil
-	}
 }

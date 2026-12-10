@@ -17,20 +17,26 @@ const defaultEbsKey = "alias/aws/ebs"
 
 // extras are the resources of one account and region that the extras files own.
 type extras struct {
-	Gateways   map[string]*TransitGateway   `json:"gateways"`
-	VpcAttach  map[string]*TgwVpcAttachment `json:"vpcAttach"`
-	Peerings   map[string]*TgwPeering       `json:"peerings"` // kept in the requester's region
-	FlowLogs   map[string]*FlowLog          `json:"flowLogs"`
-	Hosts      map[string]*Host             `json:"hosts"`
-	Dhcp       map[string]*DhcpOptions      `json:"dhcp"`
-	Images     map[string]*Image            `json:"images"` // made by CreateImage
-	Gone       []string                     `json:"gone"`   // catalog images this region deregistered
-	Assocs     map[string]*IipAssociation   `json:"assocs"`
-	Snapshots  map[string]*Snapshot         `json:"snapshots"`
-	Peerings2  map[string]*Peering          `json:"vpcPeerings"` // requested from this region
-	Dead       []string                     `json:"dead"`        // images that were deregistered
-	EbsDefault bool                         `json:"ebsDefault"`
-	EbsKey     string                       `json:"ebsKey"`
+	Gateways     map[string]*TransitGateway   `json:"gateways"`
+	VpcAttach    map[string]*TgwVpcAttachment `json:"vpcAttach"`
+	Peerings     map[string]*TgwPeering       `json:"peerings"` // kept in the requester's region
+	FlowLogs     map[string]*FlowLog          `json:"flowLogs"`
+	Hosts        map[string]*Host             `json:"hosts"`
+	Dhcp         map[string]*DhcpOptions      `json:"dhcp"`
+	Images       map[string]*Image            `json:"images"` // made by CreateImage
+	Gone         []string                     `json:"gone"`   // catalog images this region deregistered
+	Assocs       map[string]*IipAssociation   `json:"assocs"`
+	Snapshots    map[string]*Snapshot         `json:"snapshots"`
+	Peerings2    map[string]*Peering          `json:"vpcPeerings"` // requested from this region
+	Dead         []string                     `json:"dead"`        // images that were deregistered
+	EbsDefault   bool                         `json:"ebsDefault"`
+	EbsKey       string                       `json:"ebsKey"`
+	TgwTables    map[string]*TgwRouteTable    `json:"tgwTables"` // see tgwrtb.go
+	TgwAnn       map[string]*TgwAnnouncement  `json:"tgwAnn"`
+	Ipam         *ipamState                   `json:"ipam"`         // see ipam.go
+	Vpn          *vpnState                    `json:"vpn"`          // see vpn.go
+	Capres       *crState                     `json:"capres"`       // see capres.go
+	RouteServers *rsState                     `json:"routeServers"` // see routeserver.go
 }
 
 func fill[T any](m *map[string]*T) {
@@ -95,8 +101,6 @@ func (s *Service) extraOps() map[string]core.Handler {
 		"RejectTransitGatewayPeeringAttachment":    core.H(s.answerTgwPeering("rejected")),
 		"DeleteTransitGatewayPeeringAttachment":    core.H(s.answerTgwPeering("deleted")),
 		"DescribeTransitGatewayAttachments":        core.H(s.describeTgwAttachments),
-		"GetTransitGatewayRouteTableAssociations":  core.H(s.tgwRouteTableLinks(false)),
-		"GetTransitGatewayRouteTablePropagations":  core.H(s.tgwRouteTableLinks(true)),
 	}
 }
 
@@ -118,8 +122,31 @@ func (r *region) extraExists(id string) bool {
 		return e.Snapshots[id] != nil
 	case "vpc-peering-connection":
 		return e.Peerings2[id] != nil
+	case "transit-gateway-route-table":
+		e.syncTables()
+		return e.TgwTables[id] != nil
+	case "transit-gateway-route-table-announcement":
+		return e.TgwAnn[id] != nil
+	case "customer-gateway":
+		return e.vpn().Customers[id] != nil
+	case "vpn-gateway":
+		return e.vpn().Gateways[id] != nil
+	case "vpn-connection":
+		return e.vpn().Connections[id] != nil
+	case "vpn-concentrator":
+		return e.vpn().Concentrator[id] != nil
+	case "capacity-reservation":
+		return e.capres().Res[id] != nil
+	case "capacity-reservation-fleet":
+		return e.capres().Fleets[id] != nil
+	case "route-server":
+		return e.rs().Servers[id] != nil
+	case "route-server-endpoint":
+		return e.rs().Endpoints[id] != nil
+	case "route-server-peer":
+		return e.rs().Peers[id] != nil
 	}
-	return false
+	return e.ipamExists(resourceType(id), id)
 }
 
 // ---- EBS encryption by default ----

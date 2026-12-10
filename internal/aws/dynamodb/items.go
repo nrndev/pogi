@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"math"
 	"slices"
@@ -62,6 +63,7 @@ type change struct {
 	paths    []path // UpdateItem targets, for UPDATED_* return values
 	fail     error  // errCondFailed, or an error found while applying the update
 	dup      bool   // the failed condition was a PartiQL INSERT finding its key
+	check    bool   // a ConditionCheck: it writes nothing
 }
 
 var errCondFailed = errors.New("conditional check failed")
@@ -163,7 +165,7 @@ func (s *Service) plan(c *core.Ctx, op string, in *writeInput) (*change, error) 
 			ch.paths = append(ch.paths, a.path)
 		}
 	case "ConditionCheck":
-		ch.new = ch.old
+		ch.new, ch.check = ch.old, true
 	}
 	return ch, nil
 }
@@ -197,13 +199,88 @@ func (s *Service) commit(ch *change) {
 }
 
 func consumed(mode, table string, units float64) map[string]any {
+	return consumedIdx(mode, table, units, nil, nil, "")
+}
+
+// consumedIdx is consumed for a write that also costs units in the indexes that hold the item. The
+// total counts them all; kind (WriteCapacityUnits for a transaction) is repeated at every level.
+func consumedIdx(mode, table string, units float64, gsi, lsi map[string]float64, kind string) map[string]any {
+	total := units
+	for _, m := range []map[string]float64{gsi, lsi} {
+		for _, u := range m {
+			total += u
+		}
+	}
+	level := func(u float64) map[string]any {
+		out := map[string]any{"CapacityUnits": u}
+		if kind != "" {
+			out[kind] = u
+		}
+		return out
+	}
 	switch mode {
 	case "TOTAL":
-		return map[string]any{"TableName": table, "CapacityUnits": units}
+		out := level(total)
+		out["TableName"] = table
+		return out
 	case "INDEXES":
-		return map[string]any{"TableName": table, "CapacityUnits": units, "Table": map[string]any{"CapacityUnits": units}}
+		out := level(total)
+		out["TableName"], out["Table"] = table, level(units)
+		for key, m := range map[string]map[string]float64{"GlobalSecondaryIndexes": gsi, "LocalSecondaryIndexes": lsi} {
+			if len(m) > 0 {
+				idx := map[string]any{}
+				for name, u := range m {
+					idx[name] = level(u)
+				}
+				out[key] = idx
+			}
+		}
+		return out
 	}
 	return nil
+}
+
+// indexWrites is what a write costs in each index that holds the item before or after it: one unit per
+// KB of the index entry.
+func indexWrites(ch *change) (gsi, lsi map[string]float64) {
+	if ch.check {
+		return nil, nil
+	}
+	gsi, lsi = map[string]float64{}, map[string]float64{}
+	for _, ix := range slices.Concat(ch.t.GSIs, ch.t.LSIs) {
+		size := 0
+		for _, it := range []Item{ch.old, ch.new} {
+			if it != nil && inIndex(ix, it) {
+				size = max(size, itemSize(ch.t.indexView(ix, it)), 1)
+			}
+		}
+		if size == 0 {
+			continue
+		}
+		u := math.Ceil(float64(size) / 1024)
+		if _, global := ch.t.index(ix.IndexName); global {
+			gsi[ix.IndexName] = u
+		} else {
+			lsi[ix.IndexName] = u
+		}
+	}
+	return gsi, lsi
+}
+
+// addUnits adds one write's index units to the running total of its table.
+func addUnits(to map[string]map[string]float64, table string, from map[string]float64) {
+	if to[table] == nil {
+		to[table] = map[string]float64{}
+	}
+	for name, u := range from {
+		to[table][name] += u
+	}
+}
+
+// writeCapacity is the ConsumedCapacity of a single-item write (nil when not asked for).
+func writeCapacity(mode string, ch *change) map[string]any {
+	gsi, lsi := indexWrites(ch)
+	return consumedIdx(mode, ch.t.Name, writeUnits(ch), gsi, lsi, "")
 }
 
 // capacities renders per-table units as a ConsumedCapacity list (nil when not asked for).
@@ -280,7 +357,7 @@ func (s *Service) write(c *core.Ctx, op string, in *writeInput, returns ...strin
 	if len(attrs) > 0 {
 		out["Attributes"] = attrs
 	}
-	if cc := consumed(in.ReturnConsumedCapacity, ch.t.Name, writeUnits(ch)); cc != nil {
+	if cc := writeCapacity(in.ReturnConsumedCapacity, ch); cc != nil {
 		out["ConsumedCapacity"] = cc
 	}
 	if m := collectionMetrics(ch); m != nil && in.ReturnItemCollectionMetrics == "SIZE" {
@@ -318,6 +395,7 @@ type readInput struct {
 	// Set by PartiQL SELECT: the whole WHERE (also used to find the
 	// partitions to read), the projected paths and ORDER BY.
 	where   *node
+	partiql bool // set by ExecuteStatement: capacity is billed on the total read
 	proj    []path
 	orderBy string
 	desc    bool
@@ -331,37 +409,44 @@ func (s *Service) getItem(c *core.Ctx, in *readInput) (any, error) {
 
 // get serves GetItem; lock held.
 func (s *Service) get(c *core.Ctx, in *readInput) (map[string]any, error) {
-	t, err := s.table(c, in.TableName)
-	if err != nil {
+	// DynamoDB checks the expressions before it looks for the table.
+	if err := in.mixedParams(); err != nil {
 		return nil, err
 	}
 	x, err := newExprs(in.ExpressionAttributeNames, in.ExpressionAttributeValues)
 	if err != nil {
 		return nil, err
 	}
-	if err := in.mixedParams(); err != nil {
+	paths, err := x.projection(in.ProjectionExpression)
+	if err != nil {
+		return nil, err
+	}
+	if paths, err = attrPaths(paths, in.AttributesToGet); err != nil {
+		return nil, err
+	}
+	if err := x.unused(); err != nil {
+		return nil, err
+	}
+	t, err := s.table(c, in.TableName)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.scalarKeys(paths); err != nil {
 		return nil, err
 	}
 	if err := t.checkKey(in.Key); err != nil {
 		return nil, fault(err)
 	}
-	paths, err := x.projection(in.ProjectionExpression)
-	if err != nil {
-		return nil, err
-	}
-	paths = attrPaths(paths, in.AttributesToGet)
-	if err := x.unused(); err != nil {
-		return nil, err
-	}
 	out := map[string]any{}
 	it := t.Items[t.key(in.Key)]
+	size := itemSize(it) // the whole item is read, whatever the projection returns
 	if it != nil {
 		if paths != nil {
 			it = project(it, paths)
 		}
 		out["Item"] = it
 	}
-	if cc := consumed(in.ReturnConsumedCapacity, t.Name, readUnits(itemSize(it), in.ConsistentRead)); cc != nil {
+	if cc := consumed(in.ReturnConsumedCapacity, t.Name, readUnits(size, in.ConsistentRead)); cc != nil {
 		out["ConsumedCapacity"] = cc
 	}
 	return out, nil
@@ -370,45 +455,97 @@ func (s *Service) get(c *core.Ctx, in *readInput) (map[string]any, error) {
 // mixedParams refuses a request that uses both legacy and expression parameters.
 func (in *readInput) mixedParams() error {
 	var legacy, expr []string
-	for name, set := range map[string]bool{"AttributesToGet": in.AttributesToGet != nil, "KeyConditions": in.KeyConditions != nil,
-		"QueryFilter": in.QueryFilter != nil, "ScanFilter": in.ScanFilter != nil, "ConditionalOperator": in.ConditionalOperator != ""} {
-		if set {
-			legacy = append(legacy, name)
+	for _, p := range []struct {
+		name string
+		set  bool
+	}{{"AttributesToGet", in.AttributesToGet != nil}, {"KeyConditions", in.KeyConditions != nil && in.KeyConditionExpression != ""},
+		{"QueryFilter", in.QueryFilter != nil}, {"ScanFilter", in.ScanFilter != nil}, {"ConditionalOperator", in.ConditionalOperator != ""}} {
+		if p.set {
+			legacy = append(legacy, p.name)
 		}
 	}
-	for name, set := range map[string]bool{"ProjectionExpression": in.ProjectionExpression != "", "FilterExpression": in.FilterExpression != "",
-		"KeyConditionExpression": in.KeyConditionExpression != ""} {
-		if set {
-			expr = append(expr, name)
+	for _, p := range []struct {
+		name string
+		set  bool
+	}{{"ProjectionExpression", in.ProjectionExpression != ""}, {"FilterExpression", in.FilterExpression != ""}, {"KeyConditionExpression", in.KeyConditionExpression != ""}} {
+		if p.set {
+			expr = append(expr, p.name)
 		}
 	}
 	if len(legacy) == 0 || len(expr) == 0 {
 		return nil
 	}
-	slices.Sort(legacy)
-	slices.Sort(expr)
 	return errVal("Can not use both expression and non-expression parameters in the same request: Non-expression parameters: {%s} Expression parameters: {%s}",
 		strings.Join(legacy, ", "), strings.Join(expr, ", "))
 }
 
 // attrPaths turns the legacy AttributesToGet into projection paths.
-func attrPaths(paths []path, attrs []string) []path {
+func attrPaths(paths []path, attrs []string) ([]path, error) {
 	if paths != nil {
-		return paths
+		return paths, nil
 	}
+	seen := map[string]bool{}
 	for _, a := range attrs {
+		if seen[a] {
+			return nil, errVal("One or more parameter values were invalid: Duplicate value in attribute name: %s", a)
+		}
+		seen[a] = true
 		paths = append(paths, path{a})
 	}
-	return paths
+	return paths, nil
 }
 
 func (s *Service) query(c *core.Ctx, in *readInput) (any, error) { return s.read(c, in, true) }
 func (s *Service) scan(c *core.Ctx, in *readInput) (any, error)  { return s.read(c, in, false) }
 
+// checkSelect words the Select rules of Query and Scan. They come after the model checks and before any table lookup.
+func (in *readInput) checkSelect() error {
+	const lead = "1 validation error detected: "
+	var what string
+	switch in.Select {
+	case "":
+		return nil
+	case "COUNT":
+		what = "only the Count"
+	case "ALL_ATTRIBUTES", "ALL_PROJECTED_ATTRIBUTES":
+		what = in.Select
+	case "SPECIFIC_ATTRIBUTES":
+		if in.AttributesToGet == nil && in.ProjectionExpression == "" {
+			return errVal(lead + "Must specify the AttributesToGet or ProjectionExpression when choosing to get SPECIFIC_ATTRIBUTES")
+		}
+		return nil
+	default:
+		return errVal(lead+"Value '%s' at 'select' failed to satisfy constraint: Member must satisfy enum value set: [SPECIFIC_ATTRIBUTES, COUNT, ALL_ATTRIBUTES, ALL_PROJECTED_ATTRIBUTES]", in.Select)
+	}
+	if in.ProjectionExpression != "" {
+		return errVal(lead+"Cannot specify the ProjectionExpression when choosing to get %s", what)
+	}
+	if in.AttributesToGet != nil {
+		return errVal(lead+"Cannot specify the AttributesToGet when choosing to get %s", what)
+	}
+	if in.Select == "ALL_PROJECTED_ATTRIBUTES" && in.IndexName == "" {
+		return errVal(lead + "ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName")
+	}
+	return nil
+}
+
 // read serves Query and Scan.
 func (s *Service) read(c *core.Ctx, in *readInput, query bool) (any, error) {
-	if (in.Segment == nil) != (in.TotalSegments == nil) || in.TotalSegments != nil && (*in.TotalSegments < 1 || *in.Segment < 0 || *in.Segment >= *in.TotalSegments) {
-		return nil, errVal("The Segment parameter must be at least 0 and less than TotalSegments, and both must be given together")
+	if !strings.HasPrefix(in.TableName, "arn:") {
+		if err := checkTableName(in.TableName); err != nil {
+			return nil, err
+		}
+	}
+	if err := in.checkSelect(); err != nil {
+		return nil, err
+	}
+	switch {
+	case in.Segment != nil && in.TotalSegments == nil:
+		return nil, errVal("The TotalSegments parameter is required but was not present in the request when Segment parameter is present")
+	case in.Segment == nil && in.TotalSegments != nil:
+		return nil, errVal("The Segment parameter is required but was not present in the request when parameter TotalSegments is present")
+	case in.Segment != nil && *in.Segment >= *in.TotalSegments:
+		return nil, errVal("The Segment parameter is zero-based and must be less than parameter TotalSegments")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -421,6 +558,58 @@ func (s *Service) read(c *core.Ctx, in *readInput, query bool) (any, error) {
 
 // search does the work of Query and Scan; lock held.
 func (s *Service) search(c *core.Ctx, in *readInput, query bool) (map[string]any, error) {
+	// DynamoDB checks the request itself (expression syntax, values) before it looks for the table.
+	if err := in.mixedParams(); err != nil {
+		return nil, err
+	}
+	x, err := newExprs(in.ExpressionAttributeNames, in.ExpressionAttributeValues)
+	if err != nil {
+		return nil, err
+	}
+	var kc *node
+	if query {
+		kc, err = x.cond(in.KeyConditionExpression, "KeyConditionExpression")
+		if err == nil && kc == nil && in.KeyConditions != nil && len(in.KeyConditions) == 0 {
+			err = errVal("Conditions must be at least length 1")
+		}
+		if err == nil && kc == nil {
+			kc, err = legacyConds(in.KeyConditions, "")
+			for _, name := range core.SortedKeys(in.KeyConditions) {
+				if op := in.KeyConditions[name].ComparisonOperator; err == nil && !slices.Contains([]string{"EQ", "LE", "LT", "GE", "GT", "BEGINS_WITH", "BETWEEN"}, op) {
+					err = errVal("One or more parameter values were invalid: Attempted conditional constraint is not an indexable operation")
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if kc == nil {
+			return nil, errVal("Either the KeyConditions or KeyConditionExpression parameter must be specified in the request.")
+		}
+	}
+	filter, err := x.cond(in.FilterExpression, "FilterExpression")
+	if legacy := in.ScanFilter; err == nil && filter == nil {
+		if query {
+			legacy = in.QueryFilter
+		}
+		if in.ConditionalOperator != "" && len(legacy) < 2 {
+			return nil, errVal("ConditionalOperator can only be used when Filter or Expected has two or more elements")
+		}
+		filter, err = legacyConds(legacy, in.ConditionalOperator)
+	}
+	if err != nil {
+		return nil, err
+	}
+	paths, err := x.projection(in.ProjectionExpression)
+	if err != nil {
+		return nil, err
+	}
+	if paths, err = attrPaths(paths, in.AttributesToGet); err != nil {
+		return nil, err
+	}
+	if err := x.unused(); err != nil {
+		return nil, err
+	}
 	t, err := s.table(c, in.TableName)
 	if err != nil {
 		return nil, err
@@ -435,13 +624,6 @@ func (s *Service) search(c *core.Ctx, in *readInput, query bool) (map[string]any
 			return nil, errVal("Consistent reads are not supported on global secondary indexes")
 		}
 	}
-	if err := in.mixedParams(); err != nil {
-		return nil, err
-	}
-	x, err := newExprs(in.ExpressionAttributeNames, in.ExpressionAttributeValues)
-	if err != nil {
-		return nil, err
-	}
 	nh := hashCount(keys)
 	hashes := keyNames(keys)[:nh]
 	var pin func(Item) bool
@@ -453,32 +635,19 @@ func (s *Service) search(c *core.Ctx, in *readInput, query bool) (map[string]any
 	var pks []*Value
 	var sks []*node
 	if query {
-		kc, err := x.cond(in.KeyConditionExpression, "KeyConditionExpression")
-		if err == nil && kc == nil {
-			kc, err = legacyConds(in.KeyConditions, "")
-		}
-		if err != nil {
-			return nil, err
-		}
-		if kc == nil {
-			return nil, errVal("Either the KeyConditions or KeyConditionExpression parameter must be specified in the request.")
-		}
 		if pks, sks, err = keyCond(kc, keys, t); err != nil {
 			return nil, err
 		}
 	}
-	filter, err := x.cond(in.FilterExpression, "FilterExpression")
-	if legacy := in.ScanFilter; err == nil && filter == nil {
-		if query {
-			legacy = in.QueryFilter
-		}
-		filter, err = legacyConds(legacy, in.ConditionalOperator)
-	}
-	if err != nil {
-		return nil, err
-	}
 	if in.where != nil {
 		filter = in.where
+	}
+	if k := keyNames(keys); query {
+		for _, n := range core.SortedKeys(in.QueryFilter) {
+			if slices.Contains(k, n) {
+				return nil, errVal("QueryFilter can only contain non-primary key attributes: Primary key attribute: %s", n)
+			}
+		}
 	}
 	if query && in.FilterExpression != "" {
 		for _, k := range keyNames(keys) {
@@ -487,16 +656,11 @@ func (s *Service) search(c *core.Ctx, in *readInput, query bool) (map[string]any
 			}
 		}
 	}
-	paths, err := x.projection(in.ProjectionExpression)
-	if err != nil {
+	if err := t.scalarKeys(slices.Concat(filter.paths(), paths), keys...); err != nil {
 		return nil, err
 	}
-	paths = attrPaths(paths, in.AttributesToGet)
 	if in.proj != nil {
 		paths = in.proj
-	}
-	if err := x.unused(); err != nil {
-		return nil, err
 	}
 	sel := in.Select
 	switch {
@@ -506,8 +670,6 @@ func (s *Service) search(c *core.Ctx, in *readInput, query bool) (map[string]any
 		sel = "ALL_PROJECTED_ATTRIBUTES"
 	case sel == "":
 		sel = "ALL_ATTRIBUTES"
-	case sel == "ALL_PROJECTED_ATTRIBUTES" && ix == nil:
-		return nil, errVal("ALL_PROJECTED_ATTRIBUTES can be used only when Querying using an IndexName")
 	case sel == "ALL_ATTRIBUTES" && global && ix.Projection.ProjectionType != "ALL":
 		return nil, errVal("One or more parameter values were invalid: Select type ALL_ATTRIBUTES is not supported for global secondary index %s because its projection type is not ALL", ix.IndexName)
 	}
@@ -545,6 +707,13 @@ func (s *Service) search(c *core.Ctx, in *readInput, query bool) (map[string]any
 			}
 			return nil, errVal(invalid)
 		}
+		if ix != nil && !query { // a Scan cursor with a key of the wrong type names the index
+			for _, n := range lastKey {
+				if v := start[n]; v != nil && v.kind() != t.attrType(n) {
+					return nil, errVal("One or more parameter values were invalid: Type mismatch for Index Key %s Expected: %s Actual: %s IndexName: %s", n, t.attrType(n), v.kind(), ix.IndexName)
+				}
+			}
+		}
 		bad, partial := len(start) != len(lastKey), len(start) < len(lastKey)
 		for _, n := range lastKey {
 			if start[n] == nil || start[n].kind() != t.attrType(n) {
@@ -555,14 +724,38 @@ func (s *Service) search(c *core.Ctx, in *readInput, query bool) (map[string]any
 			partial = partial && slices.Contains(lastKey, n)
 		}
 		if bad {
-			if partial && !query && ix == nil { // a base-table scan cursor with some key parts missing
+			if partial && !query && ix == nil && len(start) > 0 { // a base-table scan cursor with some key parts missing
 				return nil, errVal("%s: The provided key element does not match the schema", invalid)
 			}
 			return nil, errVal(invalid)
 		}
-		for i, h := range hashes {
-			if query && !equal(start[h], pks[i]) {
+		for i, n := range lastKey {
+			if err := keyValue(start[n], n, i < nh); err != nil {
+				if ix != nil && slices.Contains(keyNames(ix.KeySchema), n) && strings.Contains(err.Error(), "cannot contain an empty") {
+					return nil, errVal("One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty %s value. IndexName: %s, IndexKey: %s",
+						map[string]string{"S": "string", "B": "binary"}[start[n].kind()], ix.IndexName, n)
+				}
+				return nil, err
+			}
+		}
+		if query {
+			hashDiffers := false
+			for i, h := range hashes {
+				hashDiffers = hashDiffers || !equal(start[h], pks[i])
+			}
+			rngFail := false
+			for _, c := range sks {
+				rngFail = rngFail || !c.test(pick(start, c.args[0].path[0].(string)))
+			}
+			switch {
+			case rngFail:
+				return nil, errVal("The provided starting key does not match the range key predicate")
+			case hashDiffers && len(sks) > 0:
+				return nil, errVal("The query can return at most one row and cannot be restarted")
+			case hashDiffers:
 				return nil, errVal("The provided starting key is outside query boundaries based on provided conditions")
+			case ix == nil && len(sks) == 1 && sks[0].op == "=":
+				return nil, errVal("The provided exclusive start key is invalid")
 			}
 		}
 		for len(items) > 0 && byOrder(items[0], start) <= 0 {
@@ -571,6 +764,7 @@ func (s *Service) search(c *core.Ctx, in *readInput, query bool) (map[string]any
 	}
 
 	found, scanned, size := []Item{}, 0, 0
+	scanUnits := 0.0 // a Scan charges each item it reads on its own
 	out := map[string]any{}
 	for _, it := range items {
 		if in.Limit > 0 && scanned == in.Limit || size > 1<<20 {
@@ -578,6 +772,7 @@ func (s *Service) search(c *core.Ctx, in *readInput, query bool) (map[string]any
 		}
 		scanned++
 		size += itemSize(it)
+		scanUnits += readUnits(itemSize(it), in.ConsistentRead || ix != nil)
 		if in.Limit > 0 && scanned == in.Limit || size > 1<<20 {
 			out["LastEvaluatedKey"] = pick(it, lastKey...)
 		}
@@ -600,7 +795,16 @@ func (s *Service) search(c *core.Ctx, in *readInput, query bool) (map[string]any
 	if sel != "COUNT" {
 		out["Items"] = found
 	}
-	if cc := consumed(in.ReturnConsumedCapacity, t.Name, readUnits(size, in.ConsistentRead)); cc != nil {
+	units := readUnits(size, in.ConsistentRead)
+	if !query && (!in.partiql || pin == nil) { // a PartiQL SELECT that pins the partition key bills like a Query
+		units = scanUnits
+	}
+	if cc := consumed(in.ReturnConsumedCapacity, t.Name, units); cc != nil {
+		if ix != nil && in.ReturnConsumedCapacity == "INDEXES" {
+			kind := map[bool]string{true: "GlobalSecondaryIndexes", false: "LocalSecondaryIndexes"}[global]
+			cc[kind] = map[string]any{ix.IndexName: map[string]any{"CapacityUnits": units}}
+			cc["Table"] = map[string]any{"CapacityUnits": 0.0}
+		}
 		out["ConsumedCapacity"] = cc
 	}
 	return out, nil
@@ -671,26 +875,34 @@ func keyCond(n *node, keys []keyElem, t *Table) (pks []*Value, sks []*node, err 
 	unsupported := errVal("Query key condition not supported")
 	pks = make([]*Value, nh)
 	rngs := make([]*node, len(names)-nh)
+	foreign := false // a condition on an attribute that is not in the key
 	for _, c := range conds {
-		if !slices.Contains([]string{"=", "<", "<=", ">", ">=", "between", "begins_with"}, c.op) ||
-			c.args[0].op != "path" || len(c.args[0].path) != 1 || slices.ContainsFunc(c.args[1:], func(a *node) bool { return a.op != "value" }) {
+		if !slices.Contains([]string{"=", "<", "<=", ">", ">=", "between", "begins_with"}, c.op) {
+			return nil, nil, unsupported
+		}
+		if paths := slices.IndexFunc(c.args[1:], func(a *node) bool { return a.op == "path" }); c.args[0].op == "path" && paths >= 0 {
+			return nil, nil, errVal("Invalid KeyConditionExpression: Invalid condition in KeyConditionExpression: Multiple attribute names used in one condition")
+		}
+		if c.args[0].op != "path" || len(c.args[0].path) != 1 || slices.ContainsFunc(c.args[1:], func(a *node) bool { return a.op != "value" }) {
 			return nil, nil, unsupported
 		}
 		name := c.args[0].path[0].(string)
 		i := slices.Index(names, name)
 		switch {
 		case i < 0:
-			return nil, nil, errVal("Query condition missed key schema element: %s", names[min(nh, len(names)-1)])
+			foreign = true
+			continue
 		case i < nh && c.op != "=":
 			return nil, nil, unsupported
 		case i < nh && pks[i] != nil || i >= nh && rngs[i-nh] != nil:
-			return nil, nil, errVal("KeyConditionExpressions must only contain one condition per key")
-		case c.op == "begins_with" && t.attrType(name) == "N":
-			return nil, nil, errVal("Invalid KeyConditionExpression: Incorrect operand type for operator or function; operator or function: begins_with, operand type: N")
+			return nil, nil, errVal("Invalid KeyConditionExpression: KeyConditionExpressions must only contain one condition per key")
 		}
 		for _, a := range c.args[1:] {
 			if a.val.kind() != t.attrType(name) {
 				return nil, nil, errVal("One or more parameter values were invalid: Condition parameter type does not match schema type")
+			}
+			if err := keyValue(a.val, name, i < nh); err != nil {
+				return nil, nil, err
 			}
 		}
 		if i < nh {
@@ -699,6 +911,9 @@ func keyCond(n *node, keys []keyElem, t *Table) (pks []*Value, sks []*node, err 
 			rngs[i-nh] = c
 		}
 	}
+	if len(conds) > len(names) {
+		return nil, nil, errVal("The number of query conditions (%d) exceeds the number of key attributes defined in the schema (%d)", len(conds), len(names))
+	}
 	for i, pk := range pks {
 		if pk == nil {
 			return nil, nil, errVal("Query condition missed key schema element: %s", names[i])
@@ -706,6 +921,8 @@ func keyCond(n *node, keys []keyElem, t *Table) (pks []*Value, sks []*node, err 
 	}
 	for i, c := range rngs {
 		switch {
+		case c == nil && foreign:
+			return nil, nil, errVal("Query condition missed key schema element: %s", names[nh+i])
 		case c == nil:
 			if slices.ContainsFunc(rngs[i:], func(c *node) bool { return c != nil }) {
 				return nil, nil, errVal("Query condition missed key schema element: %s", names[nh+i])
@@ -843,22 +1060,43 @@ func (s *Service) transactWrite(c *core.Ctx, in *struct {
 	}
 	ops := make([]txOp, len(in.TransactItems))
 	for i, ti := range in.TransactItems {
-		op, w := "ConditionCheck", ti.ConditionCheck
-		switch {
-		case ti.Put != nil:
-			op, w = "Put", ti.Put
-		case ti.Delete != nil:
-			op, w = "Delete", ti.Delete
-		case ti.Update != nil:
-			op, w = "Update", ti.Update
+		var op, member string
+		var w *writeInput
+		set := 0
+		for _, m := range []struct {
+			op, member string
+			w          *writeInput
+		}{{"ConditionCheck", "conditionCheck", ti.ConditionCheck}, {"Put", "put", ti.Put}, {"Delete", "delete", ti.Delete}, {"Update", "update", ti.Update}} {
+			if m.w != nil {
+				op, member, w = m.op, m.member, m.w
+				set++
+			}
 		}
-		if w == nil {
+		switch {
+		case set == 0:
+			return nil, errVal("1 validation error detected: Value '' at 'transactItems' failed to satisfy constraint: TransactWriteRequest should contain Delete or Put or Update or ConditionCheck")
+		case set > 1:
 			return nil, errVal("TransactItems can only contain one of Check, Put, Update or Delete")
+		}
+		if err := checkTransactTable(w.TableName, i+1, member); err != nil {
+			return nil, err
 		}
 		ops[i] = txOp{op, w}
 	}
 	b, _ := json.Marshal(in.TransactItems)
 	return s.transact(c, ops, in.ClientRequestToken, b, in.ReturnConsumedCapacity, in.ReturnItemCollectionMetrics == "SIZE")
+}
+
+// checkTransactTable checks the table name of item n (from 1) of a transaction, which a name or a table ARN.
+func checkTransactTable(name string, n int, member string) error {
+	at := fmt.Sprintf("transactItems.%d.member.%s.tableName", n, member)
+	if strings.HasPrefix(name, "arn:") {
+		if _, _, _, res, ok := core.ParseARN(name); ok && strings.Contains(res, "/index/") {
+			return errVal("1 validation error detected: Value '%s' at '%s' failed to satisfy constraint: Valid ARN format is 'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', where Resource name must have length less than or equal to 255, Resource name must have length greater than or equal to 3, Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+", name, at)
+		}
+		return nil
+	}
+	return checkTableNameAt(name, at)
 }
 
 // txOp is one write of a transaction: op is Put, Update, Delete or ConditionCheck.
@@ -923,7 +1161,11 @@ func (s *Service) transact(c *core.Ctx, ops []txOp, tok string, request []byte, 
 		return nil, &apiError{core.Errorf(400, "TransactionCanceledException", "%s", msg), map[string]any{"CancellationReasons": reasons, "Message": msg}}
 	}
 	units, metrics := map[string]float64{}, map[string][]map[string]any{}
+	gsiUnits, lsiUnits := map[string]map[string]float64{}, map[string]map[string]float64{}
 	for i, ch := range chs {
+		gsi, lsi := indexWrites(ch)
+		addUnits(gsiUnits, ch.t.Name, gsi)
+		addUnits(lsiUnits, ch.t.Name, lsi)
 		if ops[i].op != "ConditionCheck" {
 			s.commit(ch)
 			if m := collectionMetrics(ch); m != nil && wantMetrics {
@@ -943,7 +1185,13 @@ func (s *Service) transact(c *core.Ctx, ops []txOp, tok string, request []byte, 
 		s.j.Put("x/"+tk, s.st.Tokens[tk])
 	}
 	out := map[string]any{}
-	if caps := txCapacities(returnCapacity, units, "WriteCapacityUnits"); caps != nil {
+	var caps []map[string]any
+	for _, name := range core.SortedKeys(units) {
+		if cc := consumedIdx(returnCapacity, name, units[name], gsiUnits[name], lsiUnits[name], "WriteCapacityUnits"); cc != nil {
+			caps = append(caps, cc)
+		}
+	}
+	if caps != nil {
 		out["ConsumedCapacity"] = caps
 	}
 	if len(metrics) > 0 {
@@ -961,6 +1209,11 @@ func (s *Service) transactGet(c *core.Ctx, in *struct {
 }) (any, error) {
 	if n := len(in.TransactItems); n == 0 || n > 100 {
 		return nil, errVal("1 validation error detected: Value at 'transactItems' failed to satisfy constraint: Member must have length less than or equal to 100 and greater than or equal to 1")
+	}
+	for i, ti := range in.TransactItems {
+		if err := checkTransactTable(ti.Get.TableName, i+1, "get"); err != nil {
+			return nil, err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1041,6 +1294,18 @@ func legacyNode(name string, c condition) (*node, error) {
 		if err := v.check(); err != nil {
 			return nil, err
 		}
+	}
+	if c.ComparisonOperator == "IN" || c.ComparisonOperator == "BETWEEN" {
+		for _, v := range c.AttributeValueList {
+			if v.kind() != c.AttributeValueList[0].kind() {
+				return nil, errVal("One or more parameter values were invalid: AttributeValues inside AttributeValueList must be of same type")
+			}
+		}
+	}
+	for _, v := range c.AttributeValueList {
+		if err := v.check(); err != nil {
+			return nil, err
+		}
 		if ok, limited := legacyKinds[c.ComparisonOperator]; limited && !slices.Contains(ok, v.kind()) {
 			return nil, errVal("One or more parameter values were invalid: ComparisonOperator %s is not valid for %s AttributeValue type", c.ComparisonOperator, v.kind())
 		}
@@ -1052,7 +1317,8 @@ func legacyNode(name string, c condition) (*node, error) {
 		}
 	}
 	if c.ComparisonOperator == "NOT_CONTAINS" {
-		n = &node{op: "not", args: []*node{n}}
+		// a missing attribute does not match: NOT_CONTAINS is "exists and does not contain"
+		n = &node{op: "and", args: []*node{{op: "attribute_exists", args: []*node{n.args[0]}}, {op: "not", args: []*node{n}}}}
 	}
 	return n, nil
 }

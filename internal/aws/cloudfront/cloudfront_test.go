@@ -212,6 +212,7 @@ func TestOriginGroup(t *testing.T) {
 	must(s3c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("assets")}))
 	must(s3c.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("assets"), Key: aws.String("app.js"), Body: strings.NewReader("js")}))
 	// the custom origin reads S3 without credentials, so with signature checks on the bucket must be public
+	must(s3c.DeletePublicAccessBlock(ctx, &s3.DeletePublicAccessBlockInput{Bucket: aws.String("assets")}))
 	must(s3c.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String("assets"),
 		Policy: aws.String(`{"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::assets/*"}]}`)}))
 	dead := customOrigin("dead", "http://127.0.0.1:1")

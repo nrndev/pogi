@@ -733,7 +733,8 @@ func TestAnonymousRequestsNeedAPublicPolicy(t *testing.T) {
 	if st, _ := postForm(t, url+"/bkt", "", "x"); st != 403 {
 		t.Errorf("anonymous form upload without a policy: %d, want 403", st)
 	}
-	// A bucket policy that opens GetObject to everyone lets reads in, nothing else.
+	// A bucket policy that opens GetObject to everyone lets reads in, nothing else (Block Public Access is off first).
+	must(c.DeletePublicAccessBlock(ctx, &s3.DeletePublicAccessBlockInput{Bucket: aws.String("bkt")}))
 	must(c.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String("bkt"),
 		Policy: aws.String(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::bkt/*"}]}`)}))
 	if st, _ := send(t, "GET", url+"/bkt/k", ""); st != 200 {
@@ -800,11 +801,15 @@ func TestObjectDetails(t *testing.T) {
 	}
 
 	// floci #1767: x-amz-grant-* on PutObject and CopyObject show up in GetObjectAcl.
+	// (a bucket that takes ACLs and lets public ones through; a new bucket does neither)
+	ab := aws.String("aclbkt")
+	must(c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: ab, ObjectOwnership: types.ObjectOwnershipObjectWriter}))
+	must(c.DeletePublicAccessBlock(ctx, &s3.DeletePublicAccessBlockInput{Bucket: ab}))
 	all := aws.String(`uri="http://acs.amazonaws.com/groups/global/AllUsers"`)
-	must(c.PutObject(ctx, &s3.PutObjectInput{Bucket: b, Key: aws.String("g"), Body: strings.NewReader("x"), GrantRead: all}))
-	must(c.CopyObject(ctx, &s3.CopyObjectInput{Bucket: b, Key: aws.String("g2"), CopySource: aws.String("bkt/g"), GrantRead: all}))
+	must(c.PutObject(ctx, &s3.PutObjectInput{Bucket: ab, Key: aws.String("g"), Body: strings.NewReader("x"), GrantRead: all}))
+	must(c.CopyObject(ctx, &s3.CopyObjectInput{Bucket: ab, Key: aws.String("g2"), CopySource: aws.String("aclbkt/g"), GrantRead: all}))
 	for _, k := range []string{"g", "g2"} {
-		acl := must(c.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: b, Key: aws.String(k)}))
+		acl := must(c.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: ab, Key: aws.String(k)}))
 		if len(acl.Grants) != 2 || acl.Grants[1].Permission != types.PermissionRead || !strings.HasSuffix(aws.ToString(acl.Grants[1].Grantee.URI), "AllUsers") {
 			t.Errorf("%s grants = %+v", k, acl.Grants)
 		}
@@ -836,7 +841,7 @@ func TestObjectDetails(t *testing.T) {
 func TestLowSeverityFlociFixes(t *testing.T) {
 	c, _, url := setup(t)
 	b := aws.String("bkt")
-	must(c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: b}))
+	must(c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: b, ObjectOwnership: types.ObjectOwnershipObjectWriter})) // takes ACLs
 	hdr := func(method, path, body string, h ...string) (int, http.Header, string) {
 		req, _ := http.NewRequest(method, url+path, strings.NewReader(body))
 		for i := 0; i+1 < len(h); i += 2 {
@@ -906,7 +911,8 @@ func TestLowSeverityFlociFixes(t *testing.T) {
 		t.Errorf("../ key: %d %s", st, body)
 	}
 
-	// floci #1766: a canned ACL shows in GetObjectAcl, and private clears it.
+	// floci #1766: a canned ACL shows in GetObjectAcl, and private clears it (public ones need Block Public Access off).
+	must(c.DeletePublicAccessBlock(ctx, &s3.DeletePublicAccessBlockInput{Bucket: b}))
 	must(c.PutObjectAcl(ctx, &s3.PutObjectAclInput{Bucket: b, Key: aws.String("k"), ACL: types.ObjectCannedACLPublicRead}))
 	public := func() bool {
 		for _, g := range must(c.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: b, Key: aws.String("k")})).Grants {
