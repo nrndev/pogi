@@ -97,7 +97,10 @@ func ebDescribeEvents(c *Call) (map[string]any, error) {
 	for _, r := range rows {
 		items = append(items, r.Data)
 	}
-	page, next := costPageOf(items, c.In["NextToken"], c.In["MaxRecords"], 1000)
+	page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxRecords"], 1000)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{"Events": orEmpty(page), "NextToken": next}, nil
 }
 
@@ -389,7 +392,10 @@ func init() {
 		sort.Slice(items, func(i, j int) bool {
 			return str(items[i].(map[string]any)["FinishedTime"]) > str(items[j].(map[string]any)["FinishedTime"])
 		})
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxItems"], 100)
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxItems"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"ManagedActionHistoryItems": orEmpty(page), "NextToken": next}, nil
 	})
 	Override("elasticbeanstalk", "ApplyEnvironmentManagedAction", func(c *Call) (map[string]any, error) {

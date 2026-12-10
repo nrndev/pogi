@@ -7,6 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- **List calls refuse a page token pogi never issued.** Before, a made-up token quietly started over at page 1. Now it gets the service's own error, in many AWS, Google Cloud and Azure lists. A token past the end of a list, from a list that shrank between pages, gives an empty last page.
+- **Elastic Load Balancing checks instance ids, and AppSync checks tag keys.** `RegisterTargets` refuses an instance id that is not `i-` followed by 8 or 17 hex digits. `CreateGraphqlApi` refuses tag keys that start with `aws:`.
+
 ## [0.4.3] - 2026-12-10
 
 ### Added

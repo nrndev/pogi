@@ -24,9 +24,10 @@ func pageOf[T any](r *http.Request, all []T) (map[string]any, error) {
 	if v := r.URL.Query().Get("position"); v != "" {
 		b, err := base64.RawURLEncoding.DecodeString(v)
 		n, err2 := strconv.Atoi(string(b))
-		if err != nil || err2 != nil || n < 0 || n > len(all) {
+		if err != nil || err2 != nil || n < 0 {
 			return nil, badRequest("Invalid position parameter")
 		}
+		n = min(n, len(all)) // past the end: the list shrank since pogi issued the token
 		start = n
 	}
 	end := min(start+limit, len(all))

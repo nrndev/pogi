@@ -95,9 +95,10 @@ func page[T any](list []T, token string, max, def int) ([]T, string, error) {
 	if token != "" {
 		b, err := base64.RawURLEncoding.DecodeString(token)
 		n, err2 := strconv.Atoi(string(b))
-		if err != nil || err2 != nil || n < 0 || n > len(list) {
+		if err != nil || err2 != nil || n < 0 {
 			return nil, "", invalid("InvalidNextTokenException", "The nextToken value '%s' is not valid. Specify a valid nextToken value, and then try again.", token)
 		}
+		n = min(n, len(list)) // past the end: the list shrank since pogi issued the token
 		start = n
 	}
 	if max <= 0 {

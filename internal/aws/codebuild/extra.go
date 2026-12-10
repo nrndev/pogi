@@ -159,9 +159,10 @@ func pageOf[T any](items []T, token string, max int) ([]T, string, error) {
 		if err != nil {
 			return nil, "", invalid("Invalid continuation token specified.")
 		}
-		if start, err = strconv.Atoi(string(b)); err != nil || start < 0 || start > len(items) {
+		if start, err = strconv.Atoi(string(b)); err != nil || start < 0 {
 			return nil, "", invalid("Invalid continuation token specified.")
 		}
+		start = min(start, len(items)) // past the end: the list shrank since pogi issued the token
 	}
 	end := len(items)
 	if max > 0 {

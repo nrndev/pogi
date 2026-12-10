@@ -186,9 +186,10 @@ func opMeta(name, verb string, typ functionspb.OperationType) *functionspb.Opera
 	return &functionspb.OperationMetadata{CreateTime: timestamppb.Now(), Target: name, Verb: verb, ApiVersion: "v2", OperationType: typ}
 }
 
-func page(n int, size int32, token string) (lo, hi int, next string) {
-	lo, _ = strconv.Atoi(token)
-	lo = min(max(lo, 0), n)
+func page(n int, size int32, token string) (lo, hi int, next string, err error) {
+	if lo, err = gapi.PageOffset(token, n); err != nil {
+		return 0, 0, "", err
+	}
 	if size <= 0 {
 		size = 100
 	}
@@ -364,7 +365,10 @@ func (s *Service) ListFunctions(_ context.Context, req *functionspb.ListFunction
 			all = append(all, s.fns[n].p)
 		}
 	}
-	lo, hi, next := page(len(all), req.PageSize, req.PageToken)
+	lo, hi, next, err := page(len(all), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &functionspb.ListFunctionsResponse{NextPageToken: next}
 	for _, f := range all[lo:hi] {
 		out.Functions = append(out.Functions, proto.Clone(f).(*functionspb.Function))
