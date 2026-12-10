@@ -80,7 +80,10 @@ func init() {
 		if r == nil {
 			return nil, c.NotFound("Export %s does not exist", str(c.In["ExportArn"]))
 		}
-		page, next := costPageOf(asList(r.Data["Executions"]), c.In["NextToken"], c.In["MaxResults"], 100)
+		page, next, err := costPageOf(c, asList(r.Data["Executions"]), c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"Executions": page, "NextToken": next}, nil
 	})
 	Override("bcm-data-exports", "GetExecution", func(c *Call) (map[string]any, error) {
@@ -111,7 +114,10 @@ func init() {
 		for _, n := range costSortedMapKeys(tables) {
 			items = append(items, map[string]any{"TableName": n, "Description": tables[n]["Description"], "TableProperties": tables[n]["TableProperties"]})
 		}
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxResults"], 100)
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"Tables": page, "NextToken": next}, nil
 	})
 	Override("bcm-data-exports", "GetTable", func(c *Call) (map[string]any, error) {

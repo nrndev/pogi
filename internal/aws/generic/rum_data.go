@@ -160,9 +160,10 @@ func rumPage(c *Call, items []any) ([]any, any, error) {
 	start := 0
 	if t := str(c.In["NextToken"]); t != "" {
 		n, err := strconv.Atoi(t)
-		if err != nil || n < 0 || n > len(items) {
+		if err != nil || n < 0 {
 			return nil, nil, c.Invalid("Invalid NextToken")
 		}
+		n = min(n, len(items)) // past the end: the list shrank since pogi issued the token
 		start = n
 	}
 	max := len(items)

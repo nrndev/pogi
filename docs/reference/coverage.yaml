@@ -227,7 +227,7 @@ rows:
   cloud: aws
   depth: Core
   services: [logs]
-  covered: "groups, streams, events, filter patterns, subscriptions, metric filters that publish to CloudWatch (a numeric or JSON `$.field` value, `defaultValue`, dimensions, unit; alarms on them fire), retention, Lambda logs, Insights (`fields/filter/sort/limit/dedup/display/parse/stats/unnest/lookup`)"
+  covered: "groups, streams, events, filter patterns, subscriptions, metric filters that publish to CloudWatch (a numeric or JSON `$.field` value, `defaultValue`, dimensions, unit; alarms on them fire), retention, KMS keys on groups (the key policy must let CloudWatch Logs use it), export tasks that write to S3, embedded metric format and AWS/Logs usage metrics, the managed delivery configuration templates, Live Tail sessions, transformers that run on ingested events (grok and the common processors), Lambda logs, Insights (`fields/filter/sort/limit/dedup/display/parse/stats/unnest/lookup`, JSON paths, `SOURCE logGroups(namePrefix: [...])`, and AWS's syntax and argument errors)"
   not_yet: "Insights `pattern`, `anomaly`, SQL and PPL; metric filters read JSON fields only (not space-delimited `$name`), and `defaultValue` is published per batch of ingested events, not per minute"
 
 - title: "CloudWatch Metrics"

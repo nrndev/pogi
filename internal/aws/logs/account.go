@@ -18,6 +18,7 @@ type Acct struct {
 	Lookups map[string]*Lookup           `json:"lookups,omitempty"`
 	QDefs   map[string]*QDef             `json:"qdefs,omitempty"`
 	Tags    map[string]map[string]string `json:"tags,omitempty"` // by resource ARN, for what has no log group
+	Exports map[string]*Export           `json:"exports,omitempty"`
 
 	ResPolicies  map[string]*Policy `json:"resPolicies,omitempty"`  // name/<name> or arn/<resource>
 	AcctPolicies map[string]*Policy `json:"acctPolicies,omitempty"` // <type>/<name>
@@ -42,7 +43,7 @@ func (s *Service) acct(c *core.Ctx) *Acct {
 	a.Lookups, a.QDefs, a.Tags = orMap(a.Lookups), orMap(a.QDefs), orMap(a.Tags)
 	a.ResPolicies, a.AcctPolicies, a.Dests = orMap(a.ResPolicies), orMap(a.AcctPolicies), orMap(a.Dests)
 	a.DSources, a.DDests, a.Deliveries = orMap(a.DSources), orMap(a.DDests), orMap(a.Deliveries)
-	a.SchedQs, a.Detectors = orMap(a.SchedQs), orMap(a.Detectors)
+	a.SchedQs, a.Detectors, a.Exports = orMap(a.SchedQs), orMap(a.Detectors), orMap(a.Exports)
 	return a
 }
 
@@ -109,11 +110,21 @@ func lookupNotFound(c *core.Ctx, name string) error {
 }
 
 func (s *Service) createLookupTable(c *core.Ctx, in *struct {
-	LookupTableName, Description, TableBody string
-	Tags                                    map[string]string
+	LookupTableName, Description, TableBody, QueryId string
+	Tags                                             map[string]string
 }) (any, error) {
+	if (in.TableBody == "") == (in.QueryId == "") {
+		return nil, invalidParam("Exactly one of tableBody or queryId must be provided, but not both")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if in.QueryId != "" { // the table is the rows of a finished query
+		q, err := s.query(in.QueryId)
+		if err != nil {
+			return nil, err
+		}
+		in.TableBody = q.csv()
+	}
 	a := s.acct(c)
 	if a.Lookups[in.LookupTableName] != nil {
 		return nil, core.Errorf(400, "ResourceAlreadyExistsException", "Lookup table '%s' already exists in account '%s'", in.LookupTableName, c.Account)

@@ -132,6 +132,10 @@ func (s *Service) deleteResourcePolicy(c *core.Ctx, in *struct{ PolicyName, Reso
 	case p == nil:
 		return nil, core.Errorf(400, "ResourceNotFoundException", "Policy with name [%s] does not exist.", in.PolicyName)
 	}
+	// A revision id only guards a policy of one resource.
+	if in.ExpectedRevisionId != "" && p.Scope == "RESOURCE" && in.ExpectedRevisionId != strconv.Itoa(p.Revision) {
+		return nil, core.Errorf(400, "OperationAbortedException", "A conflicting operation is currently in progress against this resource. Please try again.")
+	}
 	delete(a.ResPolicies, key)
 	return nil, nil
 }
@@ -143,6 +147,13 @@ func (s *Service) putAccountPolicy(c *core.Ctx, in *struct {
 }) (any, error) {
 	if err := badJSON(in.PolicyDocument); err != nil {
 		return nil, err
+	}
+	if in.PolicyType == "METRIC_EXTRACTION_POLICY" {
+		// AWS extracts metrics from embedded-metric-format events by itself; this policy can only turn that off.
+		var doc struct{ EmbeddedMetricFormat struct{ Status string } }
+		if json.Unmarshal([]byte(in.PolicyDocument), &doc) != nil || doc.EmbeddedMetricFormat.Status != "Disabled" {
+			return nil, invalidParam("Invalid json policy document")
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -292,6 +303,9 @@ func (s *Service) describeIndexPolicies(c *core.Ctx, in *struct {
 }
 
 func (s *Service) deleteIndexPolicy(c *core.Ctx, in *struct{ LogGroupIdentifier string }) (any, error) {
+	if in.LogGroupIdentifier == "" {
+		return nil, validation("LogGroup cannot be empty.")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g, err := s.indexGroup(c, in.LogGroupIdentifier)

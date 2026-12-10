@@ -1245,7 +1245,10 @@ func (s *Service) listCerts(c *core.Ctx, r *http.Request) (any, error) {
 		}
 		return -d
 	})
-	items, next := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	items, next, err := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{"certificates": items, "nextMarker": next}, nil
 }
 
@@ -1754,17 +1757,23 @@ func page[T any](items []T, key func(T) string, token, max string) ([]T, any) {
 }
 
 // pageAt is page for a list already in its final order: the token is the offset of the next item.
-func pageAt[T any](items []T, token, limit string) ([]T, any) {
-	from, _ := strconv.Atoi(token)
+func pageAt[T any](items []T, token, limit string) ([]T, any, error) {
+	from := 0
+	if token != "" {
+		var err error
+		if from, err = strconv.Atoi(token); err != nil || from < 0 {
+			return nil, nil, invalid("The marker or nextToken is not valid.")
+		}
+	}
+	from = min(from, len(items)) // past the end: the list shrank since pogi issued the token
 	n, _ := strconv.Atoi(limit)
 	if n <= 0 {
 		n = 100
 	}
-	from = min(from, len(items))
 	if from+n < len(items) {
-		return items[from : from+n], strconv.Itoa(from + n)
+		return items[from : from+n], strconv.Itoa(from + n), nil
 	}
-	return append([]T{}, items[from:]...), nil
+	return append([]T{}, items[from:]...), nil, nil
 }
 
 // ---- console ----

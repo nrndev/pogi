@@ -2,6 +2,7 @@ package logs
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -28,9 +29,31 @@ func kind(p any) string {
 	return ""
 }
 
+// vendedParsers read one AWS service's log format, so they can only start a chain.
+var vendedParsers = func() map[string]bool {
+	m := map[string]bool{}
+	for _, p := range parsers {
+		m[p] = !slices.Contains([]string{"parseJSON", "grok", "csv", "parseKeyValue"}, p)
+	}
+	return m
+}()
+
 func checkParserFirst(cfg []any) error {
 	if len(cfg) > 0 && !slices.Contains(parsers, kind(cfg[0])) {
 		return invalidParam("Transformer config should begin with parser. Allowed parsers are %s", strings.Join(parsers, ", "))
+	}
+	for i, p := range cfg {
+		if i > 0 && vendedParsers[kind(p)] {
+			return invalidParam("Log processor %s must be in the first position of the processor list", kind(p))
+		}
+	}
+	for _, p := range cfg { // a grok match is checked when the transformer is stored or tried
+		if kind(p) == "grok" {
+			pc, _ := p.(map[string]any)["grok"].(map[string]any)
+			if _, err := grokCompile(sval(pc, "match", "")); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -111,6 +134,9 @@ func (s *Service) deleteTransformer(c *core.Ctx, in *struct{ LogGroupIdentifier 
 	g, err := s.group(c, in.LogGroupIdentifier, "")
 	if err != nil {
 		return nil, err
+	}
+	if g.Transformer == nil {
+		return nil, core.Errorf(400, "ResourceNotFoundException", "Transformer does not exist on log group '%s'", g.Name)
 	}
 	g.Transformer = nil
 	return map[string]any{}, nil
@@ -256,8 +282,6 @@ func source(d *doc, msg string, cfg map[string]any) (string, bool) {
 	return s, ok
 }
 
-var grokKnown = strings.Fields("IP IPV4 IPV6 WORD NUMBER INT DATA GREEDYDATA NOTSPACE SPACE QUOTEDSTRING UUID MAC HOSTNAME TIMESTAMP_ISO8601 LOGLEVEL URI PATH")
-
 // transform runs the processors on one message.
 func transform(cfg []any, msg string) (string, error) {
 	d := newDoc()
@@ -284,7 +308,15 @@ func transform(cfg []any, msg string) (string, error) {
 			text, _ := source(d, msg, pc)
 			sep := sval(pc, "delimiter", ",")
 			cols := strs(pc, "columns")
-			for i, v := range strings.Split(text, sep) {
+			fieldsOf := strings.Split(text, sep)
+			if r := []rune(sep); len(r) == 1 && sval(pc, "quoteCharacter", `"`) == `"` { // quoted values may hold the delimiter
+				cr := csv.NewReader(strings.NewReader(text))
+				cr.Comma, cr.LazyQuotes, cr.FieldsPerRecord = r[0], true, -1
+				if rec, err := cr.Read(); err == nil {
+					fieldsOf = rec
+				}
+			}
+			for i, v := range fieldsOf {
 				k := "column_" + strconv.Itoa(i+1)
 				if i < len(cols) {
 					k = cols[i]
@@ -307,12 +339,31 @@ func transform(cfg []any, msg string) (string, error) {
 				}
 			}
 		case "grok":
-			for _, m := range regexp.MustCompile(`%\{(\w+)`).FindAllStringSubmatch(sval(pc, "match", ""), -1) {
-				if !slices.Contains(grokKnown, m[1]) {
-					return "", invalidParam("No definition for key '%s' found", m[1])
+			text, _ := source(d, msg, pc)
+			prog, err := grokCompile(sval(pc, "match", ""))
+			if err != nil {
+				return "", err
+			}
+			names, vals, ok := prog.run(text)
+			if !ok {
+				return "", invalidParam("Grok pattern was unable to capture any fields")
+			}
+			seen := map[string][]any{}
+			for i, n := range names { // a field captured more than once holds a list
+				if seen[n] = append(seen[n], vals[i]); len(seen[n]) == 1 {
+					d.set(n, vals[i])
+				} else {
+					d.set(n, seen[n])
 				}
 			}
-			return "", invalidParam("pogi does not run the grok processor")
+		case "moveKeys":
+			if err := moveKeys(d, pc); err != nil {
+				return "", err
+			}
+		case "listToMap":
+			listToMap(d, pc)
+		case "dateTimeConverter":
+			dateTimeConverter(d, pc)
 		case "addKeys":
 			for _, e := range entries(pc) {
 				if _, has := d.vals[sval(e, "key", "")]; !has || e["overwriteIfExists"] == true {

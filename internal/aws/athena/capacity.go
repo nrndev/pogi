@@ -138,9 +138,6 @@ func (s *Service) getCapacity(c *core.Ctx, in *struct{ Name string }) (any, erro
 }
 
 func (s *Service) listCapacity(c *core.Ctx, in *pageInput) (any, error) {
-	if badToken(in.NextToken) != nil {
-		return nil, capErr("Invalid next token provided")
-	}
 	s.mu.Lock()
 	out := []obj{}
 	for _, k := range core.SortedKeys(s.st.Capacity) {
@@ -150,7 +147,10 @@ func (s *Service) listCapacity(c *core.Ctx, in *pageInput) (any, error) {
 		}
 	}
 	s.mu.Unlock()
-	items, next := page(out, in.NextToken, in.MaxResults, 50)
+	items, next, err := page(out, in.NextToken, in.MaxResults, 50)
+	if err != nil {
+		return nil, capErr("Invalid next token provided")
+	}
 	return listOut("CapacityReservations", items, next), nil
 }
 

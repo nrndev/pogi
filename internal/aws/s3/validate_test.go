@@ -76,3 +76,15 @@ func TestCheckDirectory(t *testing.T) {
 		}
 	}
 }
+
+// Logging with no TargetGrants, or a Grant with no Grantee, is valid XML to walk: it must not panic
+// (a nil element used to crash PutBucketLogging with InternalFailure).
+func TestValidateLoggingAbsentElements(t *testing.T) {
+	for _, body := range []string{
+		`<BucketLoggingStatus><LoggingEnabled><TargetBucket>logs</TargetBucket><TargetPrefix>p/</TargetPrefix></LoggingEnabled></BucketLoggingStatus>`,
+		`<BucketLoggingStatus><LoggingEnabled><TargetBucket>logs</TargetBucket><TargetGrants><Grant><Permission>READ</Permission></Grant></TargetGrants></LoggingEnabled></BucketLoggingStatus>`,
+		`<BucketLoggingStatus/>`,
+	} {
+		_ = validateLogging([]byte(body)) // an error is fine; a panic is not
+	}
+}

@@ -296,7 +296,10 @@ func cfgPacks(c *Call, strict bool) ([]*Resource, error) {
 
 // cfgPaged cuts a list by Limit and NextToken.
 func cfgPaged(c *Call, member string, items []any) (map[string]any, error) {
-	page, next := s2Page(items, c.In["Limit"], str(c.In["NextToken"]))
+	page, next, ok := s2Page(items, c.In["Limit"], str(c.In["NextToken"]))
+	if !ok {
+		return nil, s2Err("InvalidNextTokenException", "The nextToken provided is invalid")
+	}
 	out := map[string]any{member: orEmpty(page)}
 	if next != "" {
 		out["NextToken"] = next

@@ -644,9 +644,10 @@ func page[T any](items []T, size int32, token string) ([]T, string, error) {
 	start := 0
 	if token != "" {
 		var err error
-		if start, err = strconv.Atoi(token); err != nil || start < 0 || start > len(items) {
+		if start, err = strconv.Atoi(token); err != nil || start < 0 {
 			return nil, "", gapi.Invalid("invalid page_token")
 		}
+		start = min(start, len(items)) // past the end: the list shrank since pogi issued the token
 	}
 	end := len(items)
 	if size > 0 && start+int(size) < end {

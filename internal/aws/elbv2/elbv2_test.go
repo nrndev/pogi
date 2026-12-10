@@ -350,6 +350,7 @@ func TestListenersAndRules(t *testing.T) {
 		"group no vpc":   {must2(e.elb.CreateTargetGroup(ctx, &elb.CreateTargetGroupInput{Name: aws.String("x"), Protocol: types.ProtocolEnumHttp, Port: aws.Int32(80)})), "ValidationError"},
 		"group missing":  {must2(e.elb.DescribeTargetGroups(ctx, &elb.DescribeTargetGroupsInput{Names: []string{"gone"}})), "TargetGroupNotFound"},
 		"register bad":   {must2(e.elb.RegisterTargets(ctx, &elb.RegisterTargetsInput{TargetGroupArn: tg.TargetGroupArn, Targets: []types.TargetDescription{{Id: aws.String("i-123")}}})), "ValidationError"},
+		"register hex ":  {must2(e.elb.RegisterTargets(ctx, &elb.RegisterTargetsInput{TargetGroupArn: tg.TargetGroupArn, Targets: []types.TargetDescription{{Id: aws.String("i-zzzzzzzz")}}})), "ValidationError"},
 		"register none":  {must2(e.elb.RegisterTargets(ctx, &elb.RegisterTargetsInput{TargetGroupArn: &missing, Targets: []types.TargetDescription{{Id: aws.String("10.0.0.1")}}})), "TargetGroupNotFound"},
 		"health missing": {must2(e.elb.DescribeTargetHealth(ctx, &elb.DescribeTargetHealthInput{TargetGroupArn: &missing})), "TargetGroupNotFound"},
 		"ssl missing":    {must2(e.elb.DescribeSSLPolicies(ctx, &elb.DescribeSSLPoliciesInput{Names: []string{"Mine"}})), "SSLPolicyNotFound"},
@@ -633,12 +634,12 @@ func TestHealthChecks(t *testing.T) {
 	inst := e.group(t, "inst", &elb.CreateTargetGroupInput{Protocol: types.ProtocolEnumHttp, Port: aws.Int32(8080), VpcId: aws.String("vpc-1"), HealthCheckPath: aws.String("/health")})
 	must(e.elb.CreateRule(ctx, &elb.CreateRuleInput{ListenerArn: must(e.elb.DescribeListeners(ctx, &elb.DescribeListenersInput{LoadBalancerArn: lb.LoadBalancerArn})).Listeners[0].ListenerArn,
 		Priority: aws.Int32(1), Conditions: []types.RuleCondition{{Field: aws.String("path-pattern"), Values: []string{"/i"}}}, Actions: forward(inst.TargetGroupArn)}))
-	must(e.elb.RegisterTargets(ctx, &elb.RegisterTargetsInput{TargetGroupArn: inst.TargetGroupArn, Targets: []types.TargetDescription{{Id: aws.String("i-0abc")}}}))
+	must(e.elb.RegisterTargets(ctx, &elb.RegisterTargetsInput{TargetGroupArn: inst.TargetGroupArn, Targets: []types.TargetDescription{{Id: aws.String("i-0abcdef1234567890")}}}))
 	e.svc.Tick(now.Add(10 * time.Second))
 	if th := must(e.elb.DescribeTargetHealth(ctx, &elb.DescribeTargetHealthInput{TargetGroupArn: inst.TargetGroupArn})).TargetHealthDescriptions; th[0].TargetHealth.State != types.TargetHealthStateEnumUnavailable {
 		t.Fatalf("instance without endpoint %+v", th[0].TargetHealth)
 	}
-	e.hub.SetEndpoint("instance:i-0abc:8080", ok.Listener.Addr().String())
+	e.hub.SetEndpoint("instance:i-0abcdef1234567890:8080", ok.Listener.Addr().String())
 	e.svc.Tick(now.Add(time.Minute)) // the next check, 30s on
 	if th := must(e.elb.DescribeTargetHealth(ctx, &elb.DescribeTargetHealthInput{TargetGroupArn: inst.TargetGroupArn})).TargetHealthDescriptions; th[0].TargetHealth.State != types.TargetHealthStateEnumHealthy {
 		t.Fatalf("instance with endpoint %+v", th[0].TargetHealth)

@@ -1,6 +1,7 @@
 package appsync_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -60,6 +61,16 @@ func TestEventAPILifecycle(t *testing.T) {
 	must(e.as.DeleteApi(ctx, &appsync.DeleteApiInput{ApiId: &id}))
 	if _, err := e.as.GetChannelNamespace(ctx, &appsync.GetChannelNamespaceInput{ApiId: &id, Name: aws.String("chat")}); err == nil {
 		t.Fatal("namespace outlived its API")
+	}
+}
+
+// A tag key that starts with aws: is refused when the API is created, as TagResource refuses it.
+func TestCreateGraphqlApiRefusesAWSTagKey(t *testing.T) {
+	e := setup(t)
+	_, err := e.as.CreateGraphqlApi(ctx, &appsync.CreateGraphqlApiInput{Name: aws.String("t"), AuthenticationType: types.AuthenticationTypeApiKey, Tags: map[string]string{"AWS:x": "y"}})
+	var bad *types.BadRequestException
+	if !errors.As(err, &bad) {
+		t.Fatalf("got %v, want BadRequestException", err)
 	}
 }
 

@@ -216,7 +216,10 @@ func init() {
 				rows = append(rows, bkJobOut(r))
 			}
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"BackupJobs": page, "NextToken": next}, nil
 	})
 
@@ -242,7 +245,10 @@ func init() {
 				rows = append(rows, bkJobOut(r))
 			}
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"RecoveryPoints": page, "NextToken": next}, nil
 	})
 	Override("backup", "ListRecoveryPointsByResource", func(c *Call) (map[string]any, error) {
@@ -252,7 +258,10 @@ func init() {
 				rows = append(rows, bkJobOut(r))
 			}
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"RecoveryPoints": page, "NextToken": next}, nil
 	})
 	Override("backup", "ListIndexedRecoveryPoints", func(c *Call) (map[string]any, error) {
@@ -375,7 +384,10 @@ func init() {
 				rows = append(rows, bkJobOut(r))
 			}
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"CopyJobs": page, "NextToken": next}, nil
 	})
 
@@ -458,7 +470,10 @@ func init() {
 				rows = append(rows, bkJobOut(r))
 			}
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"RestoreJobs": page, "NextToken": next}, nil
 	})
 
@@ -498,7 +513,10 @@ func init() {
 				rows = append(rows, map[string]any{"Region": c.Region, "AccountId": c.Account, "State": key[0], "ResourceType": key[1], "Count": float64(count[key]),
 					"StartTime": bkStamp(start), "EndTime": bkStamp(end)})
 			}
-			page, next := bkPage(c, rows)
+			page, next, err := bkPage(c, rows)
+			if err != nil {
+				return nil, err
+			}
 			return map[string]any{"AggregationPeriod": period, k.list: page, "NextToken": next}, nil
 		})
 	}
@@ -558,19 +576,22 @@ func bkProtected(c *Call, vault string) (map[string]any, error) {
 	for _, p := range bkProtectedRows(c, vault) {
 		rows = append(rows, p)
 	}
-	page, next := bkPage(c, rows)
+	page, next, err := bkPage(c, rows)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{"Results": page, "NextToken": next}, nil
 }
 
 // bkPage pages a list by the call's MaxResults and NextToken.
-func bkPage(c *Call, rows []any) ([]any, any) {
+func bkPage(c *Call, rows []any) ([]any, any, error) {
 	if n, ok := c.In["MaxResults"].(float64); ok && (n < 1 || n > 1000) {
-		return rows, nil
+		return rows, nil, nil
 	}
 	if rows == nil {
 		rows = []any{}
 	}
-	return costPageOf(rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+	return costPageOf(c, rows, c.In["NextToken"], c.In["MaxResults"], 1000)
 }
 
 // bkJobMatch applies the list calls' filters: each input member in members must equal the stored member, and

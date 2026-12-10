@@ -12,6 +12,10 @@ import (
 
 // nameMatch reads a log group name pattern the way AWS lists them: alternatives split by |, each one a
 // "contains" match, or a "starts with" match after a ^; * stands for any text.
+// listPatternRe is the pattern ListLogGroups takes: up to five names of 3 to 24 characters joined by "|", or one of up to 512.
+// An empty pattern means none.
+var listPatternRe = regexp.MustCompile(`^(?:|\^?[.\-_/#A-Za-z0-9]{3,512}|\^?[.\-_/#A-Za-z0-9]{3,24}(?:\|\^?[.\-_/#A-Za-z0-9]{3,24}){0,4})$`)
+
 func nameMatch(pattern string) func(string) bool {
 	if pattern == "" {
 		return func(string) bool { return true }
@@ -47,6 +51,9 @@ func (s *Service) listLogGroups(c *core.Ctx, in *struct {
 	AccountIdentifiers []string
 	Limit              int
 }) (any, error) {
+	if !listPatternRe.MatchString(in.LogGroupNamePattern) {
+		return nil, invalidParam(`1 validation error detected: Value at 'logGroupNamePattern' failed to satisfy constraint: Member must satisfy regular expression pattern: (\^?[\.\-_\/#A-Za-z0-9]{3,512})|(\^?[\.\-_\/#A-Za-z0-9]{3,24})(\|\^?[\.\-_\/#A-Za-z0-9]{3,24}){0,4}`)
+	}
 	match := nameMatch(in.LogGroupNamePattern)
 	s.mu.Lock()
 	defer s.mu.Unlock()
