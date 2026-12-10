@@ -37,6 +37,7 @@ type filterReq struct {
 	LegacyName, NewName string // the member names AWS shows in messages
 	BadValue            string // error code for a value outside a key's allowed set
 	Dot                 string // AWS ends the "both filters" message with a period in one operation only
+	Inventory           bool   // the operation also takes AWS:... inventory filters
 }
 
 var infoValues = map[string][]string{"PlatformTypes": {"Windows", "Linux", "MacOS"}, "PingStatus": {"Online", "ConnectionLost", "Inactive"},
@@ -84,18 +85,31 @@ func (s *Service) checkInfoFilters(c *core.Ctx, r filterReq) ([]infoFilter, erro
 		}
 		fs = append(fs, infoFilter{f.Key, f.ValueSet})
 	}
+	// Tag filters (and inventory filters, where taken) may be stacked, up to 5, but not mixed with other filters.
+	tagLike := func(k string) bool {
+		return strings.HasPrefix(k, "tag:") || k == "tag-key" || r.Inventory && strings.HasPrefix(k, "AWS:")
+	}
+	tags := 0
+	for _, f := range fs {
+		if tagLike(f.Key) {
+			tags++
+		}
+	}
+	if tags > 5 {
+		return nil, validation("The number of tag keys was %d. Max: 5.", tags)
+	}
+	if tags > 0 && tags < len(fs) {
+		return nil, validation("Cannot mix tag or inventory filter with any other filter.")
+	}
 	seen := map[string]bool{}
 	for _, f := range fs {
-		if len(fs) > 1 && (strings.HasPrefix(f.Key, "tag:") || strings.HasPrefix(f.Key, "AWS:")) {
-			return nil, validation("Cannot mix tag or inventory filter with any other filter.")
-		}
 		if seen[f.Key] {
 			return nil, validation("Cannot specify duplicate filter %s", f.Key)
 		}
 		seen[f.Key] = true
 	}
 	for _, f := range fs {
-		if !slices.Contains(infoKeys, f.Key) && !strings.HasPrefix(f.Key, "tag:") && !strings.HasPrefix(f.Key, "AWS:") {
+		if !slices.Contains(infoKeys, f.Key) && !tagLike(f.Key) {
 			return nil, validation("%s filter Key is invalid.", f.Key)
 		}
 		if f.Key == "AgentVersion" && len(f.Values) > 1 {
@@ -240,7 +254,7 @@ func (s *Service) describeInstanceProperties(c *core.Ctx, in *struct {
 		}
 	}
 	if _, err := s.checkInfoFilters(c, filterReq{Legacy: in.InstancePropertyFilterList, New: in.FiltersWithOperator, MaxResults: in.MaxResults, MaxMax: 1000,
-		NextToken: in.NextToken, LegacyName: "instancePropertyFilterList", NewName: "filtersWithOperator", BadValue: "InvalidInstancePropertyFilterValue"}); err != nil {
+		NextToken: in.NextToken, LegacyName: "instancePropertyFilterList", NewName: "filtersWithOperator", BadValue: "InvalidInstancePropertyFilterValue", Inventory: true}); err != nil {
 		return nil, err
 	}
 	return map[string]any{"InstanceProperties": []any{}}, nil

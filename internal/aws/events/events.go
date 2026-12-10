@@ -6,6 +6,7 @@
 package events
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -72,7 +73,8 @@ type Rule struct {
 	RoleArn            string            `json:"roleArn,omitempty"`
 	Tags               map[string]string `json:"tags,omitempty"`
 	Targets            []*Target         `json:"targets"`
-	Next               time.Time         `json:"next,omitzero"` // next scheduled run
+	ManagedBy          string            `json:"managedBy,omitempty"` // set on the rule an archive owns
+	Next               time.Time         `json:"next,omitzero"`       // next scheduled run
 	pat                *pattern.Pattern
 }
 
@@ -241,8 +243,13 @@ func invalid(format string, a ...any) error {
 	return core.Errorf(400, "ValidationException", format, a...)
 }
 
-func compilePattern(src string) (*pattern.Pattern, error) {
-	if err := pattern.Check(src); err != nil {
+func compilePattern(src string) (*pattern.Pattern, error) { return compileWith(src, pattern.Check) }
+
+// compileRule is compilePattern as PutRule words it.
+func compileRule(src string) (*pattern.Pattern, error) { return compileWith(src, pattern.CheckRule) }
+
+func compileWith(src string, check func(string) error) (*pattern.Pattern, error) {
+	if err := check(src); err != nil {
 		return nil, core.Errorf(400, "InvalidEventPatternException", "Event pattern is not valid. Reason: %v", err)
 	}
 	p, err := pattern.Compile(src)
@@ -276,10 +283,10 @@ type deadLetter struct{ Arn string }
 type busOut struct {
 	Name             string
 	Arn              string
-	Description      string `json:",omitempty"`
-	Policy           string `json:",omitempty"`
-	CreationTime     float64
-	LastModifiedTime float64
+	Description      string      `json:",omitempty"`
+	Policy           string      `json:",omitempty"`
+	CreationTime     float64     `json:",omitempty"`
+	LastModifiedTime float64     `json:",omitempty"`
 	KmsKeyIdentifier string      `json:",omitempty"`
 	LogConfig        *logConfig  `json:",omitempty"`
 	DeadLetterConfig *deadLetter `json:",omitempty"`
@@ -308,6 +315,8 @@ type busSettings struct {
 	DeadLetterConfig              *deadLetter
 }
 
+var kmsIDRe = regexp.MustCompile(`^[a-zA-Z0-9_\-/:]*$`)
+
 func (in *busSettings) check() error {
 	if lc := in.LogConfig; lc != nil {
 		switch {
@@ -317,12 +326,19 @@ func (in *busSettings) check() error {
 			return invalid("Parameter Level is not valid.")
 		}
 	}
+	if k := in.KmsKeyIdentifier; k != "" && !kmsIDRe.MatchString(k) {
+		return invalid("1 validation error detected: Value '%s' at 'kmsKeyIdentifier' failed to satisfy constraint: Member must satisfy regular expression pattern: ^[a-zA-Z0-9_\\-/:]*$", k)
+	}
 	if d := in.DeadLetterConfig; d != nil {
 		if len(d.Arn) > 1600 {
 			return invalid("1 validation error detected: Value '%s' at 'deadLetterConfig.arn' failed to satisfy constraint: Member must have length less than or equal to 1600", d.Arn)
 		}
-		if _, _, _, _, ok := core.ParseARN(d.Arn); !ok {
+		svc, _, _, _, ok := core.ParseARN(d.Arn)
+		if !ok {
 			return badARN(d.Arn)
+		}
+		if svc != "sqs" {
+			return invalid("%s is not supported as a dead letter resource.", svc)
 		}
 	}
 	return nil
@@ -407,6 +423,9 @@ func (s *Service) createEventBus(c *core.Ctx, in *struct {
 	if err := in.check(); err != nil {
 		return nil, err
 	}
+	if err := checkTags(nil, in.Tags); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.bus(c.Account, c.Region, in.Name) != nil {
@@ -458,6 +477,9 @@ func (s *Service) deleteEventBus(c *core.Ctx, in *struct{ Name string }) (any, e
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if b := s.st.Buses[key(c.Account, c.Region, in.Name)]; b != nil && len(b.Rules) > 0 {
+		return nil, invalid("EventBus can't be deleted since it has rules.")
+	}
 	delete(s.st.Buses, key(c.Account, c.Region, in.Name))
 	return nil, nil
 }
@@ -498,7 +520,11 @@ func (s *Service) listEventBuses(c *core.Ctx, in *listInput) (any, error) {
 	var out []busOut
 	for _, b := range s.st.Buses {
 		if b.Account == c.Account && b.Region == c.Region && strings.HasPrefix(b.Name, in.NamePrefix) {
-			out = append(out, b.out())
+			o := b.out()
+			if b.Name == "default" { // the default bus was never created, so ListEventBuses gives it no times
+				o.CreationTime, o.LastModifiedTime = 0, 0
+			}
+			out = append(out, o)
 		}
 	}
 	items, next, err := page(out, func(b busOut) string { return b.Name }, in.NextToken, in.Limit)
@@ -515,6 +541,7 @@ type ruleOut struct {
 	CreatedBy                                 string  `json:",omitempty"` // ListRules leaves it out
 	EventPattern, ScheduleExpression, RoleArn string  `json:",omitempty"`
 	Description                               *string `json:",omitempty"`
+	ManagedBy                                 string  `json:",omitempty"`
 }
 
 func (b *Bus) ruleOut(r *Rule) ruleOut {
@@ -523,7 +550,7 @@ func (b *Bus) ruleOut(r *Rule) ruleOut {
 		desc = &r.Description
 	}
 	return ruleOut{Description: desc, Name: r.Name, Arn: b.ruleARN(r.Name), EventBusName: b.Name, State: r.State, CreatedBy: b.Account,
-		EventPattern: r.EventPattern, ScheduleExpression: r.ScheduleExpression, RoleArn: r.RoleArn}
+		EventPattern: r.EventPattern, ScheduleExpression: r.ScheduleExpression, RoleArn: r.RoleArn, ManagedBy: r.ManagedBy}
 }
 
 func (s *Service) putRule(c *core.Ctx, in *struct {
@@ -532,25 +559,16 @@ func (s *Service) putRule(c *core.Ctx, in *struct {
 	Tags                                                                 []tag
 }) (any, error) {
 	state := cmp.Or(in.State, "ENABLED")
-	switch {
-	case !nameRe.MatchString(in.Name):
+	if !nameRe.MatchString(in.Name) {
 		return nil, invalid("Rule name %s is not valid.", in.Name)
-	case in.EventPattern == "" && in.ScheduleExpression == "":
-		return nil, invalid("Parameter(s) EventPattern or ScheduleExpression must be specified.")
-	case state != "ENABLED" && state != "DISABLED" && state != "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS":
-		return nil, invalid("State %s is not valid.", state)
 	}
+	// A bad pattern is refused before the bus is looked up; the other checks come after it.
 	if len(in.EventPattern) > 2048 {
 		return nil, core.Errorf(400, "InvalidEventPatternException", "Parameter EventPattern for rule %s exceeds limit of 2048.", in.Name)
 	}
 	if in.EventPattern != "" {
-		if _, err := compilePattern(in.EventPattern); err != nil {
+		if _, err := compileRule(in.EventPattern); err != nil {
 			return nil, err
-		}
-	}
-	if in.ScheduleExpression != "" {
-		if _, err := ParseSchedule(in.ScheduleExpression); err != nil || strings.HasPrefix(in.ScheduleExpression, "at(") {
-			return nil, invalid("Parameter ScheduleExpression is not valid.")
 		}
 	}
 	s.mu.Lock()
@@ -559,25 +577,59 @@ func (s *Service) putRule(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
+	switch {
+	case in.EventPattern == "" && in.ScheduleExpression == "":
+		return nil, invalid("Parameter(s) EventPattern or ScheduleExpression must be specified.")
+	case state != "ENABLED" && state != "DISABLED" && state != "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS":
+		return nil, invalid("State %s is not valid.", state)
+	}
+	if in.ScheduleExpression != "" {
+		if _, err := ParseSchedule(in.ScheduleExpression); err != nil || strings.HasPrefix(in.ScheduleExpression, "at(") {
+			return nil, invalid("Parameter ScheduleExpression is not valid.")
+		}
+	}
 	if in.ScheduleExpression != "" && b.Name != "default" {
 		return nil, invalid("ScheduleExpression is supported only on the default event bus.")
 	}
 	r := b.Rules[in.Name]
+	if err := r.managedErr(false); err != nil {
+		return nil, err
+	}
 	if r == nil {
+		if err := checkTags(nil, in.Tags); err != nil {
+			return nil, err
+		}
 		r = &Rule{Name: in.Name}
 		b.Rules[in.Name] = r
+		r.Tags = addTags(nil, in.Tags)
 	}
-	// Updating replaces the rule's settings, as in AWS; targets and tags stay.
+	// Updating replaces the rule's settings, as in AWS; targets stay, and tags in the request are ignored.
 	r.Description, r.DescribeEmpty = "", in.Description != nil && *in.Description == ""
 	if in.Description != nil {
 		r.Description = *in.Description
 	}
 	r.EventPattern, r.ScheduleExpression, r.State, r.RoleArn = in.EventPattern, in.ScheduleExpression, state, in.RoleArn
-	r.Next, r.pat, r.Tags = nextRun(in.ScheduleExpression, time.Now()), nil, addTags(r.Tags, in.Tags)
+	r.Next, r.pat = nextRun(in.ScheduleExpression, time.Now()), nil
 	return map[string]string{"RuleArn": b.ruleARN(in.Name)}, nil
 }
 
-type ruleRef struct{ Name, EventBusName string }
+type ruleRef struct {
+	Name, EventBusName string
+	Force              bool
+}
+
+// managedErr is what AWS answers to a write on a rule a service owns (an archive's); nil if r is not one.
+// forceable adds the hint DeleteRule and RemoveTargets give.
+func (r *Rule) managedErr(forceable bool) error {
+	if r == nil || r.ManagedBy == "" {
+		return nil
+	}
+	msg := r.Name + " is a managed rule."
+	if forceable {
+		msg += " Set 'force' parameter to true to override."
+	}
+	return core.Errorf(400, "ManagedRuleException", "%s", msg)
+}
 
 func (s *Service) describeRule(c *core.Ctx, in *ruleRef) (any, error) {
 	s.mu.Lock()
@@ -622,7 +674,10 @@ func (s *Service) deleteRule(c *core.Ctx, in *ruleRef) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r := b.Rules[in.Name]; r != nil && len(r.Targets) > 0 {
+	if err := b.Rules[in.Name].managedErr(!in.Force); err != nil {
+		return nil, err
+	}
+	if r := b.Rules[in.Name]; r != nil && len(r.Targets) > 0 && r.ManagedBy == "" {
 		return nil, invalid("Rule can't be deleted since it has targets.")
 	}
 	delete(b.Rules, in.Name)
@@ -635,6 +690,9 @@ func (s *Service) setState(state string) func(*core.Ctx, *ruleRef) (any, error) 
 		defer s.mu.Unlock()
 		_, r, err := s.findRule(c, in.EventBusName, in.Name)
 		if err != nil {
+			return nil, err
+		}
+		if err := r.managedErr(false); err != nil {
 			return nil, err
 		}
 		if r.State != state { // a re-enabled schedule restarts from now
@@ -671,8 +729,59 @@ func (t *Target) check() error {
 		return invalid("Only one of Input, InputPath, or InputTransformer must be provided for target %s.", t.Id)
 	}
 	for _, p := range paths {
-		if !strings.HasPrefix(p, "$") {
-			return invalid("JSONPath %s of target %s is not valid.", p, t.Id)
+		if !jsonPathRe.MatchString(p) {
+			return invalid("InputPath for target %s is invalid.", t.Id)
+		}
+	}
+	if k := t.KinesisParameters; k != nil && k.PartitionKeyPath != "" && !partitionPathRe.MatchString(k.PartitionKeyPath) {
+		return invalid("PartitionKeyPath for target %s is invalid.", t.Id)
+	}
+	if t.InputTransformer != nil {
+		return t.InputTransformer.check(t.Id)
+	}
+	return nil
+}
+
+var (
+	// jsonPathRe is the paths EventBridge reads: members by dot, and array elements by [n] or all by [*].
+	jsonPathRe      = regexp.MustCompile(`^\$(\.[A-Za-z0-9_\-]+|\[([0-9]+|\*)\])*$`)
+	partitionPathRe = regexp.MustCompile(`^\$(\.[A-Za-z0-9_\-]+)*$`)
+	placeholderRe   = regexp.MustCompile(`<[A-Za-z0-9_.\-]+>`)
+)
+
+// check parses the template the way AWS does, with every placeholder read as null, and says where it fails.
+func (it *InputTransformer) check(id string) error {
+	parsed := placeholderRe.ReplaceAllString(it.InputTemplate, "null")
+	var v any
+	err := json.Unmarshal([]byte(parsed), &v)
+	if err != nil && strings.Contains(parsed, "\n") {
+		err = linesParse(parsed) // AWS reads each line of a template as its own JSON value
+	}
+	if err == nil {
+		for _, ph := range placeholderRe.FindAllString(it.InputTemplate, -1) {
+			name := ph[1 : len(ph)-1]
+			if _, declared := it.InputPathsMap[name]; !declared && !strings.HasPrefix(name, "aws.events.") {
+				return invalid("InputTemplate for target %s contains invalid placeholder %s.", id, name)
+			}
+		}
+		return nil
+	}
+	col := 1
+	var se *json.SyntaxError
+	if errors.As(err, &se) && se.Offset > 0 {
+		col = int(se.Offset)
+	}
+	return invalid("Invalid InputTemplate for target %s : [Source: (String)\"%s\"; line: 1, column: %d].", id, parsed, col)
+}
+
+// linesParse is nil when every non-blank line of s is a JSON value.
+func linesParse(s string) error {
+	for _, l := range strings.Split(s, "\n") {
+		var v any
+		if strings.TrimSpace(l) != "" {
+			if err := json.Unmarshal([]byte(l), &v); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -684,13 +793,16 @@ func (s *Service) putTargets(c *core.Ctx, in *struct {
 	Rule, EventBusName string
 	Targets            []*Target
 }) (any, error) {
-	if err := validTargets(c.Account, in.Targets); err != nil {
+	if err := validTargets(c.Account, in.Rule, in.Targets); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, r, err := s.findRule(c, in.EventBusName, in.Rule)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.managedErr(false); err != nil {
 		return nil, err
 	}
 	n := len(r.Targets)
@@ -716,6 +828,7 @@ func (s *Service) putTargets(c *core.Ctx, in *struct {
 func (s *Service) removeTargets(c *core.Ctx, in *struct {
 	Rule, EventBusName string
 	Ids                []string
+	Force              bool
 }) (any, error) {
 	if len(in.Ids) > maxBatch {
 		return nil, invalid("At most %d targets allowed for each request.", maxBatch)
@@ -724,6 +837,9 @@ func (s *Service) removeTargets(c *core.Ctx, in *struct {
 	defer s.mu.Unlock()
 	_, r, err := s.findRule(c, in.EventBusName, in.Rule)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.managedErr(!in.Force); err != nil {
 		return nil, err
 	}
 	r.Targets = slices.DeleteFunc(r.Targets, func(t *Target) bool { return slices.Contains(in.Ids, t.Id) })
@@ -796,6 +912,61 @@ type entry struct {
 	Source, DetailType, Detail, EventBusName string
 	Resources                                []string
 	Time                                     *float64
+	TraceHeader                              *string
+}
+
+// shape refuses an entry whose members are out of bounds, the way the request model does (i counts from 0).
+func (e *entry) shape(i int) error {
+	bad := func(member, v, bound string) error {
+		return invalid("1 validation error detected: Value '%s' at 'entries.%d.member.%s' failed to satisfy constraint: Member must have length %s", v, i+1, member, bound)
+	}
+	switch {
+	case len(e.EventBusName) > 1600:
+		return bad("eventBusName", e.EventBusName, "less than or equal to 1600")
+	case e.TraceHeader != nil && len(*e.TraceHeader) > 500:
+		return bad("traceHeader", *e.TraceHeader, "less than or equal to 500")
+	case e.TraceHeader != nil && *e.TraceHeader == "":
+		return bad("traceHeader", "", "greater than or equal to 1")
+	}
+	return nil
+}
+
+// dump is the entry as AWS prints it when it quotes a refused request (a Java object's text).
+func (e *entry) dump() string {
+	null := func(s string) string {
+		if s == "" {
+			return "null"
+		}
+		return s
+	}
+	res := "null"
+	if e.Resources != nil {
+		res = "[" + strings.Join(e.Resources, ", ") + "]"
+	}
+	return fmt.Sprintf("PutEventsRequestEntry(time=null, source=%s, resources=%s, detailType=%s, eventGroupId=null, detail=%s, eventBusName=%s, traceHeader=null, kmsKeyIdentifier=null, internalMetadata=null)",
+		null(e.Source), res, null(e.DetailType), null(e.Detail), null(e.EventBusName))
+}
+
+// maxDetailDepth is how deep Detail may nest: a document of 1000 nested objects is refused.
+const maxDetailDepth = 1000
+
+func jsonDepth(s string) int {
+	depth, deepest, inStr := 0, 0, false
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case inStr && c == '\\':
+			i++
+		case c == '"':
+			inStr = !inStr
+		case inStr:
+		case c == '{' || c == '[':
+			depth++
+			deepest = max(deepest, depth)
+		case c == '}' || c == ']':
+			depth--
+		}
+	}
+	return deepest
 }
 
 // newEvent validates a PutEvents entry and builds its envelope.
@@ -814,6 +985,9 @@ func newEvent(account, region string, e *entry) (*event, error) {
 	}
 	var obj map[string]json.RawMessage
 	if json.Unmarshal([]byte(e.Detail), &obj) != nil || obj == nil {
+		return nil, core.Errorf(400, "MalformedDetail", "Detail is malformed.")
+	}
+	if jsonDepth(e.Detail) >= maxDetailDepth {
 		return nil, core.Errorf(400, "MalformedDetail", "Detail is malformed.")
 	}
 	t := time.Now()
@@ -858,10 +1032,22 @@ func (s *Service) putEvents(c *core.Ctx, in *struct {
 	Entries    []entry
 	EndpointId string
 }) (any, error) {
-	if len(in.Entries) == 0 || len(in.Entries) > 10 {
-		return nil, invalid("Entries must contain between 1 and 10 items.")
+	if len(in.Entries) == 0 {
+		return nil, invalid("1 validation error detected: Value '[]' at 'entries' failed to satisfy constraint: Member must have length greater than or equal to 1")
+	}
+	if len(in.Entries) > 10 {
+		dumps := make([]string, len(in.Entries))
+		for i := range in.Entries {
+			dumps[i] = in.Entries[i].dump()
+		}
+		return nil, invalid("1 validation error detected: Value '[%s]' at 'entries' failed to satisfy constraint: Member must have length less than or equal to 10", strings.Join(dumps, ", "))
 	}
 	size := 0
+	for i := range in.Entries {
+		if err := in.Entries[i].shape(i); err != nil {
+			return nil, err
+		}
+	}
 	for _, e := range in.Entries {
 		size += len(e.Source) + len(e.DetailType) + len(e.Detail)
 		if e.Time != nil {
@@ -926,6 +1112,16 @@ func (s *Service) testEventPattern(c *core.Ctx, in *struct{ Event, EventPattern 
 	if err != nil {
 		return nil, invalid("Parameter Event is not valid.")
 	}
+	for _, f := range []string{"id", "detail-type", "source", "account", "time", "region"} {
+		if _, ok := ev[f]; !ok {
+			return nil, invalid("Parameter Event is not valid.")
+		}
+	}
+	if ts, ok := ev["time"].(string); !ok {
+		return nil, invalid("Parameter Event is not valid.")
+	} else if _, err := time.Parse(time.RFC3339, ts); err != nil {
+		return nil, invalid("Parameter Event is not valid. Reason: Invalid time.")
+	}
 	return map[string]bool{"Result": p.Match(ev)}, nil
 }
 
@@ -963,7 +1159,7 @@ func (s *Service) route(b *Bus, ev *event, only []string) []delivery {
 	var ds []delivery
 	for _, name := range core.SortedKeys(b.Rules) {
 		r, arn := b.Rules[name], b.ruleARN(name)
-		if r.State != "DISABLED" && r.EventPattern != "" && (len(only) == 0 || slices.Contains(only, arn)) && match(&r.pat, r.EventPattern, m) {
+		if r.State != "DISABLED" && r.ManagedBy == "" && r.EventPattern != "" && (len(only) == 0 || slices.Contains(only, arn)) && match(&r.pat, r.EventPattern, m) {
 			ds = append(ds, r.deliveries(arn, ev, raw)...)
 		}
 	}
@@ -999,9 +1195,18 @@ func (r *Rule) deliveries(ruleARN string, ev *event, raw string) []delivery {
 		switch {
 		case t.SqsParameters != nil:
 			d.group = t.SqsParameters.MessageGroupId
+			if strings.HasPrefix(d.group, "$") { // a path names a field of the event
+				if v, ok := JSONPath(raw, d.group); ok {
+					d.group = Text(v)
+				}
+			}
 		case t.KinesisParameters != nil: // core.Message has no partition key; GroupID carries it
-			v, _ := JSONPath(raw, t.KinesisParameters.PartitionKeyPath)
-			d.group = Text(v)
+			// the key is the path's JSON text; a field that is not there gives an empty object
+			if v, ok := JSONPath(raw, t.KinesisParameters.PartitionKeyPath); ok {
+				d.group = string(v)
+			} else {
+				d.group = "{}"
+			}
 		case strings.Contains(t.Arn, ":kinesis:"):
 			d.group = ev.ID // AWS partitions by event id by default
 		}
@@ -1148,14 +1353,54 @@ func Render(tpl string, lookup func(name string) (json.RawMessage, bool)) string
 
 func fill(v json.RawMessage, inString bool) string {
 	switch {
-	case inString && len(v) > 1 && v[0] == '"':
-		return string(v[1 : len(v)-1])
 	case v == nil && inString:
 		return ""
 	case v == nil:
-		return "null"
+		return `""` // a path that finds nothing renders as an empty string
+	case inString && len(v) > 1 && v[0] == '"':
+		return string(v[1 : len(v)-1])
+	case inString && len(v) > 0 && (v[0] == '[' || v[0] == '{'):
+		var x any
+		d := json.NewDecoder(bytes.NewReader(v))
+		d.UseNumber()
+		if d.Decode(&x) == nil {
+			var b strings.Builder
+			plain(&b, x)
+			return b.String()
+		}
 	}
 	return string(v)
+}
+
+// plain writes a JSON value inside a text template: compact, with strings and keys unquoted.
+func plain(b *strings.Builder, x any) {
+	switch x := x.(type) {
+	case []any:
+		b.WriteByte('[')
+		for i, e := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			plain(b, e)
+		}
+		b.WriteByte(']')
+	case map[string]any:
+		b.WriteByte('{')
+		for i, k := range core.SortedKeys(x) {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(k + ":")
+			plain(b, x[k])
+		}
+		b.WriteByte('}')
+	case string:
+		b.WriteString(x)
+	case nil:
+		b.WriteString("null")
+	default:
+		fmt.Fprint(b, x)
+	}
 }
 
 // JSONPath returns the raw JSON at path, in the subset AWS users write:
@@ -1181,6 +1426,20 @@ func JSONPath(doc, path string) (json.RawMessage, bool) {
 			}
 			sel := p[1:n]
 			p = p[n+1:]
+			if sel == "*" { // the rest of the path, read from every element
+				var arr []json.RawMessage
+				if json.Unmarshal(cur, &arr) != nil {
+					return nil, false
+				}
+				out := []json.RawMessage{}
+				for _, e := range arr {
+					if v, ok := JSONPath(string(e), "$"+p); ok {
+						out = append(out, v)
+					}
+				}
+				b, _ := json.Marshal(out)
+				return b, true
+			}
 			if i, err := strconv.Atoi(sel); err == nil {
 				idx = i
 			} else {
@@ -1191,8 +1450,11 @@ func JSONPath(doc, path string) (json.RawMessage, bool) {
 		}
 		if idx >= 0 {
 			var arr []json.RawMessage
-			if json.Unmarshal(cur, &arr) != nil || idx >= len(arr) {
+			if json.Unmarshal(cur, &arr) != nil {
 				return nil, false
+			}
+			if idx >= len(arr) {
+				return json.RawMessage(`""`), true // an index past the end reads as an empty string
 			}
 			cur = arr[idx]
 			continue
@@ -1287,6 +1549,23 @@ func (s *Service) tags(arn string) (*map[string]string, error) {
 	return nil, notFound("Resource %s does not exist.", arn)
 }
 
+// managedTagErr refuses tag writes on a managed rule; lock held, and the ARN has already resolved.
+func (s *Service) managedTagErr(arn string) error {
+	_, region, account, res, _ := core.ParseARN(arn)
+	name, ok := strings.CutPrefix(res, "rule/")
+	if !ok {
+		return nil
+	}
+	bus, rule := "default", name
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		bus, rule = name[:i], name[i+1:]
+	}
+	if b := s.bus(account, region, bus); b != nil && b.Rules[rule] != nil && b.Rules[rule].ManagedBy != "" {
+		return core.Errorf(400, "ManagedRuleException", "Tag related operations on the managed rule %s is not allowed.", rule)
+	}
+	return nil
+}
+
 func (s *Service) tagResource(c *core.Ctx, in *struct {
 	ResourceARN string
 	Tags        []tag
@@ -1295,6 +1574,12 @@ func (s *Service) tagResource(c *core.Ctx, in *struct {
 	defer s.mu.Unlock()
 	m, err := s.tags(in.ResourceARN)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.managedTagErr(in.ResourceARN); err != nil {
+		return nil, err
+	}
+	if err := checkTags(*m, in.Tags); err != nil {
 		return nil, err
 	}
 	*m = addTags(*m, in.Tags)
@@ -1310,6 +1595,14 @@ func (s *Service) untagResource(c *core.Ctx, in *struct {
 	m, err := s.tags(in.ResourceARN)
 	if err != nil {
 		return nil, err
+	}
+	if err := s.managedTagErr(in.ResourceARN); err != nil {
+		return nil, err
+	}
+	for _, k := range in.TagKeys {
+		if strings.HasPrefix(strings.ToLower(k), "aws:") {
+			return nil, invalid("Add/Remove system tags is not allowed.")
+		}
 	}
 	for _, k := range in.TagKeys {
 		delete(*m, k)
@@ -1329,6 +1622,28 @@ func (s *Service) listTagsForResource(c *core.Ctx, in *struct{ ResourceARN strin
 		out = append(out, tag{k, (*m)[k]})
 	}
 	return map[string]any{"Tags": out}, nil
+}
+
+const maxTags = 50
+
+// checkTags refuses what AWS refuses before it writes any tag: a key that starts with "aws:", and a
+// total over 50 once the tags already there are counted (a key that is already there adds nothing).
+func checkTags(have map[string]string, add []tag) error {
+	n := len(have)
+	seen := map[string]bool{}
+	for _, t := range add {
+		if strings.HasPrefix(strings.ToLower(t.Key), "aws:") {
+			return invalid("Add/Remove system tags is not allowed.")
+		}
+		if _, ok := have[t.Key]; !ok && !seen[t.Key] {
+			n++
+		}
+		seen[t.Key] = true
+	}
+	if n > maxTags {
+		return invalid("The request exceeds the maximum number of tags allowed per resource.")
+	}
+	return nil
 }
 
 func addTags(m map[string]string, tags []tag) map[string]string {
@@ -1363,10 +1678,45 @@ func (b *Bus) policy() policy {
 
 // putPermission sets the bus policy, or adds a statement letting an account
 // (or everyone, "*") call PutEvents on the bus.
+var (
+	principalRe   = regexp.MustCompile(`^(\d{12}|\*)$`)
+	actionRe      = regexp.MustCompile(`^events:[a-zA-Z]+$`)
+	statementIDRe = regexp.MustCompile(`^[a-zA-Z0-9-_]+$`)
+)
+
+// permissionArgs checks the two forms of PutPermission (a whole Policy, or Action, Principal and StatementId)
+// and the pattern of each member.
+func permissionArgs(policy, action, principal, sid string, cond bool) error {
+	if policy != "" {
+		if action != "" || principal != "" || sid != "" || cond {
+			return invalid("Action, Principal, StatementId and Condition could not be combined with Policy parameter.")
+		}
+		return nil
+	}
+	for _, m := range []struct {
+		name, val, pat string
+		re             *regexp.Regexp
+	}{
+		{"principal", principal, `(\d{12}|\*)`, principalRe}, {"action", action, `events:[a-zA-Z]+`, actionRe}, {"statementId", sid, `[a-zA-Z0-9-_]+`, statementIDRe}} {
+		if m.val != "" && !m.re.MatchString(m.val) {
+			return invalid("1 validation error detected: Value '%s' at '%s' failed to satisfy constraint: Member must satisfy regular expression pattern: %s", m.val, m.name, m.pat)
+		}
+	}
+	for _, m := range []struct{ name, val string }{{"Action", action}, {"Principal", principal}, {"StatementId", sid}} {
+		if m.val == "" {
+			return invalid("Parameter(s) %s must be specified.", m.name)
+		}
+	}
+	return nil
+}
+
 func (s *Service) putPermission(c *core.Ctx, in *struct {
 	EventBusName, Action, Principal, StatementId, Policy string
 	Condition                                            *struct{ Type, Key, Value string }
 }) (any, error) {
+	if err := permissionArgs(in.Policy, in.Action, in.Principal, in.StatementId, in.Condition != nil); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, err := s.findBus(c, in.EventBusName)
@@ -1404,6 +1754,12 @@ func (s *Service) removePermission(c *core.Ctx, in *struct {
 	EventBusName, StatementId string
 	RemoveAllPermissions      bool
 }) (any, error) {
+	switch {
+	case in.RemoveAllPermissions && in.StatementId != "":
+		return nil, invalid("StatementId could not be combined with All parameter.")
+	case !in.RemoveAllPermissions && in.StatementId == "":
+		return nil, invalid("Parameter(s) StatementId must be specified.")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, err := s.findBus(c, in.EventBusName)

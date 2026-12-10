@@ -297,7 +297,21 @@ func (s *Service) adminListUserAuthEvents(c *core.Ctx, in *eventInput) (any, err
 	for i := len(u.Events) - 1; i >= 0; i-- { // newest first
 		list = append(list, u.Events[i])
 	}
-	return map[string]any{"AuthEvents": list}, nil
+	// The token is the offset of the next event. One pogi never issued restarts at the newest, like AWS.
+	start := 0
+	if b, err := base64.RawURLEncoding.DecodeString(in.NextToken); err == nil {
+		if n, err := strconv.Atoi(string(b)); err == nil && n > 0 && n <= len(list) {
+			start = n
+		}
+	}
+	list = list[start:]
+	out := map[string]any{}
+	if limit := cmp.Or(in.MaxResults, 60); len(list) > limit {
+		list = list[:limit]
+		out["NextToken"] = base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(start + limit)))
+	}
+	out["AuthEvents"] = list
+	return out, nil
 }
 
 func (s *Service) adminUpdateAuthEventFeedback(c *core.Ctx, in *eventInput) (any, error) {
@@ -572,10 +586,28 @@ func (s *Service) adminDisableProviderForUser(c *core.Ctx, in *linkInput) (any, 
 
 // ---- GetClientToken ----
 
+// checkClientTokenInput applies the model's limits to the secret and scopes. AWS leaves the secret's 24
+// character minimum to the lookup (a short secret is just a wrong one) and does not count the scopes.
+func checkClientTokenInput(secret string, scopes []string) error {
+	if len(secret) > 64 {
+		return invalid("%s", "1 validation error detected: Value at 'secret' failed to satisfy constraint: Member must have length less than or equal to 64")
+	}
+	for _, sc := range scopes {
+		if n := len(sc); n < 1 || n > 256 || strings.ContainsFunc(sc, func(r rune) bool { return r < 0x21 || r > 0x7E || r == '"' || r == '\\' }) {
+			return invalid("%s", "1 validation error detected: Value '["+sc+"]' at 'scopes' failed to satisfy constraint: Member must satisfy constraint: "+
+				`[Member must have length less than or equal to 256, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: [\x21\x23-\x5B\x5D-\x7E]+]`)
+		}
+	}
+	return nil
+}
+
 func (s *Service) getClientToken(c *core.Ctx, in *struct {
 	ClientId, Secret string
 	Scopes           []string
 }) (any, error) {
+	if err := checkClientTokenInput(in.Secret, in.Scopes); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	p, cl, err := s.client(in.ClientId)
 	if err == nil && (cl.ClientSecret == "" || cl.ClientSecret != in.Secret) {
@@ -590,10 +622,14 @@ func (s *Service) getClientToken(c *core.Ctx, in *struct {
 					break
 				}
 			}
-			ok := slices.Contains(cl.AllowedOAuthScopes, sc) && i > 0 && p.Servers[sc[:i]] != nil &&
+			defined := i > 0 && p.Servers[sc[:i]] != nil &&
 				slices.ContainsFunc(p.Servers[sc[:i]].Scopes, func(x Scope) bool { return x.ScopeName == sc[i+1:] })
-			if !ok {
+			if !defined {
 				err = core.Errorf(400, "NotAuthorizedException", "Invalid scopes requested")
+				break
+			}
+			if !slices.Contains(cl.AllowedOAuthScopes, sc) {
+				err = core.Errorf(400, "NotAuthorizedException", "Client is not allowed to request these scopes")
 				break
 			}
 		}
@@ -602,13 +638,13 @@ func (s *Service) getClientToken(c *core.Ctx, in *struct {
 	if err != nil {
 		return nil, err
 	}
-	scope := ""
-	for i, sc := range in.Scopes {
-		scope += map[bool]string{true: " ", false: ""}[i > 0] + sc
+	scopes := slices.Compact(slices.Sorted(slices.Values(in.Scopes)))
+	if len(scopes) == 0 { // no scopes asked: every scope the client may have
+		scopes = slices.DeleteFunc(slices.Clone(cl.AllowedOAuthScopes), func(x string) bool { return slices.Contains(stdScopes, x) })
 	}
-	t, err := s.clientCredentials(c, p.ID, cl, scope)
+	t, err := s.clientToken(c, p.ID, cl, scopes)
 	if err != nil {
-		return nil, core.Errorf(400, "NotAuthorizedException", "Invalid scopes requested")
+		return nil, err
 	}
 	return map[string]any{"ClientAuthenticationResult": map[string]any{"AccessToken": t.AccessToken, "ExpiresIn": t.ExpiresIn, "TokenType": t.TokenType}}, nil
 }
@@ -623,14 +659,17 @@ type Device struct {
 	Created, Modified, LastAuthed core.Time
 }
 
-func (d *Device) view() map[string]any {
+func (d *Device) view(p *Pool, u *User) map[string]any {
 	status := "not_remembered"
 	if d.Remembered {
 		status = "remembered"
 	}
-	attrs := []Attr{{"device_status", "valid"}, {"device_name", d.Name}, {"last_ip_address", "127.0.0.1"}, {"dev:device_remembered_status", status}}
+	owner := u.Attrs["sub"] + "." + p.ID
+	attrs := []Attr{{"device_name", d.Name}, {"device_status", "valid"}, {"last_ip_used", "127.0.0.1"}, {"dev:device_owner", owner},
+		{"dev:device_arn", "arn:aws:cognito-idp:" + p.Region + ":" + p.Account + ":owner/" + owner + "/device/" + d.Key},
+		{"dev:device_remembered_status", status}, {"dev:device_sdk", "aws-sdk-unknown"}}
 	if d.Name == "" {
-		attrs = slices.Delete(attrs, 1, 2)
+		attrs = slices.Delete(attrs, 0, 1)
 	}
 	return map[string]any{"DeviceKey": d.Key, "DeviceAttributes": attrs, "DeviceCreateDate": d.Created, "DeviceLastModifiedDate": d.Modified,
 		"DeviceLastAuthenticatedDate": d.LastAuthed}
@@ -646,7 +685,7 @@ func (p *Pool) newDevice(u *User) map[string]string {
 		return nil
 	}
 	now := core.Time(time.Now())
-	d := &Device{Key: p.Region + "_" + core.UUID(), GroupKey: "-" + core.RandString(9, core.AlphaNum), Created: now, Modified: now, LastAuthed: now}
+	d := &Device{Key: p.Region + "_" + core.UUID(), GroupKey: core.UUID(), Created: now, Modified: now, LastAuthed: now}
 	if u.Devices == nil {
 		u.Devices = map[string]*Device{}
 	}
@@ -691,7 +730,7 @@ func (s *Service) getDevice(c *core.Ctx, in *deviceInput) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"Device": d.view()}, nil
+		return map[string]any{"Device": d.view(p, u)}, nil
 	})
 }
 
@@ -725,7 +764,7 @@ func (s *Service) listDevices(c *core.Ctx, in *deviceInput) (any, error) {
 		}
 		list := []map[string]any{}
 		for _, k := range keys {
-			list = append(list, u.Devices[k].view())
+			list = append(list, u.Devices[k].view(p, u))
 		}
 		out["Devices"] = list
 		return out, nil

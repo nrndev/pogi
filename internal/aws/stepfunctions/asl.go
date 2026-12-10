@@ -1100,11 +1100,21 @@ func (t *thread) integrate(svc, action string, params any) (any, error) {
 			list := make([]any, len(entries))
 			for i, e := range entries {
 				m, _ := e.(map[string]any)
-				list[i] = stringify(m, "Detail")
+				m = stringify(m, "Detail")
+				// Step Functions adds the execution and the state machine to the resources of every entry.
+				res, _ := m["Resources"].([]any)
+				list[i] = with(m, "Resources", append(res, t.ex.ARN, t.ex.MachineARN))
 			}
 			p = with(p, "Entries", list)
 		}
-		return t.call("AWSEvents", action, p, "EventBridge")
+		out, err := t.call("AWSEvents", action, p, "EventBridge")
+		if m, ok := out.(map[string]any); ok && err == nil && action == "putEvents" {
+			// A rejected entry fails the state; the cause is the whole response.
+			if n, _ := m["FailedEntryCount"].(float64); n > 0 {
+				return nil, &failure{"EventBridge.FailedEntry", js(m)}
+			}
+		}
+		return out, err
 	case svc == "states" && action == "startExecution":
 		arn, _ := p["StateMachineArn"].(string)
 		name, _ := p["Name"].(string)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"reflect"
 	"strings"
 )
 
@@ -119,7 +120,16 @@ func leaf(item any) (matcher, error) {
 			if !ok {
 				return matcher{}, fmt.Errorf("exists needs true or false")
 			}
-			return matcher{test: func(v any, present bool) bool { return present == want }, exists: true}, nil
+			// an object is no leaf and an empty array has none, so both count as absent
+			return matcher{test: func(v any, present bool) bool {
+				switch x := v.(type) {
+				case map[string]any:
+					present = false
+				case []any:
+					present = present && len(x) > 0
+				}
+				return present == want
+			}, exists: true}, nil
 		case "numeric":
 			return numeric(arg)
 		case "cidr":
@@ -210,6 +220,9 @@ func numeric(arg any) (matcher, error) {
 		n, ok := toNumber(v)
 		if !present || !ok {
 			return false
+		}
+		if jn, isJSON := v.(json.Number); isJSON && !exact(jn.String()) {
+			return false // a number no double holds exactly is skipped, as AWS does
 		}
 		for _, c := range conds {
 			ok := map[string]bool{"=": n == c.val, "<": n < c.val, "<=": n <= c.val, ">": n > c.val, ">=": n >= c.val}[c.op]
@@ -356,6 +369,66 @@ func wildcard(pat, s string) bool {
 
 // Match reports whether a decoded JSON event matches.
 func (p *Pattern) Match(event map[string]any) bool {
+	return p.match(spell(event))
+}
+
+// spell returns the event with every dotted key also written as the nested path it spells, so a
+// nested pattern reaches an event key like "a.b" (EventBridge flattens both to the same path).
+// The event is copied only when it has such a key.
+func spell(v map[string]any) map[string]any {
+	var out map[string]any
+	for k, x := range v {
+		if sub, ok := x.(map[string]any); ok {
+			if n := spell(sub); !sameMap(n, sub) {
+				if out == nil {
+					out = copyMap(v)
+				}
+				out[k] = n
+			}
+		}
+		if strings.Contains(k, ".") {
+			if out == nil {
+				out = copyMap(v)
+			}
+			cur := out
+			parts := strings.Split(k, ".")
+			for _, name := range parts[:len(parts)-1] {
+				next, ok := cur[name].(map[string]any)
+				if !ok && cur[name] != nil {
+					cur = nil
+					break
+				}
+				nm := copyMap(next)
+				cur[name] = nm
+				cur = nm
+			}
+			if cur != nil {
+				if _, taken := cur[parts[len(parts)-1]]; !taken {
+					cur[parts[len(parts)-1]] = x
+				}
+			}
+		}
+	}
+	if out == nil {
+		return v
+	}
+	return out
+}
+
+func copyMap(m map[string]any) map[string]any {
+	c := make(map[string]any, len(m)+1)
+	for k, v := range m {
+		c[k] = v
+	}
+	return c
+}
+
+// sameMap reports whether a and b are the very same map (spell returned its input).
+func sameMap(a, b map[string]any) bool {
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+}
+
+func (p *Pattern) match(event map[string]any) bool {
 	for k, f := range p.fields {
 		v, present := event[k]
 		if f.sub == nil && strings.Contains(k, ".") {
@@ -382,7 +455,7 @@ func (p *Pattern) Match(event map[string]any) bool {
 	for _, group := range p.ors {
 		ok := false
 		for _, alt := range group {
-			if alt.Match(event) {
+			if alt.match(event) {
 				ok = true
 				break
 			}
@@ -411,16 +484,16 @@ func dotted(v any, path string) (any, bool) {
 func matchNested(sub *Pattern, v any) bool {
 	switch x := v.(type) {
 	case map[string]any:
-		return sub.Match(x)
+		return sub.match(x)
 	case []any:
 		for _, item := range x {
-			if m, ok := item.(map[string]any); ok && sub.Match(m) {
+			if m, ok := item.(map[string]any); ok && sub.match(m) {
 				return true
 			}
 		}
 		return false
 	}
-	return sub.Match(map[string]any{})
+	return sub.match(map[string]any{})
 }
 
 func matchLeaf(ms []matcher, v any, present bool) bool {
@@ -432,10 +505,22 @@ func matchLeaf(ms []matcher, v any, present bool) bool {
 			}
 			continue
 		}
-		for _, item := range arr {
-			if mt.test(item, true) {
+		if anyItem(arr, mt) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyItem tests the elements of an array, looking into arrays nested in it.
+func anyItem(arr []any, mt matcher) bool {
+	for _, item := range arr {
+		if sub, ok := item.([]any); ok {
+			if anyItem(sub, mt) {
 				return true
 			}
+		} else if mt.test(item, true) {
+			return true
 		}
 	}
 	return false
