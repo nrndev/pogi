@@ -97,7 +97,7 @@ func init() {
 				items = append(items, b.Data)
 			}
 		}
-		return s3tPage(c, "tableBuckets", items, "maxBuckets"), nil
+		return s3tPage(c, "tableBuckets", items, "maxBuckets")
 	})
 	Override("s3tables", "DeleteTableBucket", func(c *Call) (map[string]any, error) {
 		b, err := s3tBucket(c, str(c.In["tableBucketARN"]))
@@ -309,7 +309,7 @@ func init() {
 				items = append(items, r.Data)
 			}
 		}
-		return s3tPage(c, "namespaces", items, "maxNamespaces"), nil
+		return s3tPage(c, "namespaces", items, "maxNamespaces")
 	})
 	Override("s3tables", "DeleteNamespace", func(c *Call) (map[string]any, error) {
 		b, r, err := s3tNamespace(c)
@@ -393,7 +393,7 @@ func init() {
 				items = append(items, r.Data)
 			}
 		}
-		return s3tPage(c, "tables", items, "maxTables"), nil
+		return s3tPage(c, "tables", items, "maxTables")
 	})
 	Override("s3tables", "GetTableMetadataLocation", func(c *Call) (map[string]any, error) {
 		t, err := s3tFind(c)
@@ -1008,13 +1008,16 @@ func s3tTarget(c *Call, table bool) (*Resource, error) {
 }
 
 // s3tPage lists items under a name with this API's paging: a max and a continuation token.
-func s3tPage(c *Call, member string, items []any, limit string) map[string]any {
-	page, next := s2Page(items, c.In[limit], str(c.In["continuationToken"]))
+func s3tPage(c *Call, member string, items []any, limit string) (map[string]any, error) {
+	page, next, ok := s2Page(items, c.In[limit], str(c.In["continuationToken"]))
+	if !ok {
+		return nil, s2Err("BadRequestException", "The continuationToken is not valid.")
+	}
 	out := map[string]any{member: orEmpty(page)}
 	if next != "" {
 		out["continuationToken"] = next
 	}
-	return out
+	return out, nil
 }
 
 // s3tWriteMetadata writes the first Iceberg metadata file of a table into its warehouse, when S3 is there.

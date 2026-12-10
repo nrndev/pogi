@@ -357,7 +357,7 @@ var limitRules = map[string]rules{
 	},
 	"lakeformation": {null: false, omit: false},
 	"lambda": {null: true, omit: false,
-		patterns: set("Action", "Alias", "CapacityProviderName", "CheckpointToken", "DurableExecutionArn", "DurableExecutionName", "EventSourceToken", "FileSystemArn", "FunctionName", "FunctionUrlFunctionName", "FunctionUrlQualifier", "LayerName", "LayerPermissionAllowedAction", "LayerPermissionAllowedPrincipal", "LogGroup", "NamespacedFunctionName", "NumericLatestPublishedOrAliasQualifier", "PolicyResourceArn", "PublishedFunctionQualifier", "StatementId", "UnqualifiedFunctionName"),
+		patterns: set("Action", "Alias", "Arn", "CapacityProviderName", "CheckpointToken", "DurableExecutionArn", "DurableExecutionName", "EventSourceToken", "FileSystemArn", "FunctionName", "FunctionUrlFunctionName", "FunctionUrlQualifier", "Handler", "KMSKeyArn", "LayerName", "LayerPermissionAllowedAction", "LayerPermissionAllowedPrincipal", "LayerVersionArn", "LogGroup", "NamespacedFunctionName", "NamespacedStatementId", "NumericLatestPublishedOrAliasQualifier", "OrganizationId", "PolicyResourceArn", "Principal", "PublishedFunctionQualifier", "RoleArn", "SourceOwner", "StatementId", "TagKey", "TagValue", "TaggableResource", "UnqualifiedFunctionName"),
 	},
 	"lambda-microvms": {null: false, omit: false,
 		patterns: set("ImageName"),

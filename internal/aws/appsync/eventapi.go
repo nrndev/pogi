@@ -146,12 +146,20 @@ func checkTags(tags map[string]string) error {
 		if len([]rune(v)) > 256 {
 			return badRequest("1 validation error detected: Value '%s' at 'addedTags' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 256, Member must have length greater than or equal to 0]", mapText(tags))
 		}
-		if strings.HasPrefix(strings.ToLower(k), "aws:") {
-			return badRequest("Invalid tag key. Customers cannot set tag keys starting with aws: (case insensitive)")
+		if err := tagKeyOK(k); err != nil {
+			return err
 		}
 		if !tagCharsRE.MatchString(k) || !tagCharsRE.MatchString(v) {
 			return badRequest("Tags can only contain letters, numbers, spaces, and the following special characters: _ . : / = + - @")
 		}
+	}
+	return nil
+}
+
+// tagKeyOK refuses the tag keys AWS keeps for itself.
+func tagKeyOK(k string) error {
+	if strings.HasPrefix(strings.ToLower(k), "aws:") {
+		return badRequest("Invalid tag key. Customers cannot set tag keys starting with aws: (case insensitive)")
 	}
 	return nil
 }

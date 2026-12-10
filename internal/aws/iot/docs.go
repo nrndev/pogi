@@ -343,7 +343,10 @@ func (s *Service) listScheduledAudits(c *core.Ctx, r *http.Request) (any, error)
 		all = append(all, o)
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"scheduledAudits": items, "nextToken": next}, nil
 }
 
@@ -422,7 +425,10 @@ func (s *Service) listAuditTasks(c *core.Ctx, r *http.Request) (any, error) {
 		all = append(all, obj{"taskId": d.Name, "taskStatus": d.F["status"], "taskType": "ON_DEMAND_AUDIT_TASK"})
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"tasks": items, "nextToken": next}, nil
 }
 
@@ -530,7 +536,10 @@ func (s *Service) listSuppressions(c *core.Ctx, r *http.Request) (any, error) {
 		}
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, str(in, "nextToken"), "")
+	items, next, err := pageAt(all, str(in, "nextToken"), "")
+	if err != nil {
+		return nil, err
+	}
 	return obj{"suppressions": items, "nextToken": next}, nil
 }
 
@@ -630,7 +639,10 @@ func (s *Service) listMitigations(c *core.Ctx, r *http.Request) (any, error) {
 		all = append(all, obj{"actionName": d.Name, "actionArn": d.Arn, "creationDate": d.Created})
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"actionIdentifiers": items, "nextToken": next}, nil
 }
 
@@ -697,7 +709,10 @@ func (s *Service) listMitigationTasks(c *core.Ctx, r *http.Request) (any, error)
 		all = append(all, obj{"taskId": d.Name, "taskStatus": d.F["status"]})
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"tasks": items, "nextToken": next}, nil
 }
 

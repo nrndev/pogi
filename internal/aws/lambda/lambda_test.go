@@ -445,6 +445,12 @@ func TestListLayersFilters(t *testing.T) {
 	if _, err := c.ListLayers(ctx, &lambda.ListLayersInput{CompatibleRuntime: types.Runtime("bogus9.x")}); !errors.As(err, &bad) {
 		t.Errorf("unknown CompatibleRuntime = %v, want InvalidParameterValueException", err)
 	}
+	// A made-up ListLayerVersions marker is refused, not read as the newest version.
+	for _, m := range []string{"abc", "-1"} {
+		if _, err := c.ListLayerVersions(ctx, &lambda.ListLayerVersionsInput{LayerName: aws.String("l1"), Marker: aws.String(m)}); !errors.As(err, &bad) {
+			t.Errorf("marker %q = %v, want InvalidParameterValueException", m, err)
+		}
+	}
 }
 
 // floci #4732: a qualifier in the function name must agree with the Qualifier parameter.

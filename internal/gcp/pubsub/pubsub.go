@@ -359,17 +359,19 @@ func names[V any](m map[string]V, keep func(string, V) bool) []string {
 }
 
 // page cuts one page from a sorted list; the token is the offset of the next page.
-func page[T any](items []T, size int32, token string) ([]T, string) {
-	start, _ := strconv.Atoi(token)
-	start = min(max(start, 0), len(items))
+func page[T any](items []T, size int32, token string) ([]T, string, error) {
+	start, err := gapi.PageOffset(token, len(items))
+	if err != nil {
+		return nil, "", err
+	}
 	end := len(items)
 	if size > 0 {
 		end = min(end, start+int(size))
 	}
 	if end < len(items) {
-		return items[start:end], strconv.Itoa(end)
+		return items[start:end], strconv.Itoa(end), nil
 	}
-	return items[start:end], ""
+	return items[start:end], "", nil
 }
 
 func clone[M proto.Message](m M) M { return proto.Clone(m).(M) }
@@ -464,7 +466,10 @@ func (s *server) ListTopics(_ context.Context, req *pb.ListTopicsRequest) (*pb.L
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list, next := page(names(s.topics, func(n string, _ *pb.Topic) bool { return strings.HasPrefix(n, req.Project+"/") }), req.PageSize, req.PageToken)
+	list, next, err := page(names(s.topics, func(n string, _ *pb.Topic) bool { return strings.HasPrefix(n, req.Project+"/") }), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &pb.ListTopicsResponse{NextPageToken: next}
 	for _, n := range list {
 		out.Topics = append(out.Topics, clone(s.topics[n]))
@@ -478,7 +483,10 @@ func (s *server) ListTopicSubscriptions(_ context.Context, req *pb.ListTopicSubs
 	if _, err := s.topic(req.Topic); err != nil {
 		return nil, err
 	}
-	list, next := page(names(s.subs, func(_ string, sb *sub) bool { return sb.p.Topic == req.Topic && !sb.p.Detached }), req.PageSize, req.PageToken)
+	list, next, err := page(names(s.subs, func(_ string, sb *sub) bool { return sb.p.Topic == req.Topic && !sb.p.Detached }), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &pb.ListTopicSubscriptionsResponse{Subscriptions: list, NextPageToken: next}, nil
 }
 
@@ -488,7 +496,10 @@ func (s *server) ListTopicSnapshots(_ context.Context, req *pb.ListTopicSnapshot
 	if _, err := s.topic(req.Topic); err != nil {
 		return nil, err
 	}
-	list, next := page(names(s.snaps, func(_ string, sn *snap) bool { return sn.p.Topic == req.Topic }), req.PageSize, req.PageToken)
+	list, next, err := page(names(s.snaps, func(_ string, sn *snap) bool { return sn.p.Topic == req.Topic }), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &pb.ListTopicSnapshotsResponse{Snapshots: list, NextPageToken: next}, nil
 }
 
@@ -718,7 +729,10 @@ func (s *server) ListSubscriptions(_ context.Context, req *pb.ListSubscriptionsR
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list, next := page(names(s.subs, func(n string, _ *sub) bool { return strings.HasPrefix(n, req.Project+"/") }), req.PageSize, req.PageToken)
+	list, next, err := page(names(s.subs, func(n string, _ *sub) bool { return strings.HasPrefix(n, req.Project+"/") }), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &pb.ListSubscriptionsResponse{NextPageToken: next}
 	for _, n := range list {
 		out.Subscriptions = append(out.Subscriptions, clone(s.subs[n].p))
@@ -1268,7 +1282,10 @@ func (s *server) ListSnapshots(_ context.Context, req *pb.ListSnapshotsRequest) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list, next := page(names(s.snaps, func(n string, _ *snap) bool { return strings.HasPrefix(n, req.Project+"/") }), req.PageSize, req.PageToken)
+	list, next, err := page(names(s.snaps, func(n string, _ *snap) bool { return strings.HasPrefix(n, req.Project+"/") }), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &pb.ListSnapshotsResponse{NextPageToken: next}
 	for _, n := range list {
 		out.Snapshots = append(out.Snapshots, clone(s.snaps[n].p))
@@ -1411,7 +1428,10 @@ func (s *server) ListSchemas(_ context.Context, req *pb.ListSchemasRequest) (*pb
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list, next := page(names(s.schemas, func(n string, _ *pb.Schema) bool { return strings.HasPrefix(n, req.Parent+"/") }), req.PageSize, req.PageToken)
+	list, next, err := page(names(s.schemas, func(n string, _ *pb.Schema) bool { return strings.HasPrefix(n, req.Parent+"/") }), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &pb.ListSchemasResponse{NextPageToken: next}
 	for _, n := range list {
 		sc := clone(s.schemas[n])

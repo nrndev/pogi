@@ -122,6 +122,14 @@ func (pc *Provisioned) json() map[string]any {
 	return out
 }
 
+// snapStart says whether the version or alias q runs with SnapStart.
+func (f *Function) snapStart(q string) bool {
+	if a := f.Aliases[q]; a != nil {
+		q = a.Version
+	}
+	return f.Versions[q] != nil && f.Versions[q].SnapStart == "PublishedVersions"
+}
+
 func (s *Service) putProvisioned(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
 	var in struct{ ProvisionedConcurrentExecutions int }
 	if err := decode(r, &in); err != nil {
@@ -134,6 +142,8 @@ func (s *Service) putProvisioned(w http.ResponseWriter, r *http.Request, c *core
 			return nil, invalid("Provisioned Concurrency Configs cannot be applied to unpublished function versions.")
 		case f.Versions[q] == nil && f.Aliases[q] == nil:
 			return nil, errNoFunction(f.arn() + ":" + q)
+		case f.snapStart(q):
+			return nil, core.Errorf(409, "ResourceConflictException", "The operation cannot be performed at this time. Provisioned Concurrency is not supported for SnapStart enabled functions")
 		case n < 1:
 			return nil, invalid("1 validation error detected: Value '%d' at 'provisionedConcurrentExecutions' failed to satisfy constraint: Member must have value greater than or equal to 1", n)
 		case f.Reserved != nil && n > *f.Reserved:
@@ -162,6 +172,9 @@ func (s *Service) getProvisioned(w http.ResponseWriter, r *http.Request, c *core
 				list = append(list, item)
 			}
 			return map[string]any{"ProvisionedConcurrencyConfigs": list}, nil
+		}
+		if q := r.URL.Query().Get("Qualifier"); q == "" || q == "$LATEST" {
+			return nil, invalid("The function resource provided must be an alias or a published version.")
 		}
 		pc := f.Provisioned[r.URL.Query().Get("Qualifier")]
 		if pc == nil {

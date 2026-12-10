@@ -22,7 +22,10 @@ func init() {
 		if len(out) == 0 {
 			return nil, c.NotFound("Service code %s not found", str(c.In["ServiceCode"]))
 		}
-		out, next := costPageOf(out, c.In["NextToken"], c.In["MaxResults"], 100)
+		out, next, err := costPageOf(c, out, c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"Services": out, "NextToken": next, "FormatVersion": "aws_v1"}, nil
 	})
 	Override("pricing", "GetAttributeValues", func(c *Call) (map[string]any, error) {
@@ -43,7 +46,10 @@ func init() {
 				vals = append(vals, map[string]any{"Value": v})
 			}
 		}
-		vals, next := costPageOf(vals, c.In["NextToken"], c.In["MaxResults"], 100)
+		vals, next, err := costPageOf(c, vals, c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"AttributeValues": vals, "NextToken": next}, nil
 	})
 	Override("pricing", "GetProducts", func(c *Call) (map[string]any, error) {
@@ -75,7 +81,10 @@ func init() {
 			}
 			items = append(items, p.JSON())
 		}
-		items, nextTok := costPageOf(items, c.In["NextToken"], c.In["MaxResults"], 100)
+		items, nextTok, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"PriceList": items, "NextToken": nextTok, "FormatVersion": "aws_v1"}, nil
 	})
 	// One price list per region of the service, as files nothing serves (ponytail: GetPriceListFileUrl has no file behind it).
@@ -90,7 +99,10 @@ func init() {
 					"PriceListArn": "arn:aws:pricing:::price-list/aws/" + str(c.In["ServiceCode"]) + "/" + str(c.In["CurrencyCode"]) + "/" + pricelist.Version() + "/" + r})
 			}
 		}
-		out, next := costPageOf(out, c.In["NextToken"], c.In["MaxResults"], 100)
+		out, next, err := costPageOf(c, out, c.In["NextToken"], c.In["MaxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"PriceLists": out, "NextToken": next}, nil
 	})
 }
@@ -112,20 +124,31 @@ func costSortedKeys(m map[string]bool) []string {
 	return out
 }
 
-// pageOf returns the items a NextToken (an offset, as the engine's own lists make it) and a
-// limit select, and the token of the page after.
-func costPageOf(items []any, token, limit any, def int) ([]any, any) {
+// costPageOf returns the items a NextToken (an offset, as the engine's own lists make it) and a
+// limit select, and the token of the page after. A token pogi never issued is refused with the
+// model's InvalidNextTokenException when it has one, else its usual validation error.
+// (Pricing's own message ends with a space; the recording has it.)
+func costPageOf(c *Call, items []any, token, limit any, def int) ([]any, any, error) {
 	off := 0
-	if b, err := base64.RawURLEncoding.DecodeString(str(token)); err == nil {
-		off, _ = strconv.Atoi(string(b))
+	if t := str(token); t != "" {
+		b, err := base64.RawURLEncoding.DecodeString(t)
+		if err == nil {
+			off, err = strconv.Atoi(string(b))
+		}
+		if err != nil || off < 0 {
+			if c.m.shapes["InvalidNextTokenException"] != nil {
+				return nil, nil, c.Err("InvalidNextTokenException", "NextToken is invalid. ")
+			}
+			return nil, nil, c.Invalid("NextToken is invalid. ")
+		}
 	}
+	off = min(off, len(items)) // past the end: the list shrank since pogi issued the token
 	n, _ := strconv.Atoi(str(limit))
 	if n <= 0 {
 		n = def
 	}
-	off = min(max(off, 0), len(items))
 	if off+n >= len(items) {
-		return items[off:], nil
+		return items[off:], nil, nil
 	}
-	return items[off : off+n], base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(off + n)))
+	return items[off : off+n], base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(off + n))), nil
 }

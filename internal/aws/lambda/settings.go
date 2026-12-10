@@ -162,9 +162,22 @@ func (s *Service) deleteResourcePolicy(w http.ResponseWriter, r *http.Request, c
 
 // ---- recursion loop and runtime management ----
 
+// recursionTarget says "does not exist" without the function ARN when the function is missing, as AWS does for these calls.
+func (s *Service) recursionTarget(r *http.Request, c *core.Ctx) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, _, err := s.function(c, r.PathValue("name")); err != nil {
+		return core.Errorf(404, "ResourceNotFoundException", "The resource you requested does not exist.")
+	}
+	return nil
+}
+
 func (s *Service) putRecursionConfig(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
 	var in struct{ RecursiveLoop string }
 	if err := decode(r, &in); err != nil {
+		return err
+	}
+	if err := s.recursionTarget(r, c); err != nil {
 		return err
 	}
 	return s.withFunction(w, r, c, 200, func(f *Function) (any, error) {
@@ -174,6 +187,9 @@ func (s *Service) putRecursionConfig(w http.ResponseWriter, r *http.Request, c *
 }
 
 func (s *Service) getRecursionConfig(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
+	if err := s.recursionTarget(r, c); err != nil {
+		return err
+	}
 	return s.withFunction(w, r, c, 200, func(f *Function) (any, error) {
 		return map[string]string{"RecursiveLoop": cmpOr(f.RecursiveLoop, "Terminate")}, nil
 	})
@@ -298,7 +314,11 @@ func (s *Service) createSigning(w http.ResponseWriter, r *http.Request, c *core.
 	cs := &CodeSigning{ID: "csc-" + core.RandString(17, "0123456789abcdef"), Account: c.Account, Region: c.Region, Description: in.Description,
 		Profiles: in.AllowedPublishers.SigningProfileVersionArns, Policy: cmpOr(in.CodeSigningPolicies.UntrustedArtifactOnDeployment, "Warn"), Modified: time.Now().UTC()}
 	s.st.CodeSigning[cs.ID] = cs
-	core.RESTJSON(w, c, 201, map[string]any{"CodeSigningConfig": cs.json()})
+	out := cs.json()
+	if cs.Description == "" { // Create leaves an unset description out; Get and List say ""
+		delete(out, "Description")
+	}
+	core.RESTJSON(w, c, 201, map[string]any{"CodeSigningConfig": out})
 	return nil
 }
 
@@ -442,7 +462,7 @@ func pageOf(r *http.Request, items []string, limit int) ([]string, string, error
 	if m := r.URL.Query().Get("Marker"); m != "" {
 		i := slices.Index(items, m)
 		if i < 0 {
-			return nil, "", invalid("The provided marker is invalid.")
+			return nil, "", invalid("Invalid marker value from user.")
 		}
 		items = items[i:]
 	}
@@ -592,9 +612,10 @@ func (s *Service) listProviders(w http.ResponseWriter, r *http.Request, c *core.
 func (s *Service) providerVersions(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.provider(c, r.PathValue("name")) == nil {
+	cp := s.provider(c, r.PathValue("name"))
+	if cp == nil {
 		return errNoProvider(r.PathValue("name"))
 	}
-	core.RESTJSON(w, c, 200, map[string]any{"FunctionVersions": []any{}})
+	core.RESTJSON(w, c, 200, map[string]any{"CapacityProviderArn": cp.arn(), "FunctionVersions": []any{}})
 	return nil
 }

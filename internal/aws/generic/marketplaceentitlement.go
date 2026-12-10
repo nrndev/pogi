@@ -35,7 +35,10 @@ func init() {
 				items = append(items, r.Data)
 			}
 		}
-		page, next := costPageOf(items, c.In["NextToken"], c.In["MaxResults"], 25)
+		page, next, err := costPageOf(c, items, c.In["NextToken"], c.In["MaxResults"], 25)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"Entitlements": costOrEmpty(page), "NextToken": next}, nil
 	})
 }

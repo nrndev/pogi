@@ -92,9 +92,10 @@ func pageOf[T any](all []T, max int, token string, limit int) ([]T, string, erro
 	if token != "" {
 		b, err := base64.StdEncoding.DecodeString(token)
 		n, err2 := strconv.Atoi(strings.TrimPrefix(string(b), "pogi:"))
-		if err != nil || err2 != nil || !strings.HasPrefix(string(b), "pogi:") || n < 0 || n > len(all) {
+		if err != nil || err2 != nil || !strings.HasPrefix(string(b), "pogi:") || n < 0 {
 			return nil, "", invalid("Invalid parameter at 'nextToken' failed to satisfy constraint: 'Invalid token'")
 		}
+		n = min(n, len(all)) // past the end: the list shrank since pogi issued the token
 		start = n
 	}
 	if max == 0 {

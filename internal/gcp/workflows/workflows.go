@@ -271,7 +271,10 @@ func (s *Service) ListWorkflows(_ context.Context, r *wpb.ListWorkflowsRequest) 
 		}
 	}
 	s.mu.Unlock()
-	page, next := gapi.Page(all, r.PageSize, r.PageToken)
+	page, next, err := gapi.Page(all, r.PageSize, r.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &wpb.ListWorkflowsResponse{Workflows: page, NextPageToken: next}, nil
 }
 
@@ -288,7 +291,10 @@ func (s *Service) ListWorkflowRevisions(_ context.Context, r *wpb.ListWorkflowRe
 	if w == nil {
 		return nil, notFound(r.Name)
 	}
-	page, next := gapi.Page(all, r.PageSize, r.PageToken)
+	page, next, err := gapi.Page(all, r.PageSize, r.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &wpb.ListWorkflowRevisionsResponse{Workflows: page, NextPageToken: next}, nil
 }
 
@@ -503,7 +509,10 @@ func (s *Service) ListExecutions(_ context.Context, r *epb.ListExecutionsRequest
 		all = append(all, view(x, r.View, epb.ExecutionView_BASIC))
 	}
 	s.mu.Unlock()
-	page, next := gapi.Page(all, r.PageSize, r.PageToken)
+	page, next, err := gapi.Page(all, r.PageSize, r.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &epb.ListExecutionsResponse{Executions: page, NextPageToken: next}, nil
 }
 

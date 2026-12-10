@@ -93,8 +93,15 @@ type Config struct {
 	TracingMode   string            `json:"tracingMode,omitempty"`
 	Ephemeral     int               `json:"ephemeral,omitempty"`
 	Vpc           json.RawMessage   `json:"vpc,omitempty"`
+	Logging       *LoggingConfig    `json:"logging,omitempty"`
+	SnapStart     string            `json:"snapStart,omitempty"` // SnapStart.ApplyOn
 	Modified      time.Time         `json:"modified"`
 	RevisionID    string            `json:"revisionId"`
+}
+
+// LoggingConfig is the log format and destination a function was given. Empty fields take AWS's defaults.
+type LoggingConfig struct {
+	LogFormat, LogGroup, ApplicationLogLevel, SystemLogLevel string `json:",omitempty"`
 }
 
 // ImageConfig overrides a container image's entrypoint, command and working directory.
@@ -292,6 +299,7 @@ func (s *Service) routes() {
 	s.route("GET /2021-10-31/functions/{name}/url", "GetFunctionUrlConfig", s.getURL)
 	s.route("DELETE /2021-10-31/functions/{name}/url", "DeleteFunctionUrlConfig", s.deleteURL)
 	s.route("GET /2021-10-31/functions/{name}/urls", "ListFunctionUrlConfigs", s.listURLs)
+	s.route("GET /2025-12-01/functions/{name}/durable-executions", "ListDurableExecutionsByFunction", s.listDurableExecutions)
 	for _, m := range []string{"PUT", "POST"} {
 		s.route(m+" /2019-09-25/functions/{name}/event-invoke-config", m+"FunctionEventInvokeConfig", s.putEventInvoke)
 	}
@@ -402,6 +410,37 @@ func (s *Service) function(c *core.Ctx, ref string) (*Function, string, error) {
 	return nil, q, errNoFunction(core.ARN("lambda", region, account, "function:"+name))
 }
 
+// checkWeights refuses routing that AWS refuses: more than one extra version, $LATEST as the primary of a
+// weighted alias, and versions that run under different roles.
+func checkWeights(f *Function, primary string, weights map[string]float64) error {
+	if len(weights) == 0 {
+		return nil
+	}
+	if len(weights) > 1 {
+		return invalid("Number of items in AdditionalVersionWeights cannot be greater than 1")
+	}
+	if primary == "$LATEST" {
+		return invalid("$LATEST is not supported for an alias pointing to more than 1 version")
+	}
+	for v := range weights {
+		if a, b := f.Versions[primary], f.Versions[v]; a != nil && b != nil && a.Role != b.Role {
+			return invalid("Specified versions must be associated with the same execution role")
+		}
+	}
+	return nil
+}
+
+// aliasFunction is function() for the alias calls: when the function is missing, AWS names the
+// version the alias points at in the error ("...:name:$LATEST").
+func (s *Service) aliasFunction(c *core.Ctx, ref, version string) (*Function, error) {
+	f, _, err := s.function(c, ref)
+	if err != nil && version != "" {
+		name, _, region, account := splitName(ref)
+		return nil, errNoFunction(core.ARN("lambda", cmp.Or(region, c.Region), cmp.Or(account, c.Account), "function:"+name) + ":" + version)
+	}
+	return f, err
+}
+
 // qualify joins the qualifier named in a function reference ("f:1") with the Qualifier
 // parameter. When both are given they must agree.
 func qualify(fromName, param string) (string, error) {
@@ -507,6 +546,8 @@ type configInput struct {
 	EphemeralStorage *struct{ Size int }
 	VpcConfig        json.RawMessage
 	ImageConfig      *ImageConfig
+	LoggingConfig    *LoggingConfig
+	SnapStart        *struct{ ApplyOn string }
 	RevisionId       string
 }
 
@@ -547,6 +588,18 @@ func (in *configInput) apply(cfg *Config) {
 	if in.ImageConfig != nil {
 		cfg.ImageConfig = in.ImageConfig
 	}
+	if in.SnapStart != nil {
+		cfg.SnapStart = in.SnapStart.ApplyOn
+	}
+	if l := in.LoggingConfig; l != nil {
+		merged := LoggingConfig{}
+		if cfg.Logging != nil {
+			merged = *cfg.Logging
+		}
+		merged.LogFormat, merged.LogGroup = cmp.Or(l.LogFormat, merged.LogFormat), cmp.Or(l.LogGroup, merged.LogGroup)
+		merged.ApplicationLogLevel, merged.SystemLogLevel = cmp.Or(l.ApplicationLogLevel, merged.ApplicationLogLevel), cmp.Or(l.SystemLogLevel, merged.SystemLogLevel)
+		cfg.Logging = &merged
+	}
 }
 
 var envKey = regexp.MustCompile(`^[a-zA-Z]([a-zA-Z0-9_])+$`)
@@ -556,6 +609,8 @@ func (in *configInput) check(pkg string) error {
 	switch {
 	case pkg == "Image" && in.Handler != nil && *in.Handler != "":
 		return invalid("The Handler parameter is not supported for functions created with container images.")
+	case pkg == "Image" && in.Runtime != nil && *in.Runtime != "":
+		return invalid("The Runtime parameter is not supported for functions created with container images.")
 	case pkg == "Zip" && in.ImageConfig != nil:
 		return invalid("The ImageConfig parameter is not supported for functions created with deployment packages.")
 	case in.EphemeralStorage != nil && in.EphemeralStorage.Size > 10240:
@@ -586,6 +641,9 @@ func (s *Service) createFunction(w http.ResponseWriter, r *http.Request, c *core
 		Architectures []string
 	}
 	if err := decode(r, &in); err != nil {
+		return err
+	}
+	if err := checkTags(in.Tags); err != nil {
 		return err
 	}
 	if !fnName.MatchString(in.FunctionName) {
@@ -658,8 +716,18 @@ func (s *Service) configJSON(f *Function, cfg *Config) map[string]any {
 		"CodeSha256": cfg.CodeSha256, "Version": cfg.Version, "RevisionId": cfg.RevisionID, "State": "Active",
 		"LastUpdateStatus": "Successful", "PackageType": cfg.PackageType, "TracingConfig": map[string]string{"Mode": or(cfg.TracingMode, "PassThrough")},
 		"Architectures": orList(cfg.Architectures, []string{"x86_64"}), "EphemeralStorage": map[string]int{"Size": max(cfg.Ephemeral, 512)},
-		"SnapStart":     map[string]string{"ApplyOn": "None", "OptimizationStatus": "Off"},
+		"SnapStart":     map[string]string{"ApplyOn": cmp.Or(cfg.SnapStart, "None"), "OptimizationStatus": snapStatus(cfg)},
 		"LoggingConfig": map[string]string{"LogFormat": "Text", "LogGroup": "/aws/lambda/" + f.Name},
+	}
+	if l := cfg.Logging; l != nil {
+		lc := out["LoggingConfig"].(map[string]string)
+		lc["LogFormat"], lc["LogGroup"] = cmp.Or(l.LogFormat, lc["LogFormat"]), cmp.Or(l.LogGroup, lc["LogGroup"])
+		if l.ApplicationLogLevel != "" {
+			lc["ApplicationLogLevel"] = l.ApplicationLogLevel
+		}
+		if l.SystemLogLevel != "" {
+			lc["SystemLogLevel"] = l.SystemLogLevel
+		}
 	}
 	if cfg.PackageType == "Zip" {
 		out["Runtime"], out["Handler"] = cfg.Runtime, cfg.Handler
@@ -686,6 +754,14 @@ func (s *Service) configJSON(f *Function, cfg *Config) map[string]any {
 		out["VpcConfig"] = cfg.Vpc
 	}
 	return out
+}
+
+// snapStatus: only a published version of a function with SnapStart on has a snapshot to restore from.
+func snapStatus(cfg *Config) string {
+	if cfg.SnapStart == "PublishedVersions" && cfg.Version != "$LATEST" {
+		return "On"
+	}
+	return "Off"
 }
 
 // updating marks an Update answer as AWS words it: the change is still being applied (a later Get says Successful).
@@ -835,6 +911,27 @@ func (s *Service) deleteFunction(w http.ResponseWriter, r *http.Request, c *core
 		return err
 	}
 	k := key(f.Account, f.Region, f.Name)
+	if q == "$LATEST" {
+		s.mu.Unlock()
+		return invalid("$LATEST version cannot be deleted without deleting the function.")
+	}
+	if _, numErr := strconv.Atoi(q); q != "" && q != "$LATEST" && numErr != nil {
+		s.mu.Unlock()
+		return invalid("Deletion of aliases is not currently supported.")
+	}
+	if q != "" && q != "$LATEST" {
+		var refs []string
+		for _, n := range core.SortedKeys(f.Aliases) {
+			a := f.Aliases[n]
+			if _, hit := a.Weights[q]; a.Version == q || hit {
+				refs = append(refs, n)
+			}
+		}
+		if len(refs) > 0 {
+			s.mu.Unlock()
+			return core.Errorf(409, "ResourceConflictException", "Unable to delete version because the following aliases reference it: [%s]", strings.Join(refs, ", "))
+		}
+	}
 	if q != "" && q != "$LATEST" {
 		delete(f.Versions, q)
 		delete(f.Provisioned, q)
@@ -1007,7 +1104,7 @@ func (s *Service) createAlias(w http.ResponseWriter, r *http.Request, c *core.Ct
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, _, err := s.function(c, r.PathValue("name"))
+	f, err := s.aliasFunction(c, r.PathValue("name"), in.FunctionVersion)
 	if err != nil {
 		return err
 	}
@@ -1016,6 +1113,11 @@ func (s *Service) createAlias(w http.ResponseWriter, r *http.Request, c *core.Ct
 	}
 	if in.FunctionVersion != "$LATEST" && f.Versions[in.FunctionVersion] == nil {
 		return errNoFunction(f.arn() + ":" + in.FunctionVersion)
+	}
+	if in.RoutingConfig != nil {
+		if err := checkWeights(f, in.FunctionVersion, in.RoutingConfig.AdditionalVersionWeights); err != nil {
+			return err
+		}
 	}
 	a := &Alias{Name: in.Name, Version: in.FunctionVersion, RevisionID: core.UUID()}
 	if in.Description != nil {
@@ -1041,6 +1143,9 @@ func (s *Service) withAlias(w http.ResponseWriter, r *http.Request, c *core.Ctx,
 	}
 	a := f.Aliases[r.PathValue("alias")]
 	if a == nil {
+		if r.Method == http.MethodPut {
+			return core.Errorf(404, "ResourceNotFoundException", "Alias not found: %s:%s", f.arn(), r.PathValue("alias"))
+		}
 		return core.Errorf(404, "ResourceNotFoundException", "Cannot find alias arn: %s:%s", f.arn(), r.PathValue("alias"))
 	}
 	out, status, err := fn(f, a)
@@ -1068,8 +1173,16 @@ func (s *Service) updateAlias(w http.ResponseWriter, r *http.Request, c *core.Ct
 		if in.RevisionId != "" && in.RevisionId != a.RevisionID {
 			return nil, 0, core.Errorf(412, "PreconditionFailedException", staleRevision, "GetFunction/GetAlias")
 		}
-		if in.FunctionVersion != "" {
-			a.Version = in.FunctionVersion
+		if v := in.FunctionVersion; v != "" {
+			if v != "$LATEST" && f.Versions[v] == nil {
+				return nil, 0, errNoFunction(f.arn() + ":" + v)
+			}
+			a.Version = v
+		}
+		if in.RoutingConfig != nil {
+			if err := checkWeights(f, cmp.Or(in.FunctionVersion, a.Version), in.RoutingConfig.AdditionalVersionWeights); err != nil {
+				return nil, 0, err
+			}
 		}
 		if in.Description != nil {
 			a.Description = *in.Description
@@ -1082,12 +1195,22 @@ func (s *Service) updateAlias(w http.ResponseWriter, r *http.Request, c *core.Ct
 	})
 }
 
+// deleteAlias: deleting an alias that is not there is not an error, as on AWS. A name of digits only can never be an alias.
 func (s *Service) deleteAlias(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
-	return s.withAlias(w, r, c, func(f *Function, a *Alias) (any, int, error) {
-		delete(f.Aliases, a.Name)
-		delete(f.Provisioned, a.Name)
-		return nil, http.StatusNoContent, nil
-	})
+	name := r.PathValue("alias")
+	if _, err := strconv.Atoi(name); err == nil {
+		return core.Errorf(400, "ValidationException", "1 validation error detected: Value '%s' at 'name' failed to satisfy constraint: Member must satisfy regular expression pattern: (?!^[0-9]+$)([a-zA-Z0-9-_]+)", name)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, _, err := s.function(c, r.PathValue("name"))
+	if err != nil {
+		return err
+	}
+	delete(f.Aliases, name)
+	delete(f.Provisioned, name)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Service) listAliases(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
@@ -1155,10 +1278,16 @@ func (s *Service) addPermission(w http.ResponseWriter, r *http.Request, c *core.
 		return err
 	}
 	var in struct {
-		StatementId, Action, Principal, SourceArn, SourceAccount, PrincipalOrgID, FunctionUrlAuthType, RevisionId string
+		StatementId, Action, Principal, SourceArn, SourceAccount, PrincipalOrgID, FunctionUrlAuthType, RevisionId, EventSourceToken string
 	}
 	if err := decode(r, &in); err != nil {
 		return err
+	}
+	if p := in.Principal; p != "*" && !strings.HasPrefix(p, "arn:") && !strings.HasSuffix(p, ".amazonaws.com") && !strings.HasSuffix(p, ".amazonaws.com.cn") && !(len(p) == 12 && strings.Trim(p, "0123456789") == "") {
+		return invalid("The provided principal was invalid. Please check the principal and try again.")
+	}
+	if in.EventSourceToken != "" && (in.SourceArn != "" || in.SourceAccount != "") {
+		return invalid("Source account and source ARN should not be used together with event source token. If specifying an event source token, do not specify a source ARN or source account.")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1250,6 +1379,9 @@ func (s *Service) removePermission(w http.ResponseWriter, r *http.Request, c *co
 			return nil
 		}
 	}
+	if len(scoped(f, resource)) == 0 {
+		return core.Errorf(404, "ResourceNotFoundException", "No policy is associated with the given resource.")
+	}
 	return core.Errorf(404, "ResourceNotFoundException", "Statement %s is not found in resource policy.", r.PathValue("sid"))
 }
 
@@ -1274,9 +1406,20 @@ func (s *Service) withFunction(w http.ResponseWriter, r *http.Request, c *core.C
 	return nil
 }
 
+// reservedOnly refuses a function reference that names an alias or a version: reserved concurrency belongs to the function.
+func reservedOnly(r *http.Request) error {
+	if _, q, _, _ := splitName(r.PathValue("name")); q != "" {
+		return invalid("This operation is permitted on Lambda functions only. Aliases and versions do not support this operation. Please specify either a function name or an unqualified function ARN.")
+	}
+	return nil
+}
+
 func (s *Service) putConcurrency(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
 	var in struct{ ReservedConcurrentExecutions int }
 	if err := decode(r, &in); err != nil {
+		return err
+	}
+	if err := reservedOnly(r); err != nil {
 		return err
 	}
 	return s.withFunction(w, r, c, 200, func(f *Function) (any, error) {
@@ -1296,15 +1439,21 @@ func (s *Service) putConcurrency(w http.ResponseWriter, r *http.Request, c *core
 }
 
 func (s *Service) getConcurrency(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
+	if err := reservedOnly(r); err != nil {
+		return err
+	}
 	return s.withFunction(w, r, c, 200, func(f *Function) (any, error) {
-		if f.Reserved == nil {
-			return map[string]any{}, nil
+		if f.Reserved == nil { // AWS answers an explicit null here, not an empty object
+			return map[string]any{"ReservedConcurrentExecutions": nil}, nil
 		}
 		return map[string]int{"ReservedConcurrentExecutions": *f.Reserved}, nil
 	})
 }
 
 func (s *Service) deleteConcurrency(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
+	if err := reservedOnly(r); err != nil {
+		return err
+	}
 	return s.withFunction(w, r, c, http.StatusNoContent, func(f *Function) (any, error) { f.Reserved = nil; return nil, nil })
 }
 
@@ -1318,6 +1467,28 @@ func urlJSON(f *Function, host string) map[string]any {
 		"InvokeMode": or(f.URL.Mode, "BUFFERED")}
 	if len(f.URL.Cors) > 0 {
 		out["Cors"] = f.URL.Cors
+	}
+	return out
+}
+
+// lowerCorsHeaders lower-cases the header names of a Cors setting, as AWS stores them.
+func lowerCorsHeaders(raw json.RawMessage) json.RawMessage {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return raw
+	}
+	for _, k := range []string{"AllowHeaders", "ExposeHeaders"} {
+		if l, ok := m[k].([]any); ok {
+			for i, v := range l {
+				if h, ok := v.(string); ok {
+					l[i] = strings.ToLower(h)
+				}
+			}
+		}
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return raw
 	}
 	return out
 }
@@ -1352,9 +1523,13 @@ func (s *Service) putURL(create bool) handler {
 				f.URL.Mode = in.InvokeMode
 			}
 			if len(in.Cors) > 0 {
-				f.URL.Cors = in.Cors
+				f.URL.Cors = lowerCorsHeaders(in.Cors)
 			}
-			return urlJSON(f, c.Host), nil
+			out := urlJSON(f, c.Host)
+			if f.URL.Mode == "" { // Create and Update answer only an InvokeMode that was given; Get says BUFFERED
+				delete(out, "InvokeMode")
+			}
+			return out, nil
 		})
 	}
 }
@@ -1373,12 +1548,25 @@ func (s *Service) deleteURL(w http.ResponseWriter, r *http.Request, c *core.Ctx)
 }
 
 func (s *Service) listURLs(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
+	s.mu.Lock()
+	_, _, err := s.function(c, r.PathValue("name"))
+	s.mu.Unlock()
+	if err != nil {
+		return core.Errorf(404, "ResourceNotFoundException", "Function does not exist")
+	}
 	return s.withFunction(w, r, c, 200, func(f *Function) (any, error) {
 		list := []any{}
 		if f.URL != nil {
 			list = append(list, urlJSON(f, c.Host))
 		}
 		return map[string]any{"FunctionUrlConfigs": list}, nil
+	})
+}
+
+// listDurableExecutions: pogi does not run durable executions yet, so a function that exists has none.
+func (s *Service) listDurableExecutions(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
+	return s.withFunction(w, r, c, 200, func(f *Function) (any, error) {
+		return map[string]any{"DurableExecutions": []any{}}, nil
 	})
 }
 
@@ -1449,7 +1637,7 @@ func (s *Service) putEventInvoke(w http.ResponseWriter, r *http.Request, c *core
 		return err
 	}
 	if _, _, err := f.resolve(q); err != nil {
-		return err
+		return core.Errorf(404, "ResourceNotFoundException", "The function doesn't exist.")
 	}
 	if dc, ok := in["DestinationConfig"].(map[string]any); ok {
 		var shown [2]string
@@ -1469,6 +1657,20 @@ func (s *Service) putEventInvoke(w http.ResponseWriter, r *http.Request, c *core
 	ei := all[q]
 	if ei == nil || r.Method == http.MethodPut { // Put replaces the config, Update changes the fields it names
 		ei = map[string]any{}
+	}
+	if dc, ok := in["DestinationConfig"].(map[string]any); ok {
+		// Update changes only the destinations it names, and an empty Destination clears one
+		merged := map[string]any{}
+		old, _ := ei["DestinationConfig"].(map[string]any)
+		maps.Copy(merged, old)
+		for k, v := range dc {
+			if dest(dc, k) == "" {
+				delete(merged, k)
+			} else {
+				merged[k] = v
+			}
+		}
+		in["DestinationConfig"] = merged
 	}
 	for k, v := range in {
 		ei[k] = v
@@ -1518,7 +1720,7 @@ func (s *Service) listEventInvokes(w http.ResponseWriter, r *http.Request, c *co
 	if m := r.URL.Query().Get("Marker"); m != "" {
 		i := slices.Index(qs, m)
 		if i < 0 {
-			return invalid("The provided marker is invalid.")
+			return invalid("Invalid marker value from user.")
 		}
 		qs = qs[i:]
 	}
@@ -1565,7 +1767,10 @@ func (s *Service) tagged(arn string) (*map[string]string, error) {
 			return &m.Tags, nil
 		}
 	}
-	name, _, region, account := splitName(arn)
+	name, q, region, account := splitName(arn)
+	if q != "" {
+		return nil, invalid("Tags on function aliases and versions are not supported. Please specify a function ARN.")
+	}
 	if f := s.st.Functions[key(account, region, name)]; f != nil {
 		return &f.Tags, nil
 	}
@@ -1583,6 +1788,27 @@ func (s *Service) listTags(w http.ResponseWriter, r *http.Request, c *core.Ctx) 
 	return nil
 }
 
+var tagKeyChars = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]{1,128}$`)
+
+// checkTags refuses tag keys AWS refuses: bad characters or length, and the reserved "aws:" prefix.
+func checkTags(tags map[string]string) error {
+	for _, k := range core.SortedKeys(tags) {
+		if !tagKeyChars.MatchString(k) {
+			var kv []string
+			for _, n := range core.SortedKeys(tags) {
+				kv = append(kv, n+"="+tags[n])
+			}
+			return core.Errorf(400, "ValidationException", "1 validation error detected: Value '{%s}' at 'tags' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: ([\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*)]", strings.Join(kv, ", "))
+		}
+	}
+	for k := range tags {
+		if strings.HasPrefix(strings.ToLower(k), "aws:") {
+			return invalid("One or more of your tags had a problem, please ensure none of your tag names start with \"aws:\", none are empty, and there are no duplicate tags")
+		}
+	}
+	return nil
+}
+
 func (s *Service) tagResource(w http.ResponseWriter, r *http.Request, c *core.Ctx) error {
 	var in struct{ Tags map[string]string }
 	if err := decode(r, &in); err != nil {
@@ -1593,6 +1819,23 @@ func (s *Service) tagResource(w http.ResponseWriter, r *http.Request, c *core.Ct
 	tags, err := s.tagged(r.PathValue("arn"))
 	if err != nil {
 		return err
+	}
+	if len(in.Tags) == 0 {
+		return invalid("An error occurred and the request cannot be processed.")
+	}
+	if err := checkTags(in.Tags); err != nil {
+		return err
+	}
+	if n := len(in.Tags); n > 0 {
+		total := len(*tags)
+		for k := range in.Tags {
+			if _, had := (*tags)[k]; !had {
+				total++
+			}
+		}
+		if total > 50 {
+			return invalid("Number of tags exceeds resource tag limit.")
+		}
 	}
 	if *tags == nil {
 		*tags = map[string]string{}
@@ -1773,7 +2016,13 @@ func (s *Service) listLayerVersions(w http.ResponseWriter, r *http.Request, c *c
 	if maxItems <= 0 {
 		maxItems = 50
 	}
-	marker, _ := strconv.Atoi(q.Get("Marker")) // the version to start from, newest first
+	marker := 0 // the version to start from, newest first
+	if m := q.Get("Marker"); m != "" {
+		var err error
+		if marker, err = strconv.Atoi(m); err != nil || marker <= 0 {
+			return invalid("Invalid marker value from user.")
+		}
+	}
 	out := map[string]any{}
 	if l := s.st.Layers[key(c.Account, c.Region, r.PathValue("layer"))]; l != nil {
 		for n := l.Next - 1; n > 0; n-- {
@@ -1857,6 +2106,9 @@ func (s *Service) layerPermission(w http.ResponseWriter, r *http.Request, c *cor
 	var in struct{ StatementId, Action, Principal, OrganizationId string }
 	if err := decode(r, &in); err != nil {
 		return err
+	}
+	if in.OrganizationId != "" && in.Principal != "*" {
+		return invalid("If organization id is specified then principal should be *")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

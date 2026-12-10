@@ -123,6 +123,8 @@ var (
 // javaUnicode finds Java's \uXXXX escapes, which Go writes \x{XXXX}.
 var javaUnicode = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
 
+var notWhole = regexp.MustCompile(`\(\?!\^([^()]*)\$\)`)
+
 func matches(pat, s string) bool {
 	if pat == `^(?!\s*$).+` { // Java's "not blank"; Go has no lookahead
 		return strings.TrimSpace(s) != ""
@@ -130,6 +132,9 @@ func matches(pat, s string) bool {
 	if strings.HasPrefix(pat, `^(?=[/\.\-_A-Za-z0-9]+)((?!aws\.).*)|`) { // the EventBridge source: Go has no lookahead
 		return s != "" && strings.ContainsRune(`/.-_`+"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", rune(s[0])) && !strings.HasPrefix(s, "aws.") ||
 			matches(`^\$(\.[\w_-]+(\[(\d+|\*)\])*)*$`, s)
+	}
+	if m := notWhole.FindStringSubmatch(pat); m != nil { // "(?!^X$)rest": s must not be all X (Go has no lookahead)
+		return !matches(m[1], s) && matches(notWhole.ReplaceAllString(pat, ""), s)
 	}
 	reMu.Lock()
 	re, ok := reCache[pat]

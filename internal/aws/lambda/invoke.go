@@ -275,7 +275,7 @@ func (s *Service) invokeAsyncLegacy(w http.ResponseWriter, r *http.Request, c *c
 	}
 	body := core.Body(r)
 	core.Go("lambda.runAsync", func() { s.runAsync(t, body, origin{trace: c.Trace, reqID: c.RequestID, span: true}) })
-	core.RESTJSON(w, c, 202, map[string]int{"Status": 202})
+	w.WriteHeader(202) // the status code is the answer: AWS sends an empty body
 	return nil
 }
 

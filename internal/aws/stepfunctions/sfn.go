@@ -354,9 +354,10 @@ func paginateAs[T any](tag string, items []T, limit int, token string) ([]T, str
 			return nil, "", errBadToken
 		}
 		n, ok := strings.CutPrefix(string(b), pageToken+tag)
-		if start, err = strconv.Atoi(n); err != nil || !ok || start < 0 || start > len(items) {
+		if start, err = strconv.Atoi(n); err != nil || !ok || start < 0 {
 			return nil, "", errBadToken
 		}
+		start = min(start, len(items)) // past the end: the list shrank since pogi issued the token
 	}
 	end := min(start+limit, len(items))
 	if end < len(items) {

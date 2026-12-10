@@ -30,7 +30,7 @@ func TestKafkaMappingCRUD(t *testing.T) {
 	c, _, _ := setup(t)
 	must(c.CreateFunction(ctx, &lambda.CreateFunctionInput{FunctionName: aws.String("f"), Runtime: types.RuntimePython312, Handler: aws.String("app.handler"),
 		Role: aws.String("arn:aws:iam::000000000000:role/r"), Code: &types.FunctionCode{ZipFile: zipFiles(map[string]string{"app.py": "def handler(e, c):\n    return e\n"})}}))
-	in := &lambda.CreateEventSourceMappingInput{FunctionName: aws.String("f"), Topics: []string{"t"},
+	in := &lambda.CreateEventSourceMappingInput{FunctionName: aws.String("f"), Topics: []string{"tt"},
 		SelfManagedEventSource:            &types.SelfManagedEventSource{Endpoints: map[string][]string{"KAFKA_BOOTSTRAP_SERVERS": {"127.0.0.1:1"}}},
 		SourceAccessConfigurations:        []types.SourceAccessConfiguration{{Type: types.SourceAccessTypeVpcSubnet, URI: aws.String("subnet-1")}},
 		SelfManagedKafkaEventSourceConfig: &types.SelfManagedKafkaEventSourceConfig{ConsumerGroupId: aws.String("g1")}}
@@ -60,7 +60,7 @@ func TestKafkaMappingCRUD(t *testing.T) {
 
 	// An MSK cluster ARN is a source too: the mapping is described with that ARN and the MSK config, and no brokers.
 	arn := "arn:aws:kafka:us-east-1:000000000000:cluster/demo/abc"
-	msk := must(c.CreateEventSourceMapping(ctx, &lambda.CreateEventSourceMappingInput{FunctionName: aws.String("f"), EventSourceArn: aws.String(arn), Topics: []string{"t"},
+	msk := must(c.CreateEventSourceMapping(ctx, &lambda.CreateEventSourceMappingInput{FunctionName: aws.String("f"), EventSourceArn: aws.String(arn), Topics: []string{"tt"},
 		StartingPosition: types.EventSourcePositionTrimHorizon, AmazonManagedKafkaEventSourceConfig: &types.AmazonManagedKafkaEventSourceConfig{ConsumerGroupId: aws.String("g2")}}))
 	if aws.ToString(msk.EventSourceArn) != arn || msk.SelfManagedEventSource != nil || msk.StartingPosition != types.EventSourcePositionTrimHorizon ||
 		aws.ToString(msk.AmazonManagedKafkaEventSourceConfig.ConsumerGroupId) != "g2" || len(msk.Topics) != 1 {
