@@ -111,7 +111,10 @@ func (s *Service) ListSinks(_ context.Context, req *lpb.ListSinksRequest) (*lpb.
 		}
 	}
 	s.mu.Unlock()
-	items, next := gapi.Page(all, req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &lpb.ListSinksResponse{Sinks: items, NextPageToken: next}, nil
 }
 
@@ -227,7 +230,10 @@ func (s *Service) ListExclusions(_ context.Context, req *lpb.ListExclusionsReque
 		}
 	}
 	s.mu.Unlock()
-	items, next := gapi.Page(all, req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &lpb.ListExclusionsResponse{Exclusions: items, NextPageToken: next}, nil
 }
 
@@ -315,7 +321,10 @@ func (s *Service) ListLogMetrics(_ context.Context, req *lpb.ListLogMetricsReque
 		}
 	}
 	s.mu.Unlock()
-	items, next := gapi.Page(all, req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &lpb.ListLogMetricsResponse{Metrics: items, NextPageToken: next}, nil
 }
 
@@ -380,7 +389,10 @@ func (s *Service) ListBuckets(_ context.Context, req *lpb.ListBucketsRequest) (*
 		}
 	}
 	s.mu.Unlock()
-	items, next := gapi.Page(all, req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &lpb.ListBucketsResponse{Buckets: items, NextPageToken: next}, nil
 }
 

@@ -145,7 +145,10 @@ func (s *Service) listLoggingLevels(c *core.Ctx, r *http.Request) (any, error) {
 	for _, d := range s.docs(c, "loglevel") {
 		all = append(all, d.F)
 	}
-	items, next := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"logTargetConfigurations": items, "nextToken": next}, nil
 }
 
@@ -250,7 +253,10 @@ func (s *Service) listPackages(c *core.Ctx, r *http.Request) (any, error) {
 		all = append(all, pkgSummary(d, false))
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"packageSummaries": items, "nextToken": next}, nil
 }
 
@@ -343,7 +349,10 @@ func (s *Service) listPackageVersions(c *core.Ctx, r *http.Request) (any, error)
 			all = append(all, obj{"packageName": name, "versionName": v, "status": d.F["status"], "creationDate": d.Created, "lastModifiedDate": d.Modified})
 		}
 	}
-	items, next := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"packageVersionSummaries": items, "nextToken": next}, nil
 }
 
@@ -449,7 +458,10 @@ func (s *Service) listBillingGroups(c *core.Ctx, r *http.Request) (any, error) {
 		}
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"billingGroups": items, "nextToken": next}, nil
 }
 
@@ -486,7 +498,10 @@ func (s *Service) billingThings(c *core.Ctx, r *http.Request) (any, error) {
 		return nil, err
 	}
 	things, _ := d.F["things"].([]any)
-	items, next := pageAt(append([]any{}, things...), q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(append([]any{}, things...), q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"things": items, "nextToken": next}, nil
 }
 
@@ -565,7 +580,10 @@ func (s *Service) listRoleAliases(c *core.Ctx, r *http.Request) (any, error) {
 		all = append(all, d.Name)
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	items, next, err := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"roleAliases": items, "nextMarker": next}, nil
 }
 
@@ -648,7 +666,10 @@ func (s *Service) listStreams(c *core.Ctx, r *http.Request) (any, error) {
 		all = append(all, obj{"streamId": d.Name, "streamArn": d.Arn, "streamVersion": d.Version, "description": d.F["description"]})
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"streams": items, "nextToken": next}, nil
 }
 
@@ -751,7 +772,10 @@ func (s *Service) listDestinations(c *core.Ctx, r *http.Request) (any, error) {
 		all = append(all, obj{"arn": d.Arn, "status": d.F["status"], "statusReason": d.F["statusReason"], "httpUrlSummary": d.F["httpUrlProperties"]})
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	items, next, err := pageAt(all, q.Get("nextToken"), q.Get("maxResults"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"destinationSummaries": items, "nextToken": next}, nil
 }
 

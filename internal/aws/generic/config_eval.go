@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
-	"strconv"
 	"time"
 )
 
@@ -107,12 +106,10 @@ func init() {
 		for _, e := range es {
 			items = append(items, map[string]any{"ResourceEvaluationId": e.Key, "EvaluationStartTimestamp": e.Data["EvaluationStartTimestamp"]})
 		}
-		if tok := str(c.In["NextToken"]); tok != "" {
-			if n, err := strconv.Atoi(tok); err != nil || n < 0 || n > len(items) {
-				return nil, s2Err("InvalidNextTokenException", "The nextToken provided is invalid")
-			}
+		page, next, ok := s2Page(items, c.In["Limit"], str(c.In["NextToken"]))
+		if !ok {
+			return nil, s2Err("InvalidNextTokenException", "The nextToken provided is invalid")
 		}
-		page, next := s2Page(items, c.In["Limit"], str(c.In["NextToken"]))
 		out := map[string]any{"ResourceEvaluations": orEmpty(page)}
 		if next != "" {
 			out["NextToken"] = next

@@ -94,14 +94,22 @@ func s2Names(v any) []string {
 }
 
 // s2Page cuts a list the way the engine's lists do: a limit and an opaque offset token.
-func s2Page(items []any, limit any, token string) (page []any, next string) {
-	off, _ := strconv.Atoi(token)
-	off = min(max(off, 0), len(items))
+// A token that is not an offset pogi issued (not a number, or negative) gives ok false: the caller
+// refuses it with its service's error. A token past the end (the list shrank) gives an empty page.
+func s2Page(items []any, limit any, token string) (page []any, next string, ok bool) {
+	off := 0
+	if token != "" {
+		var err error
+		if off, err = strconv.Atoi(token); err != nil || off < 0 {
+			return nil, "", false
+		}
+	}
+	off = min(off, len(items))
 	page = items[off:]
 	if n, _ := strconv.Atoi(str(limit)); n > 0 && n < len(page) {
 		page, next = page[:n], strconv.Itoa(off+n)
 	}
-	return page, next
+	return page, next, true
 }
 
 // s2Map is a nested structure of a request, or an empty one.

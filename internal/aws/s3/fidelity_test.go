@@ -41,6 +41,17 @@ func TestWriteAndReadRefusals(t *testing.T) {
 		{"range past the end", "GET", "/bkt/k", "", []string{"Range", "bytes=20-29"}, 416, "<ActualObjectSize>10<"},
 		{"several ranges are ignored", "GET", "/bkt/k", "", []string{"Range", "bytes=0-1,4-5"}, 200, "0123456789"},
 		{"another unit is ignored", "GET", "/bkt/k", "", []string{"Range", "BYTES=0-4"}, 200, "0123456789"},
+		{"if-none-match with an etag", "PUT", "/bkt/z", "x", []string{"If-None-Match", `"abc"`}, 501, "<Header>If-None-Match<"},
+		{"legal hold without object lock", "PUT", "/bkt/z", "x", []string{"x-amz-object-lock-legal-hold", "ON"}, 400, "missing ObjectLockConfiguration"},
+		{"copy from a bucket of another owner", "PUT", "/bkt/y", "", []string{"x-amz-copy-source", "bkt/k", "x-amz-source-expected-bucket-owner", "111122223333"}, 403, "AccessDenied"},
+		{"empty annotation", "PUT", "/bkt/k?annotation&annotation-name=a", "", nil, 400, "EntityTooSmall"},
+		{"md5 with a full-object upload", "POST", "/bkt/m?uploads", "", []string{"x-amz-checksum-algorithm", "MD5", "x-amz-checksum-type", "FULL_OBJECT"}, 400, "cannot be used with the md5"},
+		{"complete with no parts", "POST", "/bkt/m?uploadId=x", "<CompleteMultipartUpload></CompleteMultipartUpload>", nil, 400, "MalformedXML"},
+		{"delete if-match size on a plain bucket", "DELETE", "/bkt/k", "", []string{"x-amz-if-match-size", "9"}, 501, "NotImplemented"},
+		{"lifecycle glacier too soon after IA", "PUT", "/bkt?lifecycle", `<LifecycleConfiguration><Rule><ID>r</ID><Status>Enabled</Status><Filter><Prefix>p/</Prefix></Filter><Transition><Days>30</Days><StorageClass>STANDARD_IA</StorageClass></Transition><Transition><Days>40</Days><StorageClass>GLACIER</StorageClass></Transition></Rule></LifecycleConfiguration>`, nil, 400, "30 days more"},
+		{"lifecycle expiration with days and date", "PUT", "/bkt?lifecycle", `<LifecycleConfiguration><Rule><ID>r</ID><Status>Enabled</Status><Filter><Prefix>p/</Prefix></Filter><Expiration><Days>3</Days><Date>2030-01-01T00:00:00Z</Date></Expiration></Rule></LifecycleConfiguration>`, nil, 400, "MalformedXML"},
+		{"lifecycle abort days zero", "PUT", "/bkt?lifecycle", `<LifecycleConfiguration><Rule><ID>r</ID><Status>Enabled</Status><Filter><Prefix>p/</Prefix></Filter><AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>`, nil, 400, "must be a positive integer"},
+		{"lifecycle date off midnight", "PUT", "/bkt?lifecycle", `<LifecycleConfiguration><Rule><ID>r</ID><Status>Enabled</Status><Filter><Prefix>p/</Prefix></Filter><Expiration><Date>2030-01-01T10:00:00Z</Date></Expiration></Rule></LifecycleConfiguration>`, nil, 400, "at midnight GMT"},
 		{"part one of a plain object", "GET", "/bkt/k?partNumber=1", "", nil, 206, "0123456789"},
 	} {
 		if st, body := send(t, tc.method, url+tc.path, tc.body, tc.hdr...); st != tc.status || !strings.Contains(body, tc.in) {
@@ -48,3 +59,37 @@ func TestWriteAndReadRefusals(t *testing.T) {
 		}
 	}
 }
+
+// An ACL set by body replaces the whole ACL (owner included), grant headers give only the grants they name,
+// a body beside a canned ACL is refused, and more than 100 grants are refused.
+func TestStoredACLs(t *testing.T) {
+	c, _, url := setup(t)
+	must(c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("bkt"), ObjectOwnership: "ObjectWriter"}))
+	must(c.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bkt"), Key: aws.String("k"), Body: strings.NewReader("x")}))
+	grant := func(perm string) string {
+		return `<Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Group"><URI>` + logDeliveryURIForTest + `</URI></Grantee><Permission>` + perm + `</Permission></Grant>`
+	}
+	doc := func(grants string) string {
+		return `<AccessControlPolicy><Owner><ID>abc</ID></Owner><AccessControlList>` + grants + `</AccessControlList></AccessControlPolicy>`
+	}
+	if st, body := send(t, "PUT", url+"/bkt/k?acl", doc(grant("READ"))); st != 200 {
+		t.Fatalf("put acl: %d %s", st, body)
+	}
+	if _, body := send(t, "GET", url+"/bkt/k?acl", ""); strings.Count(body, "<Grant>") != 1 || !strings.Contains(body, "READ") {
+		t.Errorf("a body ACL must be the whole ACL: %s", body)
+	}
+	if st, body := send(t, "PUT", url+"/bkt/k?acl", doc(grant("READ")), "x-amz-acl", "private"); st != 400 || !strings.Contains(body, "UnexpectedContent") {
+		t.Errorf("body with a canned ACL: %d %s", st, body)
+	}
+	if st, body := send(t, "PUT", url+"/bkt/k?acl", doc(strings.Repeat(grant("READ"), 101))); st != 400 || !strings.Contains(body, "MalformedACLError") {
+		t.Errorf("101 grants: %d %s", st, body)
+	}
+	if st, body := send(t, "PUT", url+"/bkt/k?acl", "", "x-amz-grant-write-acp", `id="abc"`); st != 200 {
+		t.Fatalf("grant header: %d %s", st, body)
+	}
+	if _, body := send(t, "GET", url+"/bkt/k?acl", ""); strings.Count(body, "<Grant>") != 1 || !strings.Contains(body, "WRITE_ACP") {
+		t.Errorf("grant headers give only the named grants: %s", body)
+	}
+}
+
+const logDeliveryURIForTest = "http://acs.amazonaws.com/groups/s3/LogDelivery"

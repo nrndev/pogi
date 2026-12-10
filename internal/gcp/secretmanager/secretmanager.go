@@ -223,17 +223,19 @@ func checkAliases(p *smpb.Secret, vs []*version) error {
 }
 
 // page cuts one page from a sorted list; the token is the offset of the next page.
-func page[T any](items []T, size int32, token string) ([]T, string) {
-	start, _ := strconv.Atoi(token)
-	start = min(max(start, 0), len(items))
+func page[T any](items []T, size int32, token string) ([]T, string, error) {
+	start, err := gapi.PageOffset(token, len(items))
+	if err != nil {
+		return nil, "", err
+	}
 	end := len(items)
 	if size > 0 {
 		end = min(end, start+int(size))
 	}
 	if end < len(items) {
-		return items[start:end], strconv.Itoa(end)
+		return items[start:end], strconv.Itoa(end), nil
 	}
-	return items[start:end], ""
+	return items[start:end], "", nil
 }
 
 // update copies the fields named by an update mask from src to dst.
@@ -376,7 +378,10 @@ func (s *Service) ListSecrets(_ context.Context, req *smpb.ListSecretsRequest) (
 			list = append(list, p)
 		}
 	}
-	items, next := page(list, req.PageSize, req.PageToken)
+	items, next, err := page(list, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &smpb.ListSecretsResponse{NextPageToken: next, TotalSize: int32(len(list))}
 	for _, p := range items {
 		out.Secrets = append(out.Secrets, clone(p))
@@ -459,7 +464,10 @@ func (s *Service) ListSecretVersions(_ context.Context, req *smpb.ListSecretVers
 	for _, v := range slices.Backward(sc.versions) {
 		list = append(list, v.p)
 	}
-	items, next := page(list, req.PageSize, req.PageToken)
+	items, next, err := page(list, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &smpb.ListSecretVersionsResponse{NextPageToken: next, TotalSize: int32(len(list))}
 	for _, p := range items {
 		out.Versions = append(out.Versions, clone(p))
