@@ -439,7 +439,7 @@ func TestMetricFilterPublishesMetrics(t *testing.T) {
 	must(m.PutMetricAlarm(ctx, &cloudwatch.PutMetricAlarmInput{AlarmName: aws.String("errors-high"), Namespace: aws.String("App"), MetricName: aws.String("Errors"),
 		Statistic: cwtypes.StatisticSum, Period: aws.Int32(3600), EvaluationPeriods: aws.Int32(1), Threshold: aws.Float64(1),
 		ComparisonOperator: cwtypes.ComparisonOperatorGreaterThanThreshold}))
-	cw.Evaluate(time.Now())
+	cw.Evaluate(time.Now().Add(time.Hour)) // the hour with the data is over
 	a := must(m.DescribeAlarms(ctx, &cloudwatch.DescribeAlarmsInput{AlarmNames: []string{"errors-high"}})).MetricAlarms[0]
 	if a.StateValue != cwtypes.StateValueAlarm {
 		t.Fatalf("alarm = %s", aws.ToString(a.StateReason))

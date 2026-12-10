@@ -164,7 +164,7 @@ func TestMetricsAlarmsOverCBOR(t *testing.T) {
 	must(c.PutMetricData(ctx, &cloudwatch.PutMetricDataInput{Namespace: aws.String("App"),
 		MetricData: []types.MetricDatum{{MetricName: aws.String("CPU"), Value: aws.Float64(90)}}}))
 	roundTrip(t, hub)
-	svc.Evaluate(time.Now())
+	svc.Evaluate(time.Now().Add(time.Minute)) // the period with the data is over
 	if a := alarm(); a.StateValue != types.StateValueAlarm || a.StateUpdatedTimestamp == nil || !strings.Contains(*a.StateReason, "Threshold Crossed") {
 		t.Fatalf("alarm after evaluation = %+v", a)
 	}

@@ -710,7 +710,8 @@ var limitSkip = map[string]map[string]bool{
 	"cloudwatch": {"GetMetricStatistics.Statistics": true, "GetMetricStatistics.Unit": true, "GetMetricStatistics.Period": true,
 		"GetMetricStatistics.Dimensions": true, "PutMetricData.MetricData": true, "ListMetrics.RecentlyActive": true, "ListMetrics.Dimensions": true,
 		"DescribeAlarms.StateValue": true, "DescribeAlarms.AlarmTypes": true, "SetAlarmState.StateValue": true, "DescribeAlarmHistory.HistoryItemType": true,
-		"DescribeAlarmHistory.ScanBy": true, "DescribeAlarmsForMetric.Statistic": true, "PutMetricAlarm.ComparisonOperator": true, "DescribeAlarms.AlarmNames": true, "PutMetricStream.OutputFormat": true, "DescribeInsightRules.MaxResults": true},
+		"DescribeAlarmHistory.ScanBy": true, "DescribeAlarmsForMetric.Statistic": true, "PutMetricAlarm.ComparisonOperator": true, "DescribeAlarms.AlarmNames": true, "PutMetricStream.OutputFormat": true, "DescribeInsightRules.MaxResults": true,
+		"EnableInsightRules.RuleNames": true, "DisableInsightRules.RuleNames": true, "DeleteInsightRules.RuleNames": true},
 	// CodeBuild words a bad sort order, sort field and queued timeout override its own way.
 	"codebuild":   {"sortOrder": true, "ListProjects.sortBy": true, "BatchGetBuilds.ids": true, "BatchDeleteBuilds.ids": true, "CreateProject.timeoutInMinutes": true, "UpdateProject.timeoutInMinutes": true, "BatchGetProjects.names": true, "RetryBuildBatch.retryType": true, "DescribeCodeCoverages.minLineCoveragePercentage": true, "DescribeCodeCoverages.maxLineCoveragePercentage": true, "StartBuild.queuedTimeoutInMinutesOverride": true},
 	"cognito-idp": {"Session": true},
