@@ -78,7 +78,28 @@ func (s *Service) createArchive(c *core.Ctx, in *Archive) (any, error) {
 	a := &Archive{ArchiveName: in.ArchiveName, ArchiveArn: c.ARN("events", "archive/"+in.ArchiveName), EventSourceArn: b.arn(),
 		Description: in.Description, EventPattern: in.EventPattern, RetentionDays: in.RetentionDays, State: "ENABLED", CreationTime: core.Unix(time.Now())}
 	s.st.Archives[k] = a
+	b.Rules[archiveRule(a.ArchiveName)] = &Rule{Name: archiveRule(a.ArchiveName), State: "ENABLED", ManagedBy: "prod.vhs.events.aws.internal",
+		EventPattern: managedPattern(a.EventPattern), Targets: []*Target{{Id: archiveRule(a.ArchiveName), Arn: a.ArchiveArn}}}
 	return map[string]any{"ArchiveArn": a.ArchiveArn, "State": a.State, "CreationTime": a.CreationTime}, nil
+}
+
+// archiveRule is the name of the rule an archive owns on its bus.
+func archiveRule(archive string) string { return "Events-Archive-" + archive }
+
+// managedPattern is an archive's pattern with replayed events left out, as that rule carries it.
+func managedPattern(src string) string {
+	m := map[string]any{}
+	if src != "" {
+		_ = json.Unmarshal([]byte(src), &m)
+	}
+	m["replay-name"] = []any{map[string]any{"exists": false}}
+	return marshal(m)
+}
+
+// archiveBus finds the bus an archive reads from; lock held.
+func (s *Service) archiveBus(a *Archive) *Bus {
+	_, region, account, res, _ := core.ParseARN(a.EventSourceArn)
+	return s.bus(account, region, strings.TrimPrefix(res, "event-bus/"))
 }
 
 func (s *Service) describeArchive(c *core.Ctx, in *struct{ ArchiveName string }) (any, error) {
@@ -148,6 +169,10 @@ func (s *Service) updateArchive(c *core.Ctx, in *struct {
 	}
 	if in.EventPattern != nil {
 		a.EventPattern, a.pat = *in.EventPattern, nil
+		if b := s.archiveBus(a); b != nil && b.Rules[archiveRule(a.ArchiveName)] != nil {
+			r := b.Rules[archiveRule(a.ArchiveName)]
+			r.EventPattern, r.pat = managedPattern(a.EventPattern), nil
+		}
 	}
 	if in.RetentionDays != nil {
 		a.RetentionDays = *in.RetentionDays
@@ -158,8 +183,12 @@ func (s *Service) updateArchive(c *core.Ctx, in *struct {
 func (s *Service) deleteArchive(c *core.Ctx, in *struct{ ArchiveName string }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.archive(c, in.ArchiveName); err != nil {
+	a, err := s.archive(c, in.ArchiveName)
+	if err != nil {
 		return nil, err
+	}
+	if b := s.archiveBus(a); b != nil {
+		delete(b.Rules, archiveRule(a.ArchiveName))
 	}
 	delete(s.st.Archives, key(c.Account, c.Region, in.ArchiveName))
 	return nil, nil
@@ -190,6 +219,8 @@ func (s *Service) startReplay(c *core.Ctx, r *Replay) (any, error) {
 	for _, f := range r.Destination.FilterArns {
 		if _, _, _, res, _ := core.ParseARN(f); !strings.HasPrefix(res, "rule/") {
 			return nil, invalid("Parameter Destination.FilterArns is not valid. Reason: Must contain rules ARNs.")
+		} else if strings.HasPrefix(res[strings.LastIndex(res, "/")+1:], "Events-Archive-") {
+			return nil, invalid("Parameter Destination.FilterArns is not valid. Reason: Must not be service rule.")
 		}
 	}
 	evs, err := s.addReplay(c, r)
@@ -347,7 +378,9 @@ type Connection struct {
 			} `json:",omitempty"`
 		} `json:",omitempty"`
 	}
-	SecretArn                                          string
+	SecretArn                                          string `json:",omitempty"`
+	KmsKeyIdentifier                                   string `json:",omitempty"`
+	StateReason                                        string `json:",omitempty"`
 	CreationTime, LastModifiedTime, LastAuthorizedTime float64
 }
 
@@ -369,6 +402,26 @@ func (c Connection) public() Connection {
 	if b := c.AuthParameters.BasicAuthParameters; b != nil {
 		c.AuthParameters.BasicAuthParameters = &basicAuth{Username: b.Username}
 	}
+	if p := c.AuthParameters.InvocationHttpParameters; p != nil { // a secret parameter's value is never shown again
+		hide := func(in []struct {
+			Key, Value    string
+			IsValueSecret bool
+		}) []struct {
+			Key, Value    string
+			IsValueSecret bool
+		} {
+			out := append(in[:0:0], in...)
+			for i := range out {
+				if out[i].IsValueSecret {
+					out[i].Value = ""
+				}
+			}
+			return out
+		}
+		cp := *p
+		cp.HeaderParameters, cp.QueryStringParameters, cp.BodyParameters = hide(p.HeaderParameters), hide(p.QueryStringParameters), hide(p.BodyParameters)
+		c.AuthParameters.InvocationHttpParameters = &cp
+	}
 	return c
 }
 
@@ -387,6 +440,12 @@ func (s *Service) createConnection(c *core.Ctx, in *Connection) (any, error) {
 	case in.AuthorizationType != "API_KEY" && in.AuthorizationType != "BASIC" && in.AuthorizationType != "OAUTH_CLIENT_CREDENTIALS":
 		return nil, invalid("AuthorizationType %s is not valid.", in.AuthorizationType)
 	}
+	if err := in.checkAuth(); err != nil {
+		return nil, err
+	}
+	if in.KmsKeyIdentifier != "" && !kmsIDRe.MatchString(in.KmsKeyIdentifier) {
+		return nil, badKms(in.KmsKeyIdentifier)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := key(c.Account, c.Region, in.Name)
@@ -399,6 +458,30 @@ func (s *Service) createConnection(c *core.Ctx, in *Connection) (any, error) {
 	in.ConnectionState, in.CreationTime, in.LastModifiedTime, in.LastAuthorizedTime = "AUTHORIZED", now, now, now
 	s.st.Connections[k] = in
 	return map[string]any{"ConnectionArn": in.ConnectionArn, "ConnectionState": in.ConnectionState, "CreationTime": in.CreationTime, "LastModifiedTime": in.LastModifiedTime}, nil
+}
+
+func badKms(k string) error {
+	return invalid("1 validation error detected: Value '%s' at 'kmsKeyIdentifier' failed to satisfy constraint: Member must satisfy regular expression pattern: ^[a-zA-Z0-9_\\-/:]*$", k)
+}
+
+// checkAuth refuses AuthParameters that do not name exactly one authorization type, and an OAuth
+// endpoint that is not HTTPS.
+func (c *Connection) checkAuth() error {
+	p := c.AuthParameters
+	n := 0
+	for _, set := range []bool{p.ApiKeyAuthParameters != nil, p.BasicAuthParameters != nil, len(p.OAuthParameters) > 0} {
+		if set {
+			n++
+		}
+	}
+	if n != 1 {
+		return invalid("Failed to create the connection(s). Parameter AuthParameters is not valid. Reason: The value for AuthParameters must include exactly one authorization type.")
+	}
+	var o struct{ AuthorizationEndpoint string }
+	if json.Unmarshal(p.OAuthParameters, &o) == nil && o.AuthorizationEndpoint != "" && !strings.HasPrefix(o.AuthorizationEndpoint, "https://") {
+		return invalid("Failed to create the connection(s). Parameter AuthorizationEndpoint is not valid. Reason: Endpoint '%s' is invalid, please provide a valid HTTPS endpoint URL.", o.AuthorizationEndpoint)
+	}
+	return nil
 }
 
 func (s *Service) describeConnection(c *core.Ctx, in *struct{ Name string }) (any, error) {
@@ -415,6 +498,9 @@ func (s *Service) listConnections(c *core.Ctx, in *struct {
 	listInput
 	ConnectionState string
 }) (any, error) {
+	if in.ConnectionState != "" && in.NamePrefix != "" {
+		return nil, invalid("Failed to list the connection(s). Request failed because only one filter is supported per request, either ConnectionState or NamePrefix.")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []Connection
@@ -425,7 +511,7 @@ func (s *Service) listConnections(c *core.Ctx, in *struct {
 	}
 	items, next, err := page(out, func(c Connection) string { return c.Name }, in.NextToken, in.Limit)
 	if err != nil {
-		return nil, err
+		return nil, malformedToken(err)
 	}
 	return list("Connections", items, next), nil
 }
@@ -455,7 +541,13 @@ func (s *Service) updateConnection(c *core.Ctx, in *Connection) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if in.KmsKeyIdentifier != "" && !kmsIDRe.MatchString(in.KmsKeyIdentifier) {
+		return nil, badKms(in.KmsKeyIdentifier)
+	}
 	n := *old
+	if in.KmsKeyIdentifier != "" {
+		n.KmsKeyIdentifier = in.KmsKeyIdentifier
+	}
 	if in.Description != "" {
 		n.Description = in.Description
 	}
@@ -467,10 +559,21 @@ func (s *Service) updateConnection(c *core.Ctx, in *Connection) (any, error) {
 	} else if p.InvocationHttpParameters != nil {
 		n.AuthParameters.InvocationHttpParameters = p.InvocationHttpParameters
 	}
+	if n.SecretArn == "" {
+		n.SecretArn = c.ARN("secretsmanager", "secret:events!connection/"+in.Name+"/"+core.UUID()+"-"+core.UUID()[:6])
+	}
 	now := core.Unix(time.Now())
-	n.LastModifiedTime, n.LastAuthorizedTime, n.ConnectionState = now, now, "AUTHORIZED"
+	n.LastModifiedTime, n.LastAuthorizedTime, n.ConnectionState, n.StateReason = now, now, "AUTHORIZED", ""
 	s.st.Connections[key(c.Account, c.Region, in.Name)] = &n
 	return n.withState("AUTHORIZED"), nil
+}
+
+// malformedToken words a refused NextToken as connections and API destinations do (other lists say less).
+func malformedToken(err error) error {
+	if strings.Contains(core.AsError(err).Msg, "NextToken") {
+		return invalid("Parameter NextToken is not valid. Reason: The request is malformed.")
+	}
+	return err
 }
 
 // deauthorizeConnection drops the stored secrets; the connection can be updated to authorize it again.
@@ -484,6 +587,7 @@ func (s *Service) deauthorizeConnection(c *core.Ctx, in *struct{ Name string }) 
 	n := *old
 	n.AuthParameters.ApiKeyAuthParameters, n.AuthParameters.BasicAuthParameters, n.AuthParameters.OAuthParameters = nil, nil, nil
 	n.ConnectionState, n.LastModifiedTime = "DEAUTHORIZED", core.Unix(time.Now())
+	n.StateReason, n.SecretArn = "The authorization parameters were removed from this connection by a DeauthorizeConnection operation.", ""
 	s.st.Connections[key(c.Account, c.Region, in.Name)] = &n
 	return n.withState("DEAUTHORIZING"), nil
 }
@@ -573,7 +677,7 @@ func (s *Service) listAPIDestinations(c *core.Ctx, in *struct {
 	}
 	items, next, err := page(out, func(d APIDestination) string { return d.Name }, in.NextToken, in.Limit)
 	if err != nil {
-		return nil, err
+		return nil, malformedToken(err)
 	}
 	return list("ApiDestinations", items, next), nil
 }

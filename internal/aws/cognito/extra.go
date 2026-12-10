@@ -373,7 +373,7 @@ func (p *Pool) secretsOf(cl *Client) []ClientSecret {
 		if p.Secrets == nil {
 			p.Secrets = map[string][]ClientSecret{}
 		}
-		p.Secrets[cl.ClientId] = []ClientSecret{{ClientSecretId: core.RandString(24, lowerNum), ClientSecretValue: cl.ClientSecret, ClientSecretCreateDate: cl.CreationDate}}
+		p.Secrets[cl.ClientId] = []ClientSecret{{ClientSecretId: cl.ClientId + "--" + strconv.FormatInt(time.Now().UnixMilli(), 10), ClientSecretValue: cl.ClientSecret, ClientSecretCreateDate: cl.CreationDate}}
 	}
 	return p.Secrets[cl.ClientId]
 }
@@ -416,7 +416,11 @@ func (s *Service) addUserPoolClientSecret(c *core.Ctx, in *secretInput) (any, er
 	if len(list) >= 2 {
 		return nil, core.Errorf(400, "LimitExceededException", "Client secrets cannot exceed limit of 2 secrets.")
 	}
-	x := ClientSecret{ClientSecretId: cl.ClientId + "--" + strconv.FormatInt(time.Now().UnixMilli(), 10), ClientSecretValue: cmp.Or(in.ClientSecret, core.RandString(51, lowerNum)),
+	ms := time.Now().UnixMilli()
+	for slices.ContainsFunc(list, func(s ClientSecret) bool { return s.ClientSecretId == cl.ClientId+"--"+strconv.FormatInt(ms, 10) }) {
+		ms++ // ids are the client id and a millisecond stamp: keep them unique
+	}
+	x := ClientSecret{ClientSecretId: cl.ClientId + "--" + strconv.FormatInt(ms, 10), ClientSecretValue: cmp.Or(in.ClientSecret, core.RandString(51, lowerNum)),
 		ClientSecretCreateDate: core.Time(time.Now())}
 	p.Secrets[cl.ClientId] = append(list, x)
 	// ponytail: sign-in checks the client's first secret only; a rotated secret is listed but not yet accepted there.
@@ -595,7 +599,7 @@ func (s *Service) setLogDeliveryConfiguration(c *core.Ctx, in *logInput) (any, e
 	}
 	for _, l := range in.LogConfigurations {
 		s3, _ := l["S3Configuration"].(map[string]any)
-		if arn, _ := s3["BucketArn"].(string); arn != "" && !strings.HasPrefix(arn, "arn:aws:s3:::") {
+		if arn, _ := s3["BucketArn"].(string); arn != "" && (!strings.HasPrefix(arn, "arn:aws:s3:::") || len(arn) > len("arn:aws:s3:::")+63) { // an S3 bucket name has at most 63 characters
 			return nil, invalid("Invalid ARN, please check the arn : %s", arn)
 		}
 		if p.Settings.UserPoolTier == "ESSENTIALS" || p.Settings.UserPoolTier == "LITE" {

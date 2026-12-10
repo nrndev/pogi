@@ -29,7 +29,17 @@ type Document struct {
 	Versions    []*DocVersion     `json:"versions"`
 	Tags        map[string]string `json:"tags,omitempty"`
 	Shared      []string          `json:"shared,omitempty"` // account ids it is shared with
-	Owner       string            `json:"owner,omitempty"`  // "Amazon" for the built-in ones
+	Requires    []DocRequire      `json:"requires,omitempty"`
+	SharedVer   map[string]string `json:"sharedVer,omitempty"` // the version each account was given
+	Owner       string            `json:"owner,omitempty"`     // "Amazon" for the built-in ones
+}
+
+// DocRequire is a document another document needs (CreateDocument's Requires).
+type DocRequire struct {
+	Name        string `json:"name"`
+	Version     string `json:"version,omitempty"`
+	RequireType string `json:"requireType,omitempty"`
+	VersionName string `json:"versionName,omitempty"`
 }
 
 // DocVersion is one revision of a document.
@@ -46,15 +56,28 @@ type docSpec struct {
 	SchemaVersion string `json:"schemaVersion"`
 	Description   string `json:"description"`
 	Parameters    map[string]struct {
-		Type        string `json:"type"`
-		Description string `json:"description"`
-		Default     any    `json:"default"`
+		Type        string   `json:"type"`
+		Description string   `json:"description"`
+		Default     any      `json:"default"`
+		Allowed     []string `json:"allowedValues"`
 	} `json:"parameters"`
-	MainSteps []struct {
-		Action string         `json:"action"`
-		Name   string         `json:"name"`
-		Inputs map[string]any `json:"inputs"`
-	} `json:"mainSteps"`
+	MainSteps []stepDef `json:"mainSteps"`
+	Outputs   []string  `json:"outputs"`
+}
+
+// stepDef is a step of a runbook, as its author wrote it.
+type stepDef struct {
+	Action         string         `json:"action"`
+	Name           string         `json:"name"`
+	Inputs         map[string]any `json:"inputs"`
+	NextStep       string         `json:"nextStep"`
+	IsEnd          bool           `json:"isEnd"`
+	OnFailure      string         `json:"onFailure"`
+	IsCritical     *bool          `json:"isCritical"`
+	TimeoutSeconds any            `json:"timeoutSeconds"`
+	Outputs        []struct {
+		Name, Selector, Type string
+	} `json:"outputs"`
 }
 
 var docTypes = []string{"Command", "Policy", "Automation", "Session", "Package", "ApplicationConfiguration", "ApplicationConfigurationSchema",
@@ -101,11 +124,19 @@ const powershellDoc = `{"schemaVersion":"2.2","description":"Run a PowerShell sc
 "executionTimeout":{"type":"String","default":"3600","description":"(Optional) The time in seconds for a command to complete before it is considered to have failed."}},
 "mainSteps":[{"action":"aws:runPowerShellScript","name":"runPowerShellScript","inputs":{"timeoutSeconds":"{{ executionTimeout }}","runCommand":"{{ commands }}"}}]}`
 
+const patchBaselineDoc = `{"schemaVersion":"2.2","description":"Scan for or install the patches a patch baseline approves.",
+"parameters":{"Operation":{"type":"String","allowedValues":["Scan","Install"],"description":"(Required) Scan or install patches."},
+"RebootOption":{"type":"String","default":"RebootIfNeeded","allowedValues":["RebootIfNeeded","NoReboot"],"description":"(Optional) Reboot behavior after a patch Install operation."},
+"SnapshotId":{"type":"String","default":"","description":"(Optional) The snapshot ID to use to retrieve a patch baseline snapshot."},
+"InstallOverrideList":{"type":"String","default":"","description":"(Optional) An https URL or an Amazon S3 path-style URL to the list of patches to be installed."}},
+"mainSteps":[{"action":"aws:runPatchBaseline","name":"PatchLinux","inputs":{"Operation":"{{ Operation }}"}}]}`
+
 // builtinDocs are the AWS-owned documents that SendCommand most often names.
 // ponytail: only the two script documents run; the others exist to be listed and read.
 var builtinDocs = func() map[string]*Document {
 	m := map[string]*Document{}
 	for name, content := range map[string]string{"AWS-RunShellScript": shellDoc, "AWS-RunPowerShellScript": powershellDoc,
+		"AWS-RunPatchBaseline":        patchBaselineDoc,
 		"AWS-UpdateSSMAgent":          `{"schemaVersion":"2.0","description":"Update the SSM Agent.","mainSteps":[{"action":"aws:updateSsmAgent","name":"update","inputs":{}}]}`,
 		"AWS-ConfigureAWSPackage":     `{"schemaVersion":"2.0","description":"Install or uninstall a Distributor package.","mainSteps":[{"action":"aws:configurePackage","name":"configure","inputs":{}}]}`,
 		"AWS-GatherSoftwareInventory": `{"schemaVersion":"1.2","description":"Gather software inventory.","runtimeConfig":{"aws:softwareInventory":{"properties":[{}]}}}`} {
@@ -189,6 +220,7 @@ type docDesc struct {
 	DocumentFormat  string
 	TargetType      string `json:",omitempty"`
 	Tags            []tag
+	Requires        []map[string]string `json:",omitempty"`
 }
 
 func platforms(spec *docSpec) []string {
@@ -213,6 +245,14 @@ func platforms(spec *docSpec) []string {
 	return all
 }
 
+// platformsOf is the platforms a document runs on: none for the configuration documents, which no node runs.
+func platformsOf(typ string, spec *docSpec) []string {
+	if strings.HasPrefix(typ, "ApplicationConfiguration") {
+		return []string{}
+	}
+	return platforms(spec)
+}
+
 // uuidOf is a UUID made from a name, so the same name always gives the same id.
 func uuidOf(name string) string {
 	h := sha256.Sum256([]byte(name))
@@ -231,9 +271,18 @@ func (d *Document) describe(v *DocVersion) docDesc {
 	}
 	out := docDesc{DocumentId: d.ID, DisplayName: d.DisplayName, Hash: hex.EncodeToString(sum[:]), HashType: "Sha256", Name: d.Name, Owner: d.owner(), VersionName: v.Name,
 		CreatedDate: core.Time(v.Created), Status: "Active", DocumentVersion: strconv.Itoa(v.Version), Description: spec.Description,
-		Parameters: []docParam{}, PlatformTypes: platforms(spec), DocumentType: d.Type, SchemaVersion: spec.SchemaVersion,
+		Parameters: []docParam{}, PlatformTypes: platformsOf(d.Type, spec), DocumentType: d.Type, SchemaVersion: spec.SchemaVersion,
 		LatestVersion: strconv.Itoa(d.Versions[len(d.Versions)-1].Version), DefaultVersion: strconv.Itoa(d.Default),
 		DocumentFormat: v.Format, TargetType: d.TargetType, Tags: []tag{}}
+	for _, r := range d.Requires {
+		m := map[string]string{"Name": r.Name}
+		for k, v := range map[string]string{"Version": r.Version, "RequireType": r.RequireType, "VersionName": r.VersionName} {
+			if v != "" {
+				m[k] = v
+			}
+		}
+		out.Requires = append(out.Requires, m)
+	}
 	for _, name := range core.SortedKeys(spec.Parameters) {
 		p := spec.Parameters[name]
 		def := ""
@@ -265,12 +314,25 @@ func checkContent(typ, content, format string) error {
 	if (typ == "Command" || typ == "Automation" || typ == "Session") && format != "TEXT" && spec.SchemaVersion == "" {
 		return core.Errorf(400, "InvalidDocumentContent", "The content for the document is not valid: schemaVersion is required.")
 	}
+	if typ == "Automation" {
+		for _, st := range spec.MainSteps {
+			if st.Action == "aws:loop" {
+				if err := checkLoop(st); err != nil {
+					return err
+				}
+			}
+			if n, err := strconv.Atoi(fmt.Sprint(st.Inputs["MaxIterations"])); st.Action == "aws:loop" && st.Inputs["MaxIterations"] != nil && (err != nil || n < 1 || n > 100) {
+				return core.Errorf(400, "InvalidDocumentContent", "In step %s, the 'MaxIterations' input must be at least 1 and not greater than 100. Provided value was %v.", st.Name, st.Inputs["MaxIterations"])
+			}
+		}
+	}
 	return nil
 }
 
 func (s *Service) createDocument(c *core.Ctx, in *struct {
 	Name, Content, DocumentType, DocumentFormat, TargetType, VersionName, DisplayName string
 	Tags                                                                              []tag
+	Requires                                                                          []DocRequire
 }) (any, error) {
 	typ, format := orDefault(in.DocumentType, "Command"), orDefault(in.DocumentFormat, "JSON")
 	low := strings.ToLower(in.Name)
@@ -287,11 +349,15 @@ func (s *Service) createDocument(c *core.Ctx, in *struct {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	reqs, err := s.checkRequires(c, typ, in.Requires)
+	if err != nil {
+		return nil, err
+	}
 	k := key(c.Account, c.Region, in.Name)
 	if s.st.Docs[k] != nil {
 		return nil, core.Errorf(400, "DocumentAlreadyExists", "Document with same name %s already exists", in.Name)
 	}
-	d := &Document{ID: core.UUID(), DisplayName: in.DisplayName, Name: in.Name, Account: c.Account, Region: c.Region, Type: typ, TargetType: in.TargetType, Default: 1, Tags: map[string]string{},
+	d := &Document{ID: core.UUID(), DisplayName: in.DisplayName, Name: in.Name, Account: c.Account, Region: c.Region, Type: typ, TargetType: in.TargetType, Default: 1, Tags: map[string]string{}, Requires: reqs,
 		Versions: []*DocVersion{{Version: 1, Name: in.VersionName, Content: in.Content, Format: format, Created: time.Now().UTC()}}}
 	for _, t := range in.Tags {
 		d.Tags[t.Key] = t.Value
@@ -299,7 +365,34 @@ func (s *Service) createDocument(c *core.Ctx, in *struct {
 	s.st.Docs[k] = d
 	desc := d.describe(d.Versions[0])
 	desc.Status = "Creating" // the next read shows Active
-	return map[string]any{"DocumentDescription": desc}, nil
+	out := map[string]any{}
+	b, _ := json.Marshal(desc)
+	_ = json.Unmarshal(b, &out)
+	if strings.HasPrefix(typ, "ApplicationConfiguration") || typ == "Automation" && strings.Contains(in.Content, "aws:loop") {
+		out["CloudProviders"] = []string{"AWS"}
+	}
+	return map[string]any{"DocumentDescription": out}, nil
+}
+
+// checkRequires validates the documents a new document needs: each must exist (a name or a document ARN names it),
+// and an ApplicationConfiguration document may not name a version by VersionName. The caller holds the lock.
+func (s *Service) checkRequires(c *core.Ctx, typ string, in []DocRequire) ([]DocRequire, error) {
+	var out []DocRequire
+	for _, r := range in {
+		if typ == "ApplicationConfiguration" && r.VersionName != "" {
+			return nil, validation("VersionName under Requires is not supported for ApplicationConfiguration document.")
+		}
+		name := r.Name
+		if i := strings.LastIndex(name, ":document/"); strings.HasPrefix(name, "arn:") && i >= 0 {
+			name = name[i+len(":document/"):]
+		}
+		if s.document(c, name) == nil {
+			return nil, validation("Document with name %s does not exist.", name)
+		}
+		r.Name = name
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 func orDefault(v, def string) string {
@@ -326,6 +419,10 @@ func (s *Service) updateDocument(c *core.Ctx, in *struct {
 }) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	d := s.document(c, in.Name)
+	if d == nil { // AWS gives no message here
+		return nil, core.Errorf(400, "InvalidDocument", "")
+	}
 	d, err := s.ownedDoc(c, in.Name)
 	if err != nil {
 		return nil, err
@@ -365,7 +462,7 @@ func (s *Service) updateDocumentDefaultVersion(c *core.Ctx, in *struct{ Name, Do
 	}
 	v := d.version(in.DocumentVersion, "")
 	if in.DocumentVersion == "" || v == nil {
-		return nil, core.Errorf(400, "InvalidDocumentVersion", "The document version is not valid or does not exist.")
+		return nil, core.Errorf(400, "InvalidDocumentVersion", "Document with name %s with version %s does not exist.", d.Name, in.DocumentVersion)
 	}
 	d.Default = v.Version
 	return map[string]any{"Description": map[string]any{"Name": d.Name, "DefaultVersion": strconv.Itoa(v.Version), "DefaultVersionName": v.Name}}, nil
@@ -379,7 +476,7 @@ func (s *Service) pick(c *core.Ctx, name, version, versionName string) (*Documen
 	}
 	v := d.version(version, versionName)
 	if v == nil {
-		return nil, nil, core.Errorf(400, "InvalidDocument", "Document with name %s and version %s does not exist.", name, orDefault(version, versionName))
+		return nil, nil, core.Errorf(400, "InvalidDocument", "Document with name %s with version %s does not exist.", name, orDefault(version, versionName))
 	}
 	return d, v, nil
 }
@@ -406,10 +503,21 @@ func (s *Service) getDocument(c *core.Ctx, in *struct{ Name, DocumentVersion, Ve
 	defer s.mu.Unlock()
 	d, v, err := s.pick(c, in.Name, in.DocumentVersion, in.VersionName)
 	if err != nil {
+		if d := s.document(c, in.Name); d != nil {
+			if n, e := strconv.Atoi(in.DocumentVersion); e == nil {
+				return nil, core.Errorf(400, "InvalidDocumentVersion", "Document version: %d is invalid, latest version is %d", n, d.Versions[len(d.Versions)-1].Version)
+			}
+		}
 		return nil, err
 	}
+	content, format := v.Content, v.Format
+	if want := orDefault(in.DocumentFormat, "JSON"); want != format && (want == "JSON" || want == "YAML") {
+		if conv, err := convertDoc(content, want); err == nil {
+			content, format = conv, want
+		}
+	}
 	out := map[string]any{"Name": d.Name, "CreatedDate": core.Time(v.Created), "DocumentVersion": strconv.Itoa(v.Version), "Status": "Active",
-		"Content": v.Content, "DocumentType": d.Type, "DocumentFormat": v.Format, "AllowInvalidContent": false}
+		"Content": content, "DocumentType": d.Type, "DocumentFormat": format, "AllowInvalidContent": false}
 	if v.Name != "" {
 		out["VersionName"] = v.Name
 	}
@@ -430,6 +538,18 @@ func (s *Service) listDocuments(c *core.Ctx, in *struct {
 	filters := slices.Clone(in.Filters)
 	for _, f := range in.DocumentFilterList { // the older filter list, keys Name, Owner, PlatformTypes and DocumentType
 		filters = append(filters, docFilter{f.Key, []string{f.Value}})
+	}
+	tagFilters := 0
+	for _, f := range filters {
+		switch {
+		case strings.HasPrefix(f.Key, "tag:"):
+			tagFilters++
+		case !slices.Contains([]string{"Name", "Owner", "PlatformTypes", "DocumentType", "TargetType", "TagKey"}, f.Key):
+			return nil, validation("%s is not a known filter key.", f.Key)
+		}
+	}
+	if tagFilters > 1 {
+		return nil, validation("tag: should not be specified more than one time.")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -467,6 +587,8 @@ func (s *Service) listDocuments(c *core.Ctx, in *struct {
 			})
 		case k == "DocumentType":
 			return slices.Contains(f.Values, d.Type)
+		case k == "TargetType":
+			return slices.Contains(f.Values, d.TargetType)
 		case k == "PlatformTypes" && spec != nil:
 			return slices.ContainsFunc(platforms(spec), func(p string) bool { return slices.Contains(f.Values, p) })
 		case k == "TagKey":
@@ -580,7 +702,7 @@ func (s *Service) describeDocumentPermission(c *core.Ctx, in *struct{ Name, Perm
 	ids, info := []string{}, []map[string]any{}
 	for _, a := range d.Shared {
 		ids = append(ids, a)
-		info = append(info, map[string]any{"AccountId": a, "SharedDocumentVersion": "$DEFAULT"})
+		info = append(info, map[string]any{"AccountId": a, "SharedDocumentVersion": orDefault(d.SharedVer[a], "$DEFAULT")})
 	}
 	return map[string]any{"AccountIds": ids, "AccountSharingInfoList": info}, nil
 }
@@ -609,6 +731,12 @@ func (s *Service) modifyDocumentPermission(c *core.Ctx, in *struct {
 		if !slices.Contains(d.Shared, a) {
 			d.Shared = append(d.Shared, a)
 		}
+		if in.SharedDocumentVersion != "" {
+			if d.SharedVer == nil {
+				d.SharedVer = map[string]string{}
+			}
+			d.SharedVer[a] = in.SharedDocumentVersion
+		}
 	}
 	d.Shared = slices.DeleteFunc(d.Shared, func(a string) bool { return slices.Contains(in.AccountIdsToRemove, a) })
 	return map[string]any{}, nil
@@ -634,6 +762,7 @@ type Association struct {
 	ScheduleExpression      string                `json:"scheduleExpression,omitempty"`
 	AssociationName         string                `json:"associationName,omitempty"`
 	ApplyOnlyAtCronInterval bool                  `json:"applyOnlyAtCronInterval,omitempty"`
+	ScheduleOffset          int                   `json:"scheduleOffset,omitempty"`
 	ComplianceSeverity      string                `json:"complianceSeverity,omitempty"`
 	SyncCompliance          string                `json:"syncCompliance,omitempty"`
 	MaxConcurrency          string                `json:"maxConcurrency,omitempty"`
@@ -656,6 +785,7 @@ type assocIn struct {
 	Targets                                                                                                                               []target
 	Parameters                                                                                                                            map[string][]string
 	ApplyOnlyAtCronInterval                                                                                                               bool
+	ScheduleOffset                                                                                                                        int
 	OutputLocation                                                                                                                        json.RawMessage
 	Tags                                                                                                                                  []tag
 	TargetLocations                                                                                                                       []map[string]any
@@ -687,6 +817,9 @@ func (a *Association) out(fresh bool) map[string]any {
 		if v != "" {
 			m[k] = v
 		}
+	}
+	if a.ScheduleOffset > 0 {
+		m["ScheduleOffset"] = a.ScheduleOffset
 	}
 	if len(a.Parameters) > 0 {
 		m["Parameters"] = a.Parameters
@@ -742,7 +875,10 @@ func (s *Service) newAssociation(c *core.Ctx, in *assocIn) (*Association, error)
 	case in.DocumentVersion != "" && in.DocumentVersion != "$LATEST" && in.DocumentVersion != "$DEFAULT" && d.version(in.DocumentVersion, "") == nil:
 		return nil, core.Errorf(400, "InvalidDocumentVersion", "The document version is not valid or does not exist.")
 	}
-	a := &Association{ID: core.UUID(), Account: c.Account, Region: c.Region, Name: d.Name, DocumentVersion: in.DocumentVersion, InstanceID: in.InstanceId,
+	if in.ScheduleOffset > 0 && !in.ApplyOnlyAtCronInterval {
+		return nil, validation("ScheduleOffset is not supported for non ApplyOnlyAtCronInterval associations.")
+	}
+	a := &Association{ScheduleOffset: in.ScheduleOffset, ID: core.UUID(), Account: c.Account, Region: c.Region, Name: d.Name, DocumentVersion: in.DocumentVersion, InstanceID: in.InstanceId,
 		Targets: in.Targets, Parameters: in.Parameters, ScheduleExpression: in.ScheduleExpression, AssociationName: in.AssociationName,
 		ApplyOnlyAtCronInterval: in.ApplyOnlyAtCronInterval, ComplianceSeverity: in.ComplianceSeverity, SyncCompliance: in.SyncCompliance,
 		MaxConcurrency: in.MaxConcurrency, MaxErrors: in.MaxErrors, OutputLocation: in.OutputLocation, Version: 1, TargetMaps: in.TargetMaps, TargetLocations: normLocations(in.TargetLocations),
@@ -926,4 +1062,91 @@ func (s *Service) deleteAssociation(c *core.Ctx, in *struct{ AssociationId, Name
 	}
 	delete(s.st.Assocs, key(a.Account, a.Region, a.ID))
 	return map[string]any{}, nil
+}
+
+// convertDoc turns document text from one format to the other, as GetDocument does when the format asked for
+// is not the one the document was made in. The YAML it writes is AWS's style: a "---" line, quoted strings
+// and sequences that are not indented under their key.
+func convertDoc(content, to string) (string, error) {
+	var n yaml.Node
+	if err := yaml.Unmarshal([]byte(content), &n); err != nil {
+		return "", err
+	}
+	if to == "JSON" {
+		var v any
+		if err := n.Decode(&v); err != nil {
+			return "", err
+		}
+		b, err := json.MarshalIndent(v, "", "  ")
+		return string(b), err
+	}
+	var sb strings.Builder
+	sb.WriteString("---\n")
+	if len(n.Content) > 0 {
+		writeYAML(&sb, n.Content[0], 0, false)
+	}
+	return sb.String(), nil
+}
+
+// writeYAML writes a node. inSeq means the first line of a mapping starts after a "- ".
+func writeYAML(sb *strings.Builder, n *yaml.Node, indent int, inSeq bool) {
+	pad := strings.Repeat(" ", indent)
+	switch n.Kind {
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if i > 0 || !inSeq {
+				sb.WriteString(pad)
+			}
+			sb.WriteString(n.Content[i].Value + ":")
+			v := n.Content[i+1]
+			if (v.Kind == yaml.MappingNode || v.Kind == yaml.SequenceNode) && len(v.Content) > 0 {
+				sb.WriteString("\n")
+				writeYAML(sb, v, indent+map[bool]int{true: 0, false: 2}[v.Kind == yaml.SequenceNode], false)
+				continue
+			}
+			sb.WriteString(" " + yamlScalar(v) + "\n")
+		}
+	case yaml.SequenceNode:
+		for _, it := range n.Content {
+			sb.WriteString(pad + "- ")
+			if it.Kind == yaml.MappingNode && len(it.Content) > 0 {
+				writeYAML(sb, it, indent+2, true)
+			} else if it.Kind == yaml.SequenceNode && len(it.Content) > 0 {
+				sb.WriteString("\n")
+				writeYAML(sb, it, indent+2, false)
+			} else {
+				sb.WriteString(yamlScalar(it) + "\n")
+			}
+		}
+	}
+}
+
+func yamlScalar(n *yaml.Node) string {
+	switch {
+	case n.Kind == yaml.MappingNode:
+		return "{}"
+	case n.Kind == yaml.SequenceNode:
+		return "[]"
+	case n.Tag == "!!str":
+		b, _ := json.Marshal(n.Value)
+		return string(b)
+	}
+	return n.Value
+}
+
+// checkLoop refuses an aws:loop step whose inputs do not fit one of its two forms: LoopCondition with
+// MaxIterations, or Iterators.
+func checkLoop(st stepDef) error {
+	_, cond := st.Inputs["LoopCondition"]
+	_, iters := st.Inputs["Iterators"]
+	_, dtype := st.Inputs["IteratorDataType"]
+	_, max := st.Inputs["MaxIterations"]
+	switch {
+	case cond && (iters || dtype):
+		return core.Errorf(400, "InvalidDocumentContent", "In step %s, inputs LoopCondition and {Iterators, IteratorDataType} must not be provided together.", st.Name)
+	case !(cond && max) && !iters:
+		names := core.SortedKeys(st.Inputs)
+		return core.Errorf(400, "InvalidDocumentContent", "In step %s, missing required input names. Required={LoopCondition, MaxIterations} or Iterators, Provided =[ [%s] ].", st.Name, strings.Join(names, ", "))
+	}
+	return nil
 }

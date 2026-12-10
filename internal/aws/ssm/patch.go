@@ -3,6 +3,7 @@ package ssm
 import (
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 
 // patchBaseline is a patch baseline. pogi stores and returns it but patches no instance.
 type patchBaseline struct {
+	Token, Sig                string // the ClientToken the baseline was made with, and a fingerprint of the request
 	ID, Name, OS, Description string
 	GlobalFilters             map[string]any
 	ApprovalRules             map[string]any
@@ -117,6 +119,7 @@ type patchIn struct {
 	Sources                                                                                               []any
 	Tags                                                                                                  []tag
 	Replace                                                                                               bool
+	ClientToken                                                                                           string
 }
 
 func (s *Service) createPatchBaseline(c *core.Ctx, in *patchIn) (any, error) {
@@ -125,8 +128,23 @@ func (s *Service) createPatchBaseline(c *core.Ctx, in *patchIn) (any, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	sig := ""
+	if in.ClientToken != "" { // a replay of the token returns the same baseline; other input is refused
+		cp := *in
+		cp.ClientToken = ""
+		raw, _ := json.Marshal(cp)
+		sig = string(raw)
+		for _, k := range core.SortedKeys(s.st.PatchBL) {
+			if o := s.st.PatchBL[k]; o.Token == in.ClientToken && strings.HasPrefix(k, key(c.Account, c.Region, "")) {
+				if o.Sig != sig {
+					return nil, core.Errorf(400, "IdempotentParameterMismatch", "")
+				}
+				return map[string]any{"BaselineId": o.ID}, nil
+			}
+		}
+	}
 	now := time.Now().UTC()
-	b := &patchBaseline{ID: "pb-" + strings.ReplaceAll(core.UUID(), "-", "")[:17], Name: in.Name, OS: orDefault(in.OperatingSystem, "WINDOWS"), Description: in.Description,
+	b := &patchBaseline{Token: in.ClientToken, Sig: sig, ID: "pb-" + strings.ReplaceAll(core.UUID(), "-", "")[:17], Name: in.Name, OS: orDefault(in.OperatingSystem, "WINDOWS"), Description: in.Description,
 		GlobalFilters: in.GlobalFilters, ApprovalRules: normRules(in.ApprovalRules), ApprovedPatches: in.ApprovedPatches, ApprovedLevel: orDefault(in.ApprovedPatchesComplianceLevel, "UNSPECIFIED"),
 		ApprovedNonSecurity: in.ApprovedPatchesEnableNonSecurity, RejectedPatches: in.RejectedPatches, RejectedAction: orDefault(in.RejectedPatchesAction, "ALLOW_AS_DEPENDENCY"),
 		Sources: in.Sources, Created: now, Modified: now, Tags: map[string]string{}}
@@ -269,7 +287,11 @@ func (s *Service) getDefaultPatchBaseline(c *core.Ctx, in *struct{ OperatingSyst
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	os := orDefault(in.OperatingSystem, "WINDOWS")
-	return map[string]any{"BaselineId": s.defaultFor(c, os), "OperatingSystem": os}, nil
+	id := s.defaultFor(c, os)
+	if id == managed(os).ID { // an AWS-made baseline is named by its ARN
+		id = c.ARN("ssm", "patchbaseline/"+id)
+	}
+	return map[string]any{"BaselineId": id, "OperatingSystem": os}, nil
 }
 
 func (s *Service) registerDefaultPatchBaseline(c *core.Ctx, in *struct{ BaselineId string }) (any, error) {
@@ -280,7 +302,7 @@ func (s *Service) registerDefaultPatchBaseline(c *core.Ctx, in *struct{ Baseline
 		return nil, noBaseline()
 	}
 	s.st.PatchDef[key(c.Account, c.Region, b.OS)] = b.ID
-	return map[string]any{"BaselineId": b.ID}, nil
+	return map[string]any{"BaselineId": in.BaselineId}, nil // the id as the caller wrote it: AWS-made baselines go by ARN
 }
 
 func groupKey(c *core.Ctx, group, os string) string { return key(c.Account, c.Region, group+"\x00"+os) }
@@ -379,11 +401,33 @@ func (s *Service) describeEffectivePatchesForPatchBaseline(c *core.Ctx, in *stru
 	return map[string]any{"EffectivePatches": []any{}}, nil
 }
 
-func (s *Service) noInstancePatchStates(c *core.Ctx, in *struct{ PatchGroup string }) (any, error) {
+func (s *Service) noInstancePatchStates(c *core.Ctx, in *struct {
+	PatchGroup string
+	Filters    []struct{ Key string }
+}) (any, error) {
+	for _, f := range in.Filters {
+		if !slices.Contains([]string{"InstalledCount", "InstalledOtherCount", "InstalledPendingRebootCount", "InstalledRejectedCount", "MissingCount", "FailedCount", "UnreportedNotApplicableCount", "NotApplicableCount"}, f.Key) {
+			return nil, validation("Unknown Filter Key: %s", f.Key)
+		}
+	}
 	return map[string]any{"InstancePatchStates": []any{}}, nil
 }
 
-func (s *Service) describeInstancePatches(c *core.Ctx, in *struct{ InstanceId string }) (any, error) {
+func (s *Service) describeInstancePatches(c *core.Ctx, in *struct {
+	InstanceId string
+	Filters    []struct {
+		Key    string
+		Values []string
+	}
+}) (any, error) {
+	for _, f := range in.Filters {
+		if !slices.Contains([]string{"Classification", "KBId", "Severity", "State"}, f.Key) {
+			return nil, validation("Unknown Filter Key: %s", f.Key)
+		}
+		if len(f.Values) != 1 {
+			return nil, validation("Invalid filter value size. A filter can only contain one value.")
+		}
+	}
 	return map[string]any{"Patches": []any{}}, nil
 }
 

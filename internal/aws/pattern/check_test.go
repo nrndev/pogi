@@ -52,7 +52,7 @@ func TestCheck(t *testing.T) {
 			t.Errorf("%s:\n got %v\nwant %q", c.pat, err, c.want)
 		}
 	}
-	for _, ok := range []string{`{"source": ["a"], "detail": {"n": [{"numeric": [">", 0, "<=", 9007199254740992]}]}}`, `{"a": [{"anything-but": ["x", 1]}], "$or": [{"b": [1]}, {"c": [true]}]}`} {
+	for _, ok := range []string{`{"source": ["a"], "detail": {"n": [{"numeric": [">", 0, "<=", 9007199254740992]}]}}`, `{"a": [{"anything-but": ["x", "y"]}], "$or": [{"b": [1]}, {"c": [true]}]}`} {
 		if err := Check(ok); err != nil {
 			t.Errorf("%s: %v", ok, err)
 		}

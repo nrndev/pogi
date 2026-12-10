@@ -39,6 +39,8 @@ type RPC struct {
 	// QueryCodes maps a JSON error code to its legacy Query code
 	// (awsQueryCompatible services such as SQS).
 	QueryCodes map[string]string
+	// NoXMLDecl leaves the <?xml ...?> line off Query responses (CloudWatch's start with the element).
+	NoXMLDecl bool
 }
 
 // Wire formats an RPC request can arrive in.
@@ -81,14 +83,7 @@ func (p *RPC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	default:
 		wire = wireQuery
-		form, _ := url.ParseQuery(string(body))
-		for k, v := range r.URL.Query() {
-			if form.Get(k) == "" {
-				form[k] = v
-			}
-		}
-		op = form.Get("Action")
-		decode = func(v any) error { return DecodeQuery(form, v) }
+		op, decode = queryRequest(r, body)
 	}
 	c.Op = op
 	// A body that was too large or stalled is answered first: whatever it left behind is not worth a
@@ -106,6 +101,10 @@ func (p *RPC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			p.writeErr(w, c, wireJSON, Errorf(400, "SerializationException", "the gzip request body is not valid: %v", err))
 			return
+		}
+		if wire == wireQuery { // the form was inside the gzip
+			op, decode = queryRequest(r, body)
+			c.Op = op
 		}
 	}
 	h := p.Ops[op]
@@ -127,10 +126,17 @@ func (p *RPC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("x-amzn-RequestId", c.RequestID)
+	for k, v := range c.RespHeader {
+		w.Header().Set(k, v)
+	}
 	switch wire {
 	case wireQuery:
 		w.Header().Set("Content-Type", "text/xml")
-		w.Write(QueryResponse(op, p.XMLNS, c.RequestID, out))
+		resp := QueryResponse(op, p.XMLNS, c.RequestID, out)
+		if p.NoXMLDecl {
+			resp = bytes.TrimPrefix(resp, []byte(xmlDecl))
+		}
+		w.Write(resp)
 	case wireCBOR, wireXCBOR:
 		cborHeaders(w, wire)
 		w.Write(EncodeCBOR(out))
@@ -157,7 +163,7 @@ func (p *RPC) writeErr(w http.ResponseWriter, c *Ctx, wire int, err error) {
 		if qc, ok := p.QueryCodes[code]; ok {
 			code, _, _ = strings.Cut(qc, ";")
 		}
-		WriteQueryError(w, c, p.XMLNS, e.Status, code, e.Msg)
+		writeQueryError(w, c, p.XMLNS, e.Status, code, e.Msg, !p.NoXMLDecl)
 	case wireCBOR, wireXCBOR:
 		cborHeaders(w, wire)
 		if qc := p.queryError(e); qc != "" {
@@ -241,6 +247,24 @@ func writeJSONError(w http.ResponseWriter, c *Ctx, version string, e *Error, msg
 
 // WriteQueryError writes an AWS Query protocol error.
 func WriteQueryError(w http.ResponseWriter, c *Ctx, xmlns string, status int, code, msg string) {
+	writeQueryError(w, c, xmlns, status, code, msg, true)
+}
+
+const xmlDecl = `<?xml version="1.0" encoding="UTF-8"?>` + "\n"
+
+// queryRequest reads the operation and the typed decoder of a Query request: the form is the body plus
+// the URL query.
+func queryRequest(r *http.Request, body []byte) (string, func(any) error) {
+	form, _ := url.ParseQuery(string(body))
+	for k, v := range r.URL.Query() {
+		if form.Get(k) == "" {
+			form[k] = v
+		}
+	}
+	return form.Get("Action"), func(v any) error { return DecodeQuery(form, v) }
+}
+
+func writeQueryError(w http.ResponseWriter, c *Ctx, xmlns string, status int, code, msg string, decl bool) {
 	c.ErrCode = code
 	kind := "Sender"
 	if status >= 500 {
@@ -250,7 +274,9 @@ func WriteQueryError(w http.ResponseWriter, c *Ctx, xmlns string, status int, co
 	w.Header().Set("x-amzn-RequestId", c.RequestID)
 	w.WriteHeader(status)
 	var b strings.Builder
-	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
+	if decl {
+		b.WriteString(xmlDecl)
+	}
 	b.WriteString(`<ErrorResponse xmlns="` + xmlns + `"><Error><Type>` + kind + `</Type>`)
 	elem(&b, "Code", code)
 	if msg != "" {

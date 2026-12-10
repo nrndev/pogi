@@ -28,18 +28,17 @@ func totpAt(key []byte, step int64) string {
 	return fmt.Sprintf("%06d", n%1000000)
 }
 
-// totpOK accepts the code of the current step and of the one before and after,
-// like AWS, which tolerates a little clock drift.
-func totpOK(secret, code string, now time.Time) bool {
+// totpStep is the time step the code belongs to, or -1 when it fits none.
+func totpStep(secret, code string, now time.Time) int64 {
 	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret)
 	if err != nil {
-		return false
+		return -1
 	}
 	step := now.Unix() / 30
 	for d := int64(-1); d <= 1; d++ {
 		if hmac.Equal([]byte(totpAt(key, step+d)), []byte(code)) {
-			return true
+			return step + d
 		}
 	}
-	return false
+	return -1
 }

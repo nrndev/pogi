@@ -14,10 +14,15 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/smithy-go"
 	"github.com/nrndev/pogi/internal/aws/events"
+	s3svc "github.com/nrndev/pogi/internal/aws/s3"
 	sqssvc "github.com/nrndev/pogi/internal/aws/sqs"
+	sfnsvc "github.com/nrndev/pogi/internal/aws/stepfunctions"
 	"github.com/nrndev/pogi/internal/awstest"
 	"github.com/nrndev/pogi/internal/core"
 )
@@ -79,7 +84,11 @@ func entry(source, detail string) types.PutEventsRequestEntry {
 }
 
 func target(id, arn string) types.Target {
-	return types.Target{Id: aws.String(id), Arn: aws.String(arn)}
+	t := types.Target{Id: aws.String(id), Arn: aws.String(arn)}
+	if strings.Contains(arn, ":event-bus/") { // AWS wants a role on a bus target
+		t.RoleArn = aws.String("arn:aws:iam::000000000000:role/fwd")
+	}
+	return t
 }
 
 func code(err error) string {
@@ -185,7 +194,7 @@ func TestBusesPatternsAndPermissions(t *testing.T) {
 	// The default bus forwards app.billing to the audit bus, whose rule takes every app.* event.
 	must(e.eb.PutRule(ctx, &eventbridge.PutRuleInput{Name: aws.String("apps"), EventBusName: bus.EventBusArn, EventPattern: aws.String(`{"source":[{"prefix":"app."}]}`)}))
 	must(e.eb.PutTargets(ctx, &eventbridge.PutTargetsInput{Rule: aws.String("apps"), EventBusName: aws.String("audit"), Targets: []types.Target{target("q", arn)}}))
-	e.rule("to-audit", `{"source":["app.billing"]}`, target("bus", *bus.EventBusArn))
+	e.rule("to-audit", `{"source":["app.billing"]}`, types.Target{Id: aws.String("bus"), Arn: bus.EventBusArn, RoleArn: aws.String("arn:aws:iam::000000000000:role/fwd")})
 	onAudit := entry("app.users", `{}`)
 	onAudit.EventBusName = aws.String("audit")
 	e.put(entry("app.billing", `{}`), onAudit, entry("app.other", `{}`))
@@ -483,4 +492,90 @@ func TestForgedTokenAndReservedBusName(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "starting with 'aws.' is not valid") {
 		t.Errorf("reserved name: %v", err)
 	}
+}
+
+func TestArchiveManagedRuleAndBusDelete(t *testing.T) {
+	e := setup(t)
+	must(e.eb.CreateEventBus(ctx, &eventbridge.CreateEventBusInput{Name: aws.String("b1")}))
+	bus := "arn:aws:events:us-east-1:000000000000:event-bus/b1"
+	must(e.eb.CreateArchive(ctx, &eventbridge.CreateArchiveInput{ArchiveName: aws.String("ar"), EventSourceArn: aws.String(bus)}))
+	_, err := e.eb.DisableRule(ctx, &eventbridge.DisableRuleInput{Name: aws.String("Events-Archive-ar"), EventBusName: aws.String("b1")})
+	if err == nil || !strings.Contains(err.Error(), "Events-Archive-ar is a managed rule.") {
+		t.Errorf("disable managed rule: %v", err)
+	}
+	_, err = e.eb.DeleteEventBus(ctx, &eventbridge.DeleteEventBusInput{Name: aws.String("b1")})
+	if err == nil || !strings.Contains(err.Error(), "EventBus can't be deleted since it has rules.") {
+		t.Errorf("delete bus with an archive: %v", err)
+	}
+	must(e.eb.DeleteArchive(ctx, &eventbridge.DeleteArchiveInput{ArchiveName: aws.String("ar")}))
+	must(e.eb.DeleteEventBus(ctx, &eventbridge.DeleteEventBusInput{Name: aws.String("b1")}))
+}
+
+// A Standard Step Functions execution puts a status-change event on the default bus at its start and end.
+func TestStepFunctionsStatusEvents(t *testing.T) {
+	e := &env{}
+	h, url := core.ServeTest(t, func(h *core.Hub) core.Service { e.svc = events.New(h); return e.svc },
+		func(h *core.Hub) core.Service { return sqssvc.New(h) }, func(h *core.Hub) core.Service { return sfnsvc.New(h) })
+	cfg := awstest.Config(t, url)
+	e.hub, e.eb, e.sq = h, eventbridge.NewFromConfig(cfg), sqs.NewFromConfig(cfg)
+	qurl, qarn := e.queue("states")
+	e.rule("sfn", `{"source":["aws.states"],"detail":{"status":["SUCCEEDED"]}}`, target("q", qarn))
+	sf := sfn.NewFromConfig(cfg)
+	m := must(sf.CreateStateMachine(ctx, &sfn.CreateStateMachineInput{Name: aws.String("m"), RoleArn: aws.String("arn:aws:iam::000000000000:role/r"),
+		Definition: aws.String(`{"StartAt":"P","States":{"P":{"Type":"Pass","End":true}}}`)}))
+	ex := must(sf.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: m.StateMachineArn}))
+	for i := 0; i < 50; i++ {
+		if got := e.bodies(qurl); len(got) == 1 {
+			if !strings.Contains(got[0], *ex.ExecutionArn) || !strings.Contains(got[0], `"status":"SUCCEEDED"`) {
+				t.Fatalf("event = %s", got[0])
+			}
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("no status-change event reached the queue")
+}
+
+// Tagging an object puts an "Object Tags Added" event on the default bus when the bucket sends events to EventBridge.
+func TestS3TaggingEvent(t *testing.T) {
+	e := &env{}
+	h, url := core.ServeTest(t, func(h *core.Hub) core.Service { e.svc = events.New(h); return e.svc },
+		func(h *core.Hub) core.Service { return sqssvc.New(h) }, func(h *core.Hub) core.Service { return s3svc.New(h) })
+	cfg := awstest.Config(t, url)
+	e.hub, e.eb, e.sq = h, eventbridge.NewFromConfig(cfg), sqs.NewFromConfig(cfg)
+	s := s3.NewFromConfig(cfg, func(o *s3.Options) { o.UsePathStyle = true })
+	qurl, qarn := e.queue("s3q")
+	e.rule("s3", `{"source":["aws.s3"],"detail-type":["Object Tags Added"]}`, target("q", qarn))
+	must(s.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("tag-bucket")}))
+	must(s.PutBucketNotificationConfiguration(ctx, &s3.PutBucketNotificationConfigurationInput{Bucket: aws.String("tag-bucket"),
+		NotificationConfiguration: &s3types.NotificationConfiguration{EventBridgeConfiguration: &s3types.EventBridgeConfiguration{}}}))
+	must(s.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("tag-bucket"), Key: aws.String("k"), Body: strings.NewReader("x")}))
+	must(s.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: aws.String("tag-bucket"), Key: aws.String("k"),
+		Tagging: &s3types.Tagging{TagSet: []s3types.Tag{{Key: aws.String("a"), Value: aws.String("b")}}}}))
+	if got := e.bodies(qurl); len(got) != 1 || !strings.Contains(got[0], `"detail-type":"Object Tags Added"`) {
+		t.Fatalf("events = %q", got)
+	}
+}
+
+// A deleted state machine goes away once its executions end, also when their status events are being delivered.
+func TestStateMachineDeleteWithStatusEvents(t *testing.T) {
+	e := &env{}
+	h, url := core.ServeTest(t, func(h *core.Hub) core.Service { e.svc = events.New(h); return e.svc },
+		func(h *core.Hub) core.Service { return sqssvc.New(h) }, func(h *core.Hub) core.Service { return sfnsvc.New(h) })
+	cfg := awstest.Config(t, url)
+	e.hub, e.eb, e.sq = h, eventbridge.NewFromConfig(cfg), sqs.NewFromConfig(cfg)
+	_, qarn := e.queue("states")
+	e.rule("sfn", `{"source":["aws.states"]}`, target("q", qarn))
+	sf := sfn.NewFromConfig(cfg)
+	m := must(sf.CreateStateMachine(ctx, &sfn.CreateStateMachineInput{Name: aws.String("m"), RoleArn: aws.String("arn:aws:iam::000000000000:role/r"),
+		Definition: aws.String(`{"StartAt":"W","States":{"W":{"Type":"Wait","Seconds":1,"Next":"P"},"P":{"Type":"Pass","End":true}}}`)}))
+	must(sf.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: m.StateMachineArn}))
+	must(sf.DeleteStateMachine(ctx, &sfn.DeleteStateMachineInput{StateMachineArn: m.StateMachineArn}))
+	for i := 0; i < 100; i++ {
+		if _, err := sf.DescribeStateMachine(ctx, &sfn.DescribeStateMachineInput{StateMachineArn: m.StateMachineArn}); err != nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("the deleted state machine is still described after its execution ended")
 }

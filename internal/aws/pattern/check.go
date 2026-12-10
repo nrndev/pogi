@@ -3,6 +3,7 @@ package pattern
 import (
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -11,12 +12,23 @@ import (
 // one, worded as AWS words it (Jackson's messages, and the position of the parser when it stopped). It
 // returns nil for a pattern it has no complaint about; Compile still has the last word. Only EventBridge
 // uses it: SNS and Lambda filters keep Compile's short messages.
-func Check(src string) error {
-	p := &jp{src: []rune(src), text: src}
+func Check(src string) error { return check(src, false) }
+
+// CheckRule is Check as PutRule's validator words it: it differs from TestEventPattern's on a $or with one branch.
+func CheckRule(src string) error { return check(src, true) }
+
+func check(src string, rule bool) error {
+	p := &jp{src: []rune(src), text: src, rule: rule}
 	defer func() { p.src = nil }()
 	t, err := p.next()
-	if err != nil || t != tStartObj {
-		return err // a pattern that is not an object is left to Compile
+	if err != nil {
+		return err
+	}
+	if t != tStartObj {
+		if t == tEOF {
+			return nil // left to Compile
+		}
+		return p.failAt(1, "Filter is not an object", false)
 	}
 	return p.object()
 }
@@ -47,6 +59,8 @@ type jp struct {
 	pend   *jtok  // the value that a field name has already started
 	open   bool   // a string whose rest is unread
 	str    string // the last field name or string
+	rule   bool   // worded as PutRule's validator does
+	orKey  string // the first field of the first branch of the $or being read
 	num    string // the last number, as written
 	numEnd int
 }
@@ -272,6 +286,9 @@ func (p *jp) object() error {
 			return err
 		}
 		name := p.str
+		if p.orKey == "\x00" {
+			p.orKey = name
+		}
 		if name == "$or" {
 			if err := p.or(); err != nil {
 				return err
@@ -301,6 +318,7 @@ func (p *jp) or() error {
 		return err
 	}
 	n := 0
+	p.orKey = ""
 	for {
 		t, err := p.next()
 		if err != nil || t == tEOF {
@@ -310,6 +328,9 @@ func (p *jp) or() error {
 			break
 		}
 		if t == tStartObj {
+			if n == 0 {
+				p.orKey = "\x00"
+			}
 			if err := p.object(); err != nil {
 				return err
 			}
@@ -317,6 +338,9 @@ func (p *jp) or() error {
 		}
 	}
 	if n < 2 {
+		if p.rule && n == 1 && p.orKey != "" && p.orKey != "\x00" {
+			return p.fail("Unrecognized match type " + p.orKey)
+		}
 		return p.fail("There must have at least 2 Objects in $or relationship.")
 	}
 	return nil
@@ -393,8 +417,12 @@ func (p *jp) match() error {
 		if v != tString {
 			return p.fail("prefix match pattern must be a string")
 		}
-		if !strings.Contains(p.getText(), "/") {
+		c := p.getText()
+		if !strings.Contains(c, "/") {
 			return &reason{"Malformed CIDR, one '/' required"}
+		}
+		if msg := cidrMaskError(c); msg != "" {
+			return &reason{msg}
 		}
 	case "numeric":
 		return p.numeric()
@@ -406,6 +434,23 @@ func (p *jp) match() error {
 	return p.closeObject()
 }
 
+// cidrMaskError refuses a mask as wide as the address (/32, /128), as AWS does.
+func cidrMaskError(c string) string {
+	addr, mask, _ := strings.Cut(c, "/")
+	bits, err := strconv.Atoi(mask)
+	if err != nil {
+		return ""
+	}
+	if strings.Contains(addr, ":") {
+		if bits >= 128 {
+			return "IPv6 mask bits must be < 128"
+		}
+	} else if bits >= 32 {
+		return "IPv4 mask bits must be < 32"
+	}
+	return ""
+}
+
 // closeObject reads up to the end of the object that holds the match.
 func (p *jp) closeObject() error {
 	for {
@@ -414,7 +459,7 @@ func (p *jp) closeObject() error {
 			return err
 		}
 		if t == tField {
-			p.next()
+			return p.fail("Only one key allowed in match expression")
 		}
 	}
 }
@@ -460,6 +505,7 @@ func (p *jp) numeric() error {
 		return err
 	}
 	t, err := p.next()
+	var bottom, top *float64
 	for err == nil && t == tString {
 		op := p.getText()
 		v, err := p.next()
@@ -477,12 +523,23 @@ func (p *jp) numeric() error {
 		if !exact(p.num) {
 			return p.cannotCompare()
 		}
+		if f, perr := strconv.ParseFloat(p.num, 64); perr == nil {
+			switch op {
+			case ">", ">=":
+				bottom = &f
+			case "<", "<=":
+				top = &f
+			}
+		}
 		if t, err = p.next(); err != nil {
 			return err
 		}
 	}
 	if err != nil {
 		return err
+	}
+	if bottom != nil && top != nil && *bottom >= *top {
+		return p.fail("Bottom must be less than top")
 	}
 	return p.closeObject()
 }
@@ -500,15 +557,21 @@ func (p *jp) anythingBut() error {
 	case tString:
 		p.getText()
 	case tStartArr:
+		strs, nums := false, false
 		for {
 			t, err := p.next()
 			if err != nil || t == tEndArr || t == tEOF {
+				if err == nil && strs && nums {
+					return p.fail("Inside anything but list, either all values are number or string, mixed type is not supported")
+				}
 				return p.afterList(err)
 			}
 			switch t {
 			case tString:
 				p.getText()
+				strs = true
 			case tNumber:
+				nums = true
 				if !exact(p.num) {
 					return p.failAt(p.numEnd, "Cannot compare number : "+p.num, false)
 				}
@@ -542,6 +605,9 @@ func (p *jp) anythingButObject() error {
 	v, err := p.next()
 	if err != nil {
 		return err
+	}
+	if kind == "numeric" {
+		return p.fail("Unsupported anything-but pattern: numeric")
 	}
 	if kind != "prefix" && kind != "suffix" && kind != "wildcard" && kind != "equals-ignore-case" {
 		return p.fail("Unrecognized match type " + kind)
