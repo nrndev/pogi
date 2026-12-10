@@ -3,6 +3,7 @@ package cloudwatch
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -31,6 +32,11 @@ func noInsight(code, format string, a ...any) error {
 var managedTemplates = map[string][]string{
 	"ec2:vpc-endpoint-service": {"VpcEndpointService-NewConnectionsByEndpointId-v1", "VpcEndpointService-BytesByEndpointId-v1",
 		"VpcEndpointService-RstPacketsByEndpointId-v1", "VpcEndpointService-ActiveConnectionsByEndpointId-v1"},
+}
+
+func arnAccount(arn string) string {
+	_, _, account, _, _ := core.ParseARN(arn)
+	return account
 }
 
 func resourceType(arn string) (typ, name string, ok bool) {
@@ -162,8 +168,8 @@ func pageStart(token string) (int, error) {
 	}
 	n, ok := decodeToken(token)
 	if !ok {
-		// ponytail: AWS reads a short token as an unknown version and a long one as garbage; 32 is a guess from two recordings
-		if len(token) < 32 {
+		// ponytail: AWS reads a short token as an unknown version and a long or padded one as garbage; 37 and "=" come from recordings
+		if len(token) < 37 && !strings.Contains(token, "=") {
 			return 0, core.Errorf(400, "InvalidNextToken", "INVALID_TOKEN: Unsupported token version.")
 		}
 		return 0, core.Errorf(400, "InvalidNextToken", "INVALID_TOKEN: Invalid token.")
@@ -171,15 +177,17 @@ func pageStart(token string) (int, error) {
 	return n, nil
 }
 
+var ruleNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,126}[A-Za-z0-9]$`)
+
 type ruleFailure struct{ FailureResource, ExceptionType, FailureCode, FailureDescription string }
 
 // ruleNames applies fn to each rule name; names that are malformed or unknown come back as failures.
-func (s *Service) ruleNames(c *core.Ctx, names []string, ignoreUnknown bool, fn func(k string)) (any, error) {
+func (s *Service) ruleNames(c *core.Ctx, names []string, ignoreUnknown bool, emptyCode, emptyText string, fn func(k string)) (any, error) {
 	if names == nil {
 		return nil, missing("RuleNames")
 	}
 	if len(names) == 0 {
-		return nil, noInsight("EMPTY_RULE_NAMES", "RuleNames cannot be an empty array.")
+		return nil, noInsight(emptyCode, "%s", emptyText)
 	}
 	out := struct{ Failures []ruleFailure }{[]ruleFailure{}}
 	s.mu.Lock()
@@ -187,8 +195,11 @@ func (s *Service) ruleNames(c *core.Ctx, names []string, ignoreUnknown bool, fn 
 	for _, n := range names {
 		k := scope(c) + n
 		switch {
-		case n == "" || len(n) > 128 || strings.ContainsFunc(n, func(r rune) bool { return r < 0x20 }):
-			out.Failures = append(out.Failures, ruleFailure{n, "InvalidParameterException", "INVALID_RULE_NAME", "Invalid rule name."})
+		case n == "":
+			out.Failures = append(out.Failures, ruleFailure{n, "InvalidParameterException", "INVALID_RULE_NAME", "RuleName cannot be an empty string."})
+		case !ruleNameRE.MatchString(n):
+			out.Failures = append(out.Failures, ruleFailure{n, "InvalidParameterException", "INVALID_RULE_NAME",
+				`RuleName "` + n + `" does not match the pattern: [A-Za-z0-9][A-Za-z0-9\-\_\.]{0,126}[A-Za-z0-9]`})
 		case s.st.Insights[k] == nil && ignoreUnknown:
 		case s.st.Insights[k] == nil:
 			out.Failures = append(out.Failures, ruleFailure{n, "ResourceNotFoundException", "RULE_NAME", "Rule " + n + " does not exist."})
@@ -201,12 +212,12 @@ func (s *Service) ruleNames(c *core.Ctx, names []string, ignoreUnknown bool, fn 
 
 func (s *Service) setInsightState(state string) func(*core.Ctx, *struct{ RuleNames []string }) (any, error) {
 	return func(c *core.Ctx, in *struct{ RuleNames []string }) (any, error) {
-		return s.ruleNames(c, in.RuleNames, false, func(k string) { s.st.Insights[k].State = state })
+		return s.ruleNames(c, in.RuleNames, false, "EMPTY_RULE_STATES", "RuleStates cannot be an empty array.", func(k string) { s.st.Insights[k].State = state })
 	}
 }
 
 func (s *Service) deleteInsightRules(c *core.Ctx, in *struct{ RuleNames []string }) (any, error) {
-	return s.ruleNames(c, in.RuleNames, true, func(k string) { delete(s.st.Insights, k) })
+	return s.ruleNames(c, in.RuleNames, true, "EMPTY_RULE_NAMES", "RuleNames cannot be an empty array.", func(k string) { delete(s.st.Insights, k) })
 }
 
 func (s *Service) getInsightRuleReport(c *core.Ctx, in *struct {
@@ -223,6 +234,8 @@ func (s *Service) getInsightRuleReport(c *core.Ctx, in *struct {
 		return nil, missing("EndTime")
 	case in.Period == 0:
 		return nil, missing("Period")
+	case in.Period < 60 || in.Period > 86400 || in.Period%60 != 0:
+		return nil, noInsight("INVALID_PERIOD", "A Period must be a multiple of 60 seconds, from 60 to 86400.")
 	case !time.Time(*in.StartTime).Before(time.Time(*in.EndTime)):
 		return nil, noInsight("INVALID_TIME_RANGE", "The StartTime must precede the EndTime.")
 	}
@@ -269,6 +282,8 @@ func (s *Service) putManagedInsightRules(c *core.Ctx, in *struct {
 		switch {
 		case !ok:
 			out.Failures = append(out.Failures, ruleFailure{m.TemplateName, "InvalidParameterException", "TEMPLATE_NAME", "Invalid ARN."})
+		case arnAccount(m.ResourceARN) != c.Account: // a resource in another account cannot be named
+			out.Failures = append(out.Failures, ruleFailure{m.TemplateName, "InvalidParameterException", "TEMPLATE_NAME", "Invalid ResourceArn."})
 		case !known:
 			out.Failures = append(out.Failures, ruleFailure{m.TemplateName, "ResourceNotFoundException", "TEMPLATE_NAME", "Could not find template with the specified templateName."})
 		case !offered:

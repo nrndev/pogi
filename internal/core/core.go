@@ -97,35 +97,36 @@ type ObjectInfo struct {
 
 // Ctx carries what the gateway learned about a request.
 type Ctx struct {
-	Hub       *Hub
-	Cloud     string
-	Service   string
-	Op        string
-	Account   string
-	Region    string
-	AccessKey string
-	Principal string
-	Bearer    string // the Authorization bearer token (HTTP) or authorization metadata (gRPC), for the cloud's IAM authorizer
-	Resource  string // the resource name a gRPC request names, for IAM (HTTP requests carry theirs in Path)
-	RequestID string
-	Host      string
-	Path      string
-	RawQuery  string          // the URL query as received (HTTP), for IAM
-	Header    http.Header     // the request headers (HTTP), for IAM
-	Denied    map[string]bool // S3 DeleteObjects: keys IAM refused; the handler answers each as AccessDenied
-	ErrCode   string          // set by error writers, shown in the request log
-	IAM       string          // the IAM decision when enforcement is on, shown in the request log
-	Trace     string          // the flow this request belongs to, shown in the request log
-	Chaos     bool            // the response was injected by a chaos rule
-	Method    string          // the HTTP method (Azure's disabled subscriptions refuse writes only)
-	mode      string          // the IAM mode of this request's account, set on first use (IAMMode)
-	scope     string          // the account an authorizer found (SetIAMScope)
-	Internal  bool            // an in-process call from another service (Hub.Call)
-	ctx       context.Context // the request's context: it ends when the client leaves
-	body      []byte
-	read      bool
-	req       *http.Request // the request as received, for signature checks
-	bodyErr   *Error        // the body was refused (too large, stalled); Intercept answers it
+	Hub        *Hub
+	Cloud      string
+	Service    string
+	Op         string
+	Account    string
+	Region     string
+	AccessKey  string
+	Principal  string
+	Bearer     string // the Authorization bearer token (HTTP) or authorization metadata (gRPC), for the cloud's IAM authorizer
+	Resource   string // the resource name a gRPC request names, for IAM (HTTP requests carry theirs in Path)
+	RequestID  string
+	Host       string
+	Path       string
+	RawQuery   string            // the URL query as received (HTTP), for IAM
+	Header     http.Header       // the request headers (HTTP), for IAM
+	Denied     map[string]bool   // S3 DeleteObjects: keys IAM refused; the handler answers each as AccessDenied
+	ErrCode    string            // set by error writers, shown in the request log
+	IAM        string            // the IAM decision when enforcement is on, shown in the request log
+	Trace      string            // the flow this request belongs to, shown in the request log
+	Chaos      bool              // the response was injected by a chaos rule
+	RespHeader map[string]string // headers an RPC handler asks to add to a success response
+	Method     string            // the HTTP method (Azure's disabled subscriptions refuse writes only)
+	mode       string            // the IAM mode of this request's account, set on first use (IAMMode)
+	scope      string            // the account an authorizer found (SetIAMScope)
+	Internal   bool              // an in-process call from another service (Hub.Call)
+	ctx        context.Context   // the request's context: it ends when the client leaves
+	body       []byte
+	read       bool
+	req        *http.Request // the request as received, for signature checks
+	bodyErr    *Error        // the body was refused (too large, stalled); Intercept answers it
 }
 
 type ctxKey struct{}
