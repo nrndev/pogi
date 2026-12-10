@@ -719,9 +719,10 @@ func page[T any](key string, items []T, limit int, marker string) (map[string]an
 	start := 0
 	if marker != "" {
 		n, err := strconv.Atoi(marker)
-		if err != nil || n < 0 || n > len(items) {
+		if err != nil || n < 0 {
 			return nil, errorf("InvalidMarkerException", "")
 		}
+		n = min(n, len(items)) // past the end: the list shrank since pogi issued the token
 		start = n
 	}
 	if limit == 0 {

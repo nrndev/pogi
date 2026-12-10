@@ -218,7 +218,10 @@ func (s *Service) getRegistry(c *core.Ctx, in *struct{ RegistryId *registryID })
 }
 
 func (s *Service) listRegistries(c *core.Ctx, in *pageInput) (any, error) {
-	items, next := page(s.all(c, "Registry", ""), in.NextToken, in.MaxResults)
+	items, next, err := page(s.all(c, "Registry", ""), in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("Registries", items, next), nil
 }
 
@@ -354,7 +357,10 @@ func (s *Service) listSchemas(c *core.Ctx, in *struct {
 		}
 		out = append(out, o)
 	}
-	items, next := page(out, in.NextToken, in.MaxResults)
+	items, next, err := page(out, in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("Schemas", items, next), nil
 }
 
@@ -517,7 +523,10 @@ func (s *Service) listVersions(c *core.Ctx, in *struct {
 	for _, v := range versions(sc) {
 		out = append(out, obj{"SchemaArn": sc["SchemaArn"], "SchemaVersionId": v["SchemaVersionId"], "VersionNumber": v["VersionNumber"], "Status": v["Status"], "CreatedTime": v["CreatedTime"]})
 	}
-	items, next := page(out, in.NextToken, in.MaxResults)
+	items, next, err := page(out, in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("Schemas", items, next), nil
 }
 

@@ -738,7 +738,10 @@ func (c *call) page(items []map[string]any) (any, error) {
 			}
 		}
 	}
-	page, next := gapi.Page(items, int32(size), c.q.Get("pageToken"))
+	page, next, err := gapi.Page(items, int32(size), c.q.Get("pageToken"))
+	if err != nil {
+		return nil, err
+	}
 	props := c.a.schema(c.m.resp).Properties
 	out := map[string]any{}
 	for k, p := range props {

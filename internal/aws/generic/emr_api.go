@@ -28,9 +28,10 @@ func emrPage(op string, items []any, marker string, size int) (page []any, next 
 		b, err := base64.StdEncoding.DecodeString(marker)
 		pre := "emr:" + op + ":" // a marker is good for the operation that issued it
 		n, err2 := strconv.Atoi(strings.TrimPrefix(string(b), pre))
-		if err != nil || err2 != nil || !strings.HasPrefix(string(b), pre) || n < 0 || n > len(items) {
+		if err != nil || err2 != nil || !strings.HasPrefix(string(b), pre) || n < 0 {
 			return nil, "", false
 		}
+		n = min(n, len(items)) // past the end: the list shrank since pogi issued the token
 		off = n
 	}
 	end := min(off+size, len(items))

@@ -254,7 +254,10 @@ func (s *Service) ListServices(_ context.Context, req *pb.ListServicesRequest) (
 			list = append(list, p)
 		}
 	}
-	items, next := gapi.Page(list, req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(list, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &pb.ListServicesResponse{Services: items, NextPageToken: next}, nil
 }
 

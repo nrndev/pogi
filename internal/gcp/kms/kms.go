@@ -497,7 +497,10 @@ func (s *Service) ListKeyRings(_ context.Context, req *kmspb.ListKeyRingsRequest
 			all = append(all, clone(s.rings[n].p))
 		}
 	}
-	page, next := gapi.Page(all, req.PageSize, req.PageToken)
+	page, next, err := gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &kmspb.ListKeyRingsResponse{KeyRings: page, NextPageToken: next, TotalSize: int32(len(all))}, nil
 }
 
@@ -613,7 +616,10 @@ func (s *Service) ListCryptoKeys(_ context.Context, req *kmspb.ListCryptoKeysReq
 			all = append(all, s.keys[n].render())
 		}
 	}
-	page, next := gapi.Page(all, req.PageSize, req.PageToken)
+	page, next, err := gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &kmspb.ListCryptoKeysResponse{CryptoKeys: page, NextPageToken: next, TotalSize: int32(len(all))}, nil
 }
 
@@ -701,7 +707,10 @@ func (s *Service) ListCryptoKeyVersions(_ context.Context, req *kmspb.ListCrypto
 	for _, v := range k.vers {
 		all = append(all, clone(v.p))
 	}
-	page, next := gapi.Page(all, req.PageSize, req.PageToken)
+	page, next, err := gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &kmspb.ListCryptoKeyVersionsResponse{CryptoKeyVersions: page, NextPageToken: next, TotalSize: int32(len(all))}, nil
 }
 

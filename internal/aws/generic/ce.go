@@ -261,7 +261,10 @@ func ceDimensionValues(c *Call) (map[string]any, error) {
 	for _, v := range vals {
 		items = append(items, map[string]any{"Value": v, "Attributes": map[string]any{}})
 	}
-	page, next := costPageOf(items, c.In["NextPageToken"], c.In["MaxResults"], 1000)
+	page, next, err := costPageOf(c, items, c.In["NextPageToken"], c.In["MaxResults"], 1000)
+	if err != nil {
+		return nil, err
+	}
 	if page == nil {
 		page = []any{}
 	}

@@ -326,7 +326,10 @@ func init() {
 			}
 			items = append(items, d)
 		}
-		page, next := s2Page(items, nil, str(c.In["NextToken"]))
+		page, next, ok := s2Page(items, nil, str(c.In["NextToken"]))
+		if !ok {
+			return nil, s2Err("InvalidNextTokenException", "The nextToken provided is invalid")
+		}
 		out := map[string]any{"ConfigRules": orEmpty(page)}
 		if next != "" {
 			out["NextToken"] = next
@@ -430,7 +433,10 @@ func init() {
 					"ResultRecordedTime": s2Time(e.Updated), "ConfigRuleInvokedTime": s2Time(e.Updated)})
 			}
 		}
-		page, next := s2Page(items, c.In["Limit"], str(c.In["NextToken"]))
+		page, next, ok := s2Page(items, c.In["Limit"], str(c.In["NextToken"]))
+		if !ok {
+			return nil, s2Err("InvalidNextTokenException", "The nextToken provided is invalid")
+		}
 		out := map[string]any{"EvaluationResults": orEmpty(page)}
 		if next != "" {
 			out["NextToken"] = next

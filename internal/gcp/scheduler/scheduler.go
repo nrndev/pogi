@@ -260,7 +260,11 @@ func (s *Service) ListJobs(_ context.Context, req *pb.ListJobsRequest) (*pb.List
 		}
 	}
 	out := &pb.ListJobsResponse{}
-	out.Jobs, out.NextPageToken = gapi.Page(all, req.PageSize, req.PageToken)
+	var err error
+	out.Jobs, out.NextPageToken, err = gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 

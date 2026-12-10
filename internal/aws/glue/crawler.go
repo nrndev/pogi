@@ -154,7 +154,10 @@ func (s *Service) getCrawlerMetrics(c *core.Ctx, in *struct {
 		}
 		out = append(out, m)
 	}
-	items, next := page(out, in.NextToken, in.MaxResults)
+	items, next, err := page(out, in.NextToken, in.MaxResults)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("CrawlerMetricsList", items, next), nil
 }
 

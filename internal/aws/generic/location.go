@@ -60,7 +60,10 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		page, next := s2Page(asList(t.Data["_consumers"]), c.In["MaxResults"], str(c.In["NextToken"]))
+		page, next, ok := s2Page(asList(t.Data["_consumers"]), c.In["MaxResults"], str(c.In["NextToken"]))
+		if !ok {
+			return nil, s2Err("ValidationException", "The NextToken is not valid.")
+		}
 		out := map[string]any{"ConsumerArns": page}
 		if next != "" {
 			out["NextToken"] = next

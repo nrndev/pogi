@@ -308,16 +308,22 @@ func code(err error) string {
 
 // page returns up to limit items (def when not given) from the offset in
 // token, and the token of the next page.
-func page[T any](items []T, token string, limit, def int) ([]T, string) {
-	i, _ := strconv.Atoi(token)
-	i = min(max(i, 0), len(items))
+func page[T any](items []T, token string, limit, def int) ([]T, string, error) {
+	i := 0
+	if token != "" {
+		var err error
+		if i, err = strconv.Atoi(token); err != nil || i < 0 {
+			return nil, "", invalid("The nextPageToken is malformed: %s", token)
+		}
+	}
+	i = min(i, len(items)) // past the end: the list shrank since pogi issued the token
 	if limit <= 0 {
 		limit = def
 	}
 	if j := i + limit; j < len(items) {
-		return items[i:j], strconv.Itoa(j)
+		return items[i:j], strconv.Itoa(j), nil
 	}
-	return items[i:], ""
+	return items[i:], "", nil
 }
 
 // badToken rejects a page token that this service did not issue (they are offsets).
@@ -456,7 +462,10 @@ func (s *Service) listWorkGroups(c *core.Ctx, in *pageInput) (any, error) {
 		}
 	}
 	s.mu.Unlock()
-	items, next := page(out, in.NextToken, in.MaxResults, 50)
+	items, next, err := page(out, in.NextToken, in.MaxResults, 50)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("WorkGroups", items, next), nil
 }
 
@@ -609,7 +618,10 @@ func (s *Service) listNamedQueries(c *core.Ctx, in *namedInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	items, next := page(ids, in.NextToken, in.MaxResults, 50)
+	items, next, err := page(ids, in.NextToken, in.MaxResults, 50)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("NamedQueryIds", items, next), nil
 }
 
@@ -714,7 +726,10 @@ func (s *Service) listPrepared(c *core.Ctx, in *preparedInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	items, next := page(out, in.NextToken, in.MaxResults, 50)
+	items, next, err := page(out, in.NextToken, in.MaxResults, 50)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("PreparedStatements", items, next), nil
 }
 
@@ -874,7 +889,10 @@ func (s *Service) listCatalogs(c *core.Ctx, in *catalogInput) (any, error) {
 		}
 	}
 	s.mu.Unlock()
-	items, next := page(out, in.NextToken, in.MaxResults, 50)
+	items, next, err := page(out, in.NextToken, in.MaxResults, 50)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("DataCatalogsSummary", items, next), nil
 }
 
@@ -1004,7 +1022,10 @@ func (s *Service) listTags(c *core.Ctx, in *tagInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	items, next := page(out, in.NextToken, in.MaxResults, 100)
+	items, next, err := page(out, in.NextToken, in.MaxResults, 100)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("Tags", items, next), nil
 }
 
@@ -1232,7 +1253,10 @@ func (s *Service) listQueries(c *core.Ctx, in *queryInput) (any, error) {
 	for _, q := range qs {
 		ids = append(ids, q.X.QueryExecutionId)
 	}
-	items, next := page(ids, in.NextToken, in.MaxResults, 50)
+	items, next, err := page(ids, in.NextToken, in.MaxResults, 50)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("QueryExecutionIds", items, next), nil
 }
 
@@ -1252,7 +1276,10 @@ func (s *Service) getResults(c *core.Ctx, in *queryInput) (any, error) {
 	default:
 		return nil, invalid("Query has not yet finished. Current state: %s", st.State)
 	}
-	rows, next := page(q.Rows, in.NextToken, min(in.MaxResults, 1000), 1000)
+	rows, next, err := page(q.Rows, in.NextToken, min(in.MaxResults, 1000), 1000)
+	if err != nil {
+		return nil, err
+	}
 	out, plain := make([]obj, len(rows)), make([]obj, len(rows))
 	for i, r := range rows {
 		data, strs := make([]obj, len(r)), make([]string, len(r))
@@ -1585,14 +1612,20 @@ func (s *Service) Inspect(table, id string) any {
 func (s *Service) listEngineVersions(c *core.Ctx, in *pageInput) (any, error) {
 	all := []obj{{"Category": "Spark", "SelectedEngineVersion": "Apache Spark version 3.5"}, {"Category": "Presto", "SelectedEngineVersion": "AUTO"},
 		{"Category": "Presto", "SelectedEngineVersion": "Athena engine version 3"}, {"Category": "Spark", "SelectedEngineVersion": "PySpark engine version 3"}}
-	items, next := page(all, in.NextToken, in.MaxResults, 10)
+	items, next, err := page(all, in.NextToken, in.MaxResults, 10)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("EngineVersions", items, next), nil
 }
 
 func (s *Service) listDPUSizes(c *core.Ctx, in *pageInput) (any, error) {
 	all := []obj{{"ApplicationRuntimeId": "PySpark Cordinator", "SupportedDPUSizes": []int{1}}, {"ApplicationRuntimeId": "Notebook Server", "SupportedDPUSizes": []int{1}},
 		{"ApplicationRuntimeId": "PySpark Worker", "SupportedDPUSizes": []int{1}}}
-	items, next := page(all, in.NextToken, in.MaxResults, 100)
+	items, next, err := page(all, in.NextToken, in.MaxResults, 100)
+	if err != nil {
+		return nil, err
+	}
 	return listOut("ApplicationDPUSizes", items, next), nil
 }
 

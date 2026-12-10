@@ -545,6 +545,11 @@ func (s *Service) createAPI(r *http.Request, c *core.Ctx) (any, error) {
 	if err := in.check(); err != nil {
 		return nil, err
 	}
+	for k := range in.Tags {
+		if err := tagKeyOK(k); err != nil {
+			return nil, err
+		}
+	}
 	n := 0
 	for _, o := range s.st.APIs {
 		if o.Account == c.Account && o.Region == c.Region {
