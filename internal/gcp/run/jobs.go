@@ -114,7 +114,10 @@ func (s *Service) ListJobs(_ context.Context, req *runpb.ListJobsRequest) (*runp
 			all = append(all, s.jobs[n])
 		}
 	}
-	lo, hi, next := page(len(all), req.PageSize, req.PageToken)
+	lo, hi, next, err := page(len(all), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &runpb.ListJobsResponse{NextPageToken: next}
 	for _, v := range all[lo:hi] {
 		out.Jobs = append(out.Jobs, proto.Clone(v).(*runpb.Job))
@@ -216,7 +219,10 @@ func (s *Service) ListExecutions(_ context.Context, req *runpb.ListExecutionsReq
 			all = append(all, s.execs[n])
 		}
 	}
-	lo, hi, next := page(len(all), req.PageSize, req.PageToken)
+	lo, hi, next, err := page(len(all), req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	out := &runpb.ListExecutionsResponse{NextPageToken: next}
 	for _, v := range all[lo:hi] {
 		out.Executions = append(out.Executions, proto.Clone(v).(*runpb.Execution))

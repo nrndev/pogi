@@ -442,7 +442,7 @@ func pageOf(r *http.Request, items []string, limit int) ([]string, string, error
 	if m := r.URL.Query().Get("Marker"); m != "" {
 		i := slices.Index(items, m)
 		if i < 0 {
-			return nil, "", invalid("The provided marker is invalid.")
+			return nil, "", invalid("Invalid marker value from user.")
 		}
 		items = items[i:]
 	}

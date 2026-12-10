@@ -7,6 +7,8 @@ import (
 
 	"cloud.google.com/go/iam/apiv1/iampb"
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // A null body is an empty message, an unknown enum name and a negative page_size are refused,
@@ -29,8 +31,28 @@ func TestDecode(t *testing.T) {
 	if err := Decode(&longrunningpb.ListOperationsRequest{}, map[string]any{"pageSize": "-1"}); err == nil {
 		t.Fatal("a negative page size was accepted")
 	}
-	if page, next := Page(make([]int, 2500), 1<<30, ""); len(page) != MaxPageSize || next == "" {
+	if page, next, _ := Page(make([]int, 2500), 1<<30, ""); len(page) != MaxPageSize || next == "" {
 		t.Fatalf("a huge page size: %d items, next %q", len(page), next)
+	}
+}
+
+func TestPageRefusesMadeUpToken(t *testing.T) {
+	items := make([]int, 10)
+	page, next, err := Page(items, 4, "")
+	if err != nil || len(page) != 4 || next != "4" {
+		t.Fatalf("first page: %d %q %v", len(page), next, err)
+	}
+	if page, next, err = Page(items, 4, next); err != nil || len(page) != 4 || next != "8" {
+		t.Fatalf("second page: %d %q %v", len(page), next, err)
+	}
+	for _, tok := range []string{"abc", "-1", "4x"} {
+		if _, _, err := Page(items, 4, tok); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("token %q: %v", tok, err)
+		}
+	}
+	// Past the end: the list shrank after pogi issued the token (items deleted between pages).
+	if page, next, err := Page(items, 4, "11"); err != nil || len(page) != 0 || next != "" {
+		t.Errorf("past the end: %d %q %v", len(page), next, err)
 	}
 }
 

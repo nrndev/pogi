@@ -156,7 +156,10 @@ func (s *Service) ListRepositories(_ context.Context, req *pb.ListRepositoriesRe
 		}
 	}
 	s.mu.Unlock()
-	page, next := gapi.Page(all, req.PageSize, req.PageToken)
+	page, next, err := gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &pb.ListRepositoriesResponse{Repositories: page, NextPageToken: next}, nil
 }
 
@@ -215,7 +218,10 @@ func (s *Service) ListDockerImages(_ context.Context, req *pb.ListDockerImagesRe
 			})
 		}
 	}
-	page, next := gapi.Page(all, req.PageSize, req.PageToken)
+	page, next, err := gapi.Page(all, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &pb.ListDockerImagesResponse{DockerImages: page, NextPageToken: next}, nil
 }
 
