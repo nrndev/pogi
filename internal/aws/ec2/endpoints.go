@@ -599,3 +599,11 @@ func (s *Service) deleteEndpoints(c *core.Ctx, in *struct {
 	}
 	return out, nil
 }
+
+// HasVpcEndpoint reports whether the account has a VPC endpoint with this id in the region; API Gateway checks the source of a domain name access association with it.
+func (s *Service) HasVpcEndpoint(account, region, id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.st.Regions[account+"/"+region]
+	return r != nil && r.Net.Endpoints[id] != nil
+}

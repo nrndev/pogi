@@ -64,25 +64,29 @@ func (s *Service) putAnnotation(w http.ResponseWriter, r *http.Request, c *core.
 	if err != nil {
 		return err
 	}
-	data, _, err := readBody(r)
+	data, trailers, err := readBody(r)
 	if err != nil {
 		return err
 	}
-	algo := strings.ToUpper(r.Header.Get("x-amz-sdk-checksum-algorithm"))
-	if algo == "" {
-		algo = strings.ToUpper(r.Header.Get("x-amz-checksum-algorithm"))
+	if len(data) == 0 {
+		return core.Errorf(400, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size")
+	}
+	algo, sum, err := verifyChecksums(r, trailers, data)
+	if err != nil {
+		return err
 	}
 	switch algo {
 	case "CRC32C", "CRC64NVME", "SHA1", "SHA256", "SHA512":
 	default:
-		algo = "CRC32"
+		algo, sum = "CRC32", checksum("CRC32", data)
 	}
-	a := &Annotation{Data: data, ContentType: r.Header.Get("Content-Type"), ETag: etag(data), Checksum: checksum(algo, data), Algo: algo, Modified: time.Now().UTC()}
+	a := &Annotation{Data: data, ContentType: r.Header.Get("Content-Type"), ETag: etag(data), Checksum: sum, Algo: algo, Modified: time.Now().UTC()}
 	err = s.withBucket(bucket, true, func(b *Bucket) error {
 		o, err := lookup(w, b, key, q.Get("versionId"))
 		if err != nil {
 			return err
 		}
+		w.Header().Set("x-amz-object-version-id", o.VersionID)
 		if err := checkAnnotationMatch(r.Header, o); err != nil {
 			return err
 		}
@@ -118,6 +122,7 @@ func (s *Service) getAnnotation(w http.ResponseWriter, r *http.Request, c *core.
 		if err != nil {
 			return err
 		}
+		w.Header().Set("x-amz-object-version-id", o.VersionID)
 		if a = o.Annotations[name]; a == nil {
 			return withExtra(core.Errorf(404, "NoSuchAnnotation", "The specified annotation does not exist."), "AnnotationName", name)
 		}
@@ -151,6 +156,7 @@ func (s *Service) deleteAnnotation(w http.ResponseWriter, r *http.Request, c *co
 		if err != nil {
 			return err
 		}
+		w.Header().Set("x-amz-object-version-id", o.VersionID)
 		if err := checkAnnotationMatch(r.Header, o); err != nil {
 			return err
 		}
@@ -207,6 +213,7 @@ func (s *Service) listAnnotations(w http.ResponseWriter, r *http.Request, c *cor
 		if err != nil {
 			return err
 		}
+		w.Header().Set("x-amz-object-version-id", o.VersionID)
 		names := make([]string, 0, len(o.Annotations))
 		for n := range o.Annotations {
 			if strings.HasPrefix(n, prefix) && n > after {

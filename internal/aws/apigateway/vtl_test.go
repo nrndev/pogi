@@ -122,3 +122,19 @@ func TestStageOps(t *testing.T) {
 		t.Errorf("paths\n got  %s\n want %s", got, want)
 	}
 }
+
+// #set can set a property of a map: this is how a template overrides the response status and headers.
+func TestVTLSetProperty(t *testing.T) {
+	x := &call{r: httptest.NewRequest("GET", "/", nil), stage: "dev"}
+	vars := map[string]any{"context": x.vcontext()}
+	if _, err := vtlRender("#set($context.responseOverride.status = 418)\n#set($context.responseOverride.header.X-Brew = \"k-$context.stage\")", vars); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := x.ro.get("status"); v != int64(418) {
+		t.Fatalf("status = %v", v)
+	}
+	h, _ := x.ro.get("header")
+	if v, _ := h.(*vmap).get("X-Brew"); v != "k-dev" {
+		t.Fatalf("header = %v", v)
+	}
+}

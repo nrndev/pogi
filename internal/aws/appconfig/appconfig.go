@@ -451,15 +451,16 @@ func find[T any](m map[string]*T, prefix, ident string, name func(*T) string) *T
 	return nil
 }
 
-// page cuts a list at next_token (an offset) to max_results (50 at most). A token it did not hand out is refused.
+// page cuts a list at next_token (an offset) to max_results (50 at most). A token that is not a number, or is negative, is refused. A token past the end gives an empty page.
 func page[T any](items []T, r *http.Request) (map[string]any, error) {
 	q := r.URL.Query()
 	i := 0
 	if tok := q.Get("next_token"); tok != "" {
 		var err error
-		if i, err = strconv.Atoi(tok); err != nil || i < 0 || i > len(items) {
+		if i, err = strconv.Atoi(tok); err != nil || i < 0 {
 			return nil, badRequest("Invalid nextToken parameter %s.", tok)
 		}
+		i = min(i, len(items)) // past the end: the list shrank since pogi issued the token
 	}
 	n, err := strconv.Atoi(q.Get("max_results"))
 	if err != nil || n <= 0 || n > 50 {

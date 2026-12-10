@@ -85,3 +85,52 @@ func (s *Service) flushCache(api, stage string) {
 		}
 	}
 }
+
+// authEntry is what a REST authorizer answered for one identity.
+type authEntry struct {
+	res     map[string]any
+	expires time.Time
+}
+
+// authKey names the authorizer result of a call: the stage, the authorizer and the identity values it reads.
+func authKey(x *call, ids []string) string {
+	return strings.Join(append([]string{x.apiID, x.stage, x.authz.ID}, ids...), "\x00")
+}
+
+// authorize returns the cached result of the authorizer for these identity values, or runs fn and keeps its
+// answer for the authorizer's TTL (300 seconds unless set; 0 turns the cache off).
+func (s *Service) authorize(x *call, ids []string, fn func() (map[string]any, error)) (map[string]any, error) {
+	ttl := 300
+	if t := x.authz.AuthorizerResultTtlInSeconds; t != nil {
+		ttl = *t
+	}
+	key := authKey(x, ids)
+	s.cacheMu.Lock()
+	e := s.authc[key]
+	s.cacheMu.Unlock()
+	if e != nil && time.Now().Before(e.expires) && ttl > 0 {
+		return e.res, nil
+	}
+	res, err := fn()
+	if err != nil || ttl <= 0 {
+		return res, err
+	}
+	s.cacheMu.Lock()
+	if s.authc == nil {
+		s.authc = map[string]*authEntry{}
+	}
+	s.authc[key] = &authEntry{res: res, expires: time.Now().Add(time.Duration(ttl) * time.Second)}
+	s.cacheMu.Unlock()
+	return res, nil
+}
+
+// flushAuthorizers forgets the authorizer results of a stage.
+func (s *Service) flushAuthorizers(api, stage string) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	for k := range s.authc {
+		if strings.HasPrefix(k, api+"\x00"+stage+"\x00") {
+			delete(s.authc, k)
+		}
+	}
+}

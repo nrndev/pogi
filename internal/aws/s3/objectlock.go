@@ -94,7 +94,8 @@ func (b *Bucket) checkLockHeaders(h http.Header) error {
 		return nil
 	}
 	if !b.lockEnabled() {
-		return errNoLockBucket()
+		// S3 words this one without spaces, unlike the lock calls (lockTarget).
+		return core.Errorf(400, "InvalidRequest", "Bucket is missing ObjectLockConfiguration")
 	}
 	if (mode == "") != (until == "") {
 		return core.Errorf(400, "InvalidArgument", "x-amz-object-lock-retain-until-date and x-amz-object-lock-mode must both be supplied")

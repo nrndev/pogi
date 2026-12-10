@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -48,10 +49,10 @@ func (s *Service) accountRoutes() {
 			return 0, nil, err
 		}
 		for _, op := range in.PatchOperations {
-			if op.Op == "add" || op.Op == "remove" {
+			if op.Op == "remove" || op.Op == "add" && op.Value == "" {
 				return 0, nil, badRequest("Invalid patch path  '%s' specified for op '%s'. Must be one of: [/cloudwatchRoleArn]", op.Path, op.Op)
 			}
-			if op.Op != "replace" {
+			if op.Op != "replace" && op.Op != "add" {
 				continue
 			}
 			if _, _, _, _, ok := core.ParseARN(op.Value); op.Value != "" && !ok {
@@ -144,6 +145,9 @@ func (s *Service) docRoutes() {
 		if in.Location.Type == "" || in.Properties == "" {
 			return 0, nil, badRequest("Invalid request input")
 		}
+		if !docStatusRe.MatchString(in.Location.StatusCode) {
+			return 0, nil, core.Errorf(400, "ValidationException", "1 validation error detected: Value '%s' at 'createDocumentationPartInput.location.statusCode' failed to satisfy constraint: Member must satisfy regular expression pattern: %s", in.Location.StatusCode, docStatusRe)
+		}
 		if a.docPartAt(in.Location) != nil {
 			return 0, nil, conflict("Documentation part already exists for the specified location: %s.", in.Location.describe())
 		}
@@ -157,8 +161,7 @@ func (s *Service) docRoutes() {
 	s.route("GET "+parts, "GetDocumentationParts", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
 		q := r.URL.Query()
 		var list []*DocPart
-		for _, id := range core.SortedKeys(a.DocParts) {
-			p := a.DocParts[id]
+		for _, p := range a.DocParts {
 			if t := q.Get("type"); t != "" && p.Location.Type != t || q.Get("path") != "" && p.Location.Path != q.Get("path") ||
 				q.Get("name") != "" && p.Location.Name != q.Get("name") ||
 				q.Get("nameQuery") != "" && !strings.HasPrefix(p.Location.Name, q.Get("nameQuery")) || q.Get("locationStatus") == "UNDOCUMENTED" {
@@ -166,12 +169,10 @@ func (s *Service) docRoutes() {
 			}
 			list = append(list, p)
 		}
-		// AWS lists parts by type, then by where they sit
-		slices.SortStableFunc(list, func(x, y *DocPart) int {
-			return cmp.Or(strings.Compare(x.Location.Type, y.Location.Type), strings.Compare(x.Location.Path, y.Location.Path), strings.Compare(x.Location.Method, y.Location.Method),
-				strings.Compare(x.Location.StatusCode, y.Location.StatusCode), strings.Compare(x.Location.Name, y.Location.Name))
-		})
-		out, err := pageOf(r, list)
+		if q.Get("locationStatus") == "UNDOCUMENTED" {
+			list = a.undocumented(q.Get("type"), q.Get("path"), q.Get("name"))
+		}
+		out, err := docPage(r, list)
 		return 200, out, err
 	}))
 	part := func(a *restAPI, r *http.Request) (*DocPart, error) {
@@ -199,35 +200,46 @@ func (s *Service) docRoutes() {
 	// ImportDocumentationParts reads the x-amazon-apigateway-documentation extension of a Swagger or OpenAPI document.
 	s.route("PUT "+parts, "ImportDocumentationParts", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
 		mode := cmp.Or(r.URL.Query().Get("mode"), "merge")
-		var doc struct {
-			Docs struct {
-				Parts []struct {
-					Location   DocLocation     `json:"location"`
-					Properties json.RawMessage `json:"properties"`
-				} `json:"documentationParts"`
-			} `json:"x-amazon-apigateway-documentation"`
-		}
+		var doc docImport
 		if json.Unmarshal(core.Body(r), &doc) != nil {
 			return 0, nil, badRequest("Unable to build importer with provided input.")
 		}
 		upd := clone(a)
-		if mode == "overwrite" {
-			upd.DocParts = map[string]*DocPart{}
+		old := upd.DocParts
+		upd.DocParts = map[string]*DocPart{}
+		if mode != "overwrite" {
+			upd.DocParts = old
 		}
 		if upd.DocParts == nil {
 			upd.DocParts = map[string]*DocPart{}
 		}
 		ids := []string{}
-		for _, in := range doc.Docs.Parts {
-			props := string(in.Properties)
-			if p := upd.docPartAt(in.Location); p != nil {
-				p.Properties = props
-				ids = append(ids, p.ID)
-				continue
+		put := func(l DocLocation, props string) {
+			if (l.Type == "METHOD" || l.Type == "RESPONSE") && l.Path == "" {
+				l.Path = "/" // AWS puts the part on the root resource when the location has no path
 			}
-			p := &DocPart{ID: core.RandString(6, "abcdefghijklmnopqrstuvwxyz0123456789"), Location: in.Location, Properties: props}
-			upd.DocParts[p.ID] = p
+			props = jacksonPretty(props)
+			p := upd.docPartAt(l)
+			if p == nil && mode == "overwrite" { // overwrite keeps the id of a part that stays at its location
+				for _, o := range old {
+					if o.Location == l {
+						p = &DocPart{ID: o.ID, Location: l}
+						upd.DocParts[p.ID] = p
+					}
+				}
+			}
+			if p == nil {
+				p = &DocPart{ID: core.RandString(6, "abcdefghijklmnopqrstuvwxyz0123456789"), Location: l}
+				upd.DocParts[p.ID] = p
+			}
+			p.Properties = props
 			ids = append(ids, p.ID)
+		}
+		for _, d := range doc.derived() {
+			put(d.Location, d.Properties)
+		}
+		for _, in := range doc.Docs.Parts {
+			put(in.Location, string(in.Properties))
 		}
 		a.DocParts = upd.DocParts
 		return 200, map[string]any{"ids": ids}, nil
@@ -271,20 +283,20 @@ func (s *Service) docRoutes() {
 		if v := a.DocVersions[r.PathValue("version")]; v != nil {
 			return v, nil
 		}
-		return nil, notFound("Invalid Documentation version specified")
+		return nil, errNoDocVersion
 	}
-	s.route("GET "+versions+"/{version}", "GetDocumentationVersion", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
+	s.route("GET "+versions+"/{version}", "GetDocumentationVersion", s.docVersion(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
 		v, err := version(a, r)
 		return 200, v, err
 	}))
-	s.route("PATCH "+versions+"/{version}", "UpdateDocumentationVersion", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
+	s.route("PATCH "+versions+"/{version}", "UpdateDocumentationVersion", s.docVersion(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
 		v, err := version(a, r)
 		if err != nil {
 			return 0, nil, err
 		}
 		return 200, v, patch(r, v)
 	}))
-	s.route("DELETE "+versions+"/{version}", "DeleteDocumentationVersion", s.v1(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
+	s.route("DELETE "+versions+"/{version}", "DeleteDocumentationVersion", s.docVersion(func(a *restAPI, r *http.Request, c *core.Ctx) (int, any, error) {
 		v, err := version(a, r)
 		if err != nil {
 			return 0, nil, err
@@ -372,6 +384,14 @@ func (s *Service) certRoutes() {
 		if err != nil {
 			return 0, nil, err
 		}
+		for _, id := range core.SortedKeys(s.st.Rest) {
+			a := s.st.Rest[id]
+			for _, name := range core.SortedKeys(a.Stages) {
+				if a.Account == c.Account && a.Stages[name].ClientCertificateID == e.ID {
+					return 0, nil, badRequest("Cannot delete client certificate. Certificate ID '%s', is referenced in stage %s.", e.ID, name)
+				}
+			}
+		}
 		delete(s.st.Certs, e.ID)
 		return http.StatusAccepted, map[string]any{}, nil
 	})
@@ -418,6 +438,13 @@ func (s *Service) vpcLinkRoutes() {
 			}
 		}
 		in.ID, in.Status = newID()[:6], "AVAILABLE"
+		if lbs, ok := s.hub.Service("elbv2").(interface{ HasLoadBalancer(arn string) bool }); ok {
+			for _, arn := range in.TargetArns {
+				if !lbs.HasLoadBalancer(arn) { // AWS finds out while it provisions the link
+					in.Status, in.StatusMessage = "FAILED", "NLB ARN not found"
+				}
+			}
+		}
 		s.st.VpcLinks[in.ID] = &vpcEntry{VpcLink: in, Account: c.Account}
 		out := in
 		out.Status = "PENDING" // AWS answers before the link is ready; later reads say AVAILABLE
@@ -452,6 +479,20 @@ func (s *Service) vpcLinkRoutes() {
 		if err != nil {
 			return 0, nil, err
 		}
+		var refs []string
+		for _, id := range core.SortedKeys(s.st.Rest) {
+			a := s.st.Rest[id]
+			for _, rid := range core.SortedKeys(a.Resources) {
+				for _, verb := range core.SortedKeys(a.Resources[rid].ResourceMethods) {
+					if in := a.Resources[rid].ResourceMethods[verb].MethodIntegration; in != nil && in.ConnectionID == e.ID {
+						refs = append(refs, a.ID+":"+verb+":"+rid)
+					}
+				}
+			}
+		}
+		if len(refs) > 0 {
+			return 0, nil, badRequest("Cannot delete vpc link. Vpc link '%s', is referenced in [%s] in format of [RESTApiId:Method:Resource].", e.ID, strings.Join(refs, ", "))
+		}
 		delete(s.st.VpcLinks, e.ID)
 		return http.StatusAccepted, map[string]any{}, nil
 	})
@@ -467,6 +508,8 @@ func (s *Service) cacheRoutes() {
 			}
 			if f.tail == "data" {
 				s.flushCache(a.ID, r.PathValue("stage"))
+			} else {
+				s.flushAuthorizers(a.ID, r.PathValue("stage"))
 			}
 			return http.StatusAccepted, map[string]any{}, nil
 		}))
@@ -505,14 +548,40 @@ func (s *Service) usageRoutes() {
 		if end.Sub(start) > 90*24*time.Hour {
 			return 0, nil, badRequest("Usage date range cannot exceed 90 days")
 		}
+		if k := q.Get("keyId"); k != "" && s.st.Keys[k] == nil {
+			return 0, nil, notFound("Invalid Key identifier specified")
+		}
 		values := map[string]any{}
-		for key, remaining := range s.st.Remaining[p.ID] {
+		limit := 0
+		if qm, ok := p.Quota.(map[string]any); ok {
+			l, _ := number(qm["limit"])
+			limit = int(l)
+		}
+		today := time.Now().UTC().Format(date)
+		for _, key := range s.st.PlanKeys[p.ID] {
 			if q.Get("keyId") != "" && q.Get("keyId") != key {
 				continue
 			}
+			u := s.usage[p.ID+"|"+key]
+			remaining, set := s.st.Remaining[p.ID][key]
+			if u == nil && !set {
+				continue // a key has a record once it has been used or its remaining count set
+			}
+			used := 0
+			if u != nil {
+				used = u.n
+				remaining, set = limit-used+u.bonus, true // each call since UpdateUsage took one off
+			}
+			if !set {
+				remaining = limit - used
+			}
 			var rows [][2]int
 			for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
-				rows = append(rows, [2]int{0, remaining})
+				row := [2]int{0, limit} // other days show the untouched full quota
+				if d.Format(date) == today {
+					row = [2]int{used, remaining}
+				}
+				rows = append(rows, row)
 			}
 			values[key] = rows
 		}
@@ -524,7 +593,7 @@ func (s *Service) usageRoutes() {
 			return 0, nil, err
 		}
 		if !slices.Contains(s.st.PlanKeys[p.ID], r.PathValue("key")) {
-			return 0, nil, notFound("Invalid API Key identifier specified")
+			return 0, nil, notFound("Invalid API Key content specified")
 		}
 		var in struct{ PatchOperations []patchOp }
 		if err := decode(r, &in); err != nil {
@@ -545,6 +614,19 @@ func (s *Service) usageRoutes() {
 				s.st.Remaining[p.ID] = map[string]int{}
 			}
 			s.st.Remaining[p.ID][r.PathValue("key")] = n
+			if q, ok := p.Quota.(map[string]any); ok { // what is left is what the quota admits from now on
+				if limit, ok := number(q["limit"]); ok {
+					if s.usage == nil {
+						s.usage = map[string]*usage{}
+					}
+					u := s.usage[p.ID+"|"+r.PathValue("key")]
+					if u == nil || u.period != quotaPeriod(q) {
+						u = &usage{period: quotaPeriod(q)}
+					}
+					u.bonus = n - (int(limit) - u.n) // used stays as counted; remaining becomes n
+					s.usage[p.ID+"|"+r.PathValue("key")] = u
+				}
+			}
 		}
 		period := ""
 		if q, ok := p.Quota.(map[string]any); ok {
@@ -595,14 +677,301 @@ func (s *Service) updateResource(a *restAPI, r *http.Request, c *core.Ctx) (int,
 	return 200, res, nil
 }
 
-// rejectRoutes serves RejectDomainNameAccessAssociation.
-// ponytail: pogi keeps no domain name access associations, so a well-formed request always finds none.
+// DomainAssoc links a private custom domain name to the VPC endpoint that may reach it.
+type DomainAssoc struct {
+	Arn        string            `json:"domainNameAccessAssociationArn"`
+	DomainArn  string            `json:"domainNameArn"`
+	SourceType string            `json:"accessAssociationSourceType"`
+	Source     string            `json:"accessAssociationSource"`
+	Tags       map[string]string `json:"tags,omitempty"`
+	Account    string            `json:"-"`
+}
+
+// domainByArn finds the domain name a domain name ARN names (any endpoint type), or nil.
+func (s *Service) domainByArn(c *core.Ctx, arn string) *domain {
+	svc, _, _, res, ok := core.ParseARN(arn)
+	name, found := strings.CutPrefix(res, "/domainnames/")
+	if !ok || svc != "apigateway" || !found {
+		return nil
+	}
+	name, _, _ = strings.Cut(name, "+") // a private domain's ARN may carry its id after a +
+	d := s.st.Domains[strings.ToLower(name)]
+	if d == nil || d.Account != c.Account {
+		return nil
+	}
+	return d
+}
+
+// privateDomain finds the private custom domain a domain name ARN names.
+func (s *Service) privateDomain(c *core.Ctx, arn string) *domain {
+	if d := s.domainByArn(c, arn); d != nil && d.EndpointConfiguration != nil && slices.Contains(d.EndpointConfiguration.Types, "PRIVATE") {
+		return d
+	}
+	return nil
+}
+
+var (
+	vpceID     = regexp.MustCompile(`^vpce-[0-9a-f]{8,17}$`)
+	errNoAssoc = notFound("This private custom domain name doesn't have any domain name access associations.")
+)
+
+// rejectRoutes serves the domain name access association calls.
 func (s *Service) rejectRoutes() {
+	assoc := func(c *core.Ctx, arn string) *DomainAssoc {
+		if a := s.st.Assocs[arn]; a != nil && a.Account == c.Account {
+			return a
+		}
+		return nil
+	}
+	s.route("POST /domainnameaccessassociations", "CreateDomainNameAccessAssociation", func(r *http.Request, c *core.Ctx) (int, any, error) {
+		var in struct {
+			DomainNameArn, AccessAssociationSource, AccessAssociationSourceType string
+			Tags                                                                map[string]string
+		}
+		if err := decode(r, &in); err != nil {
+			return 0, nil, err
+		}
+		d := s.privateDomain(c, in.DomainNameArn)
+		if d == nil {
+			if s.domainByArn(c, in.DomainNameArn) == nil {
+				return 0, nil, badRequest("Domain not found")
+			}
+			return 0, nil, badRequest("Invalid private custom domain name arn.")
+		}
+		if !vpceID.MatchString(in.AccessAssociationSource) {
+			return 0, nil, badRequest("Invalid VPC endpoint ID specified.")
+		}
+		if ec2, ok := s.hub.Service("ec2").(interface {
+			HasVpcEndpoint(account, region, id string) bool
+		}); ok && !ec2.HasVpcEndpoint(c.Account, c.Region, in.AccessAssociationSource) {
+			return 0, nil, badRequest("%s is not a valid VPC endpoint id", in.AccessAssociationSource)
+		}
+		for _, a := range s.st.Assocs {
+			if a.Account == c.Account && a.DomainArn == in.DomainNameArn && a.Source == in.AccessAssociationSource {
+				return 0, nil, badRequest("The domain name access association between this VPC endpoint and domain name already exists.")
+			}
+		}
+		a := &DomainAssoc{DomainArn: in.DomainNameArn, SourceType: in.AccessAssociationSourceType, Source: in.AccessAssociationSource, Tags: in.Tags, Account: c.Account,
+			Arn: core.ARN("apigateway", c.Region, c.Account, "/domainnameaccessassociations/domainname/"+d.DomainName+"+"+newID6()+"/vpcesource/"+in.AccessAssociationSource)}
+		if s.st.Assocs == nil {
+			s.st.Assocs = map[string]*DomainAssoc{}
+		}
+		s.st.Assocs[a.Arn] = a
+		return http.StatusCreated, a, nil
+	})
+	s.route("GET /domainnameaccessassociations", "GetDomainNameAccessAssociations", func(r *http.Request, c *core.Ctx) (int, any, error) {
+		var list []*DomainAssoc
+		for _, k := range core.SortedKeys(s.st.Assocs) {
+			if a := assoc(c, k); a != nil {
+				list = append(list, a)
+			}
+		}
+		out, err := pageOf(r, list)
+		return 200, out, err
+	})
+	s.route("DELETE /domainnameaccessassociations/{arn...}", "DeleteDomainNameAccessAssociation", func(r *http.Request, c *core.Ctx) (int, any, error) {
+		a := assoc(c, r.PathValue("arn"))
+		if a == nil {
+			return 0, nil, errNoAssoc
+		}
+		delete(s.st.Assocs, a.Arn)
+		return http.StatusAccepted, nil, nil
+	})
 	s.route("POST /rejectdomainnameaccessassociations", "RejectDomainNameAccessAssociation", func(r *http.Request, c *core.Ctx) (int, any, error) {
-		arn := r.URL.Query().Get("domainNameArn")
-		if svc, _, _, res, ok := core.ParseARN(arn); !ok || svc != "apigateway" || !strings.HasPrefix(res, "/domainnames/") {
+		q := r.URL.Query()
+		if _, _, _, _, ok := core.ParseARN(q.Get("domainNameArn")); !ok {
 			return 0, nil, badRequest("Invalid domain name ARN specified.")
 		}
-		return 0, nil, notFound("This private custom domain name doesn't have any domain name access associations.")
+		a := assoc(c, q.Get("domainNameAccessAssociationArn"))
+		switch {
+		case s.domainByArn(c, q.Get("domainNameArn")) == nil:
+			return 0, nil, errNoAssoc
+		case s.privateDomain(c, q.Get("domainNameArn")) == nil:
+			return 0, nil, badRequest("Invalid domain name ARN specified.")
+		case a == nil || a.DomainArn != q.Get("domainNameArn"):
+			return 0, nil, errNoAssoc
+		}
+		// every domain here is in the caller's account, and only another account's association can be rejected
+		return 0, nil, badRequest("Cannot reject the domain name access association when the private custom domain and domain name access association are in the same account.")
 	})
+}
+
+var errNoDocVersion = notFound("Invalid Documentation version specified")
+
+// docVersion is v1 for the version calls: AWS answers a missing API with the version message.
+func (s *Service) docVersion(h restHandler) handler {
+	return func(r *http.Request, c *core.Ctx) (int, any, error) {
+		if a := s.st.Rest[r.PathValue("api")]; a == nil || a.Account != c.Account || a.Region != c.Region {
+			return 0, nil, errNoDocVersion
+		}
+		return s.v1(h)(r, c)
+	}
+}
+
+// ---- documentation parts: listing, import and formatting ----
+
+var docStatusRe = regexp.MustCompile(`^([1-5]\d\d|\*|\s*)$`)
+
+// key is how AWS orders parts and names the page position: TYPE:name:path:method:statusCode.
+func (l DocLocation) key() string {
+	return strings.Join([]string{l.Type, l.Name, l.Path, l.Method, l.StatusCode}, ":")
+}
+
+// docPage is pageOf for parts: the position is the key of the first part of the next page. A position that
+// follows every key gives an empty page.
+func docPage(r *http.Request, all []*DocPart) (map[string]any, error) {
+	limit, err := pageLimit(r)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(all, func(x, y *DocPart) int { return strings.Compare(x.Location.key(), y.Location.key()) })
+	if pos := r.URL.Query().Get("position"); pos != "" {
+		start := slices.IndexFunc(all, func(p *DocPart) bool { return p.Location.key() >= pos })
+		if start < 0 {
+			start = len(all)
+		}
+		all = all[start:]
+	}
+	out := map[string]any{"item": append([]*DocPart{}, all[:min(limit, len(all))]...)}
+	if limit < len(all) {
+		out["limit"] = limit
+		out["position"] = all[limit].Location.key()
+	}
+	return out, nil
+}
+
+// undocumented lists the places of the API that have no part: the API, each model, resource, method and authorizer.
+func (a *restAPI) undocumented(typ, path, name string) []*DocPart {
+	locs := []DocLocation{{Type: "API"}}
+	for n := range a.Models {
+		locs = append(locs, DocLocation{Type: "MODEL", Name: n})
+	}
+	for _, au := range a.Authorizers {
+		locs = append(locs, DocLocation{Type: "AUTHORIZER", Name: au.Name})
+	}
+	for _, res := range a.Resources {
+		locs = append(locs, DocLocation{Type: "RESOURCE", Path: res.Path})
+		for m := range res.ResourceMethods {
+			locs = append(locs, DocLocation{Type: "METHOD", Path: res.Path, Method: m})
+		}
+	}
+	var out []*DocPart
+	for _, l := range locs {
+		if a.docPartAt(l) == nil && (typ == "" || l.Type == typ) && (path == "" || l.Path == path) && (name == "" || l.Name == name) {
+			out = append(out, &DocPart{Location: l})
+		}
+	}
+	return out
+}
+
+// docImport is the part of a Swagger or OpenAPI document that ImportDocumentationParts reads.
+type docImport struct {
+	Info struct {
+		Description string `json:"description"`
+	} `json:"info"`
+	Paths map[string]map[string]struct {
+		Description string `json:"description"`
+		Responses   map[string]struct {
+			Description string `json:"description"`
+		} `json:"responses"`
+	} `json:"paths"`
+	Definitions map[string]struct {
+		Description string `json:"description"`
+	} `json:"definitions"`
+	Docs struct {
+		Parts []struct {
+			Location   DocLocation     `json:"location"`
+			Properties json.RawMessage `json:"properties"`
+		} `json:"documentationParts"`
+	} `json:"x-amazon-apigateway-documentation"`
+}
+
+// derived is the parts AWS builds from the descriptions in the document itself.
+func (d *docImport) derived() []*DocPart {
+	var out []*DocPart
+	add := func(l DocLocation, desc string) {
+		if desc != "" {
+			b, _ := json.Marshal(map[string]string{"description": desc})
+			out = append(out, &DocPart{Location: l, Properties: string(b)})
+		}
+	}
+	add(DocLocation{Type: "API"}, d.Info.Description)
+	for _, n := range core.SortedKeys(d.Definitions) {
+		add(DocLocation{Type: "MODEL", Name: n}, d.Definitions[n].Description)
+	}
+	for _, path := range core.SortedKeys(d.Paths) {
+		for _, verb := range core.SortedKeys(d.Paths[path]) {
+			op, m := d.Paths[path][verb], strings.ToUpper(verb)
+			add(DocLocation{Type: "METHOD", Path: path, Method: m}, op.Description)
+			for _, code := range core.SortedKeys(op.Responses) {
+				add(DocLocation{Type: "RESPONSE", Path: path, Method: m, StatusCode: code}, op.Responses[code].Description)
+			}
+		}
+	}
+	return out
+}
+
+// jacksonPretty writes JSON as Java's Jackson does, which is how AWS stores imported properties: two-space
+// indent, " : " after a key, arrays on one line. Text that is not JSON is kept as it came.
+func jacksonPretty(s string) string {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	var b strings.Builder
+	if jacksonValue(dec, &b, 0) != nil {
+		return s
+	}
+	return b.String()
+}
+
+func jacksonValue(dec *json.Decoder, b *strings.Builder, depth int) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		out, _ := json.Marshal(tok)
+		b.Write(out)
+		return nil
+	}
+	closer, first := "}", true
+	if d == '[' {
+		closer = "]"
+	}
+	for dec.More() {
+		switch {
+		case d == '[' && first:
+			b.WriteString("[ ")
+		case d == '[':
+			b.WriteString(", ")
+		case first:
+			b.WriteString("{\n")
+		default:
+			b.WriteString(",\n")
+		}
+		first = false
+		if d == '{' {
+			k, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, _ := json.Marshal(k)
+			b.WriteString(strings.Repeat("  ", depth+1) + string(key) + " : ")
+		}
+		if err := jacksonValue(dec, b, depth+1); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	switch {
+	case first:
+		b.WriteString(string(d) + " " + closer)
+	case d == '[':
+		b.WriteString(" ]")
+	default:
+		b.WriteString("\n" + strings.Repeat("  ", depth) + "}")
+	}
+	return nil
 }

@@ -139,7 +139,10 @@ func init() {
 			if r == nil {
 				return nil, c.NotFound("Bill estimate %s does not exist", str(c.In["billEstimateId"]))
 			}
-			page, next := costPageOf(costFilterItems(asList(r.Data[store]), c.In["filters"]), c.In["nextToken"], c.In["maxResults"], 100)
+			page, next, err := costPageOf(c, costFilterItems(asList(r.Data[store]), c.In["filters"]), c.In["nextToken"], c.In["maxResults"], 100)
+			if err != nil {
+				return nil, err
+			}
 			return map[string]any{"items": page, "nextToken": next}, nil
 		})
 	}
@@ -290,7 +293,10 @@ func calcBatch(k calcKind) {
 		if err != nil {
 			return nil, err
 		}
-		page, next := costPageOf(costFilterItems(asList(r.Data[k.store]), c.In["filters"]), c.In["nextToken"], c.In["maxResults"], 100)
+		page, next, err := costPageOf(c, costFilterItems(asList(r.Data[k.store]), c.In["filters"]), c.In["nextToken"], c.In["maxResults"], 100)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"items": page, "nextToken": next}, nil
 	})
 }

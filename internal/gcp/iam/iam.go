@@ -295,7 +295,10 @@ func (s *Service) ListServiceAccounts(_ context.Context, req *adminpb.ListServic
 			list = append(list, a.proto())
 		}
 	}
-	items, next := gapi.Page(list, req.PageSize, req.PageToken)
+	items, next, err := gapi.Page(list, req.PageSize, req.PageToken)
+	if err != nil {
+		return nil, err
+	}
 	return &adminpb.ListServiceAccountsResponse{Accounts: items, NextPageToken: next}, nil
 }
 

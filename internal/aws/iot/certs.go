@@ -161,7 +161,10 @@ func (s *Service) listOutgoing(c *core.Ctx, r *http.Request) (any, error) {
 		}
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	items, next, err := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"outgoingCertificates": items, "nextMarker": next}, nil
 }
 
@@ -283,7 +286,10 @@ func (s *Service) listCAs(c *core.Ctx, r *http.Request) (any, error) {
 		all = append(all, obj{"certificateArn": d.Arn, "certificateId": d.Name, "status": d.F["status"], "creationDate": d.Created})
 	}
 	s.mu.Unlock()
-	items, next := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	items, next, err := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"certificates": items, "nextMarker": next}, nil
 }
 
@@ -302,7 +308,10 @@ func (s *Service) certsByCA(c *core.Ctx, r *http.Request) (any, error) {
 		}
 	}
 	slices.SortFunc(all, func(a, b obj) int { return strings.Compare(a["certificateId"].(string), b["certificateId"].(string)) })
-	items, next := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	items, next, err := pageAt(all, q.Get("marker"), q.Get("pageSize"))
+	if err != nil {
+		return nil, err
+	}
 	return obj{"certificates": items, "nextMarker": next}, nil
 }
 

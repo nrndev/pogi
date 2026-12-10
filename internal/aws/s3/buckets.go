@@ -106,6 +106,9 @@ func (s *Service) createBucket(w http.ResponseWriter, r *http.Request, c *core.C
 			}
 		}
 	}
+	if ownership != "" && ownership != "BucketOwnerEnforced" && isPublicACL(r.Header, "") { // a new bucket blocks public ACLs
+		return core.Errorf(400, "InvalidBucketAclWithBlockPublicAccessError", "Bucket cannot have public ACLs set with BlockPublicAccess enabled")
+	}
 	body, _, err := readBody(r)
 	if err != nil {
 		return err
@@ -152,6 +155,7 @@ func (s *Service) createBucket(w http.ResponseWriter, r *http.Request, c *core.C
 	} else {
 		b := &Bucket{Name: bucket, Account: c.Account, Region: region, Created: time.Now().UTC(), Objects: map[string][]*Object{}, Config: defaultConfig()}
 		if ownership != "" && ownership != "BucketOwnerEnforced" {
+			b.Grants, b.ACL = headerACL(r.Header)
 			b.Config["ownershipControls"] = `<OwnershipControls xmlns="` + xmlns + `"><Rule><ObjectOwnership>` + ownership + `</ObjectOwnership></Rule></OwnershipControls>`
 		}
 		if strings.EqualFold(r.Header.Get("x-amz-bucket-object-lock-enabled"), "true") {
@@ -305,10 +309,38 @@ func normalizeFilterNames(doc []byte) []byte {
 	})
 }
 
+// directoryConfig answers a directory bucket's call for a setting it does not have, as S3 Express does.
+func directoryConfig(bucket, sub string, put bool) error {
+	if !isDirectoryName(bucket) {
+		return nil
+	}
+	switch sub {
+	case "object-lock":
+		return core.Errorf(501, "NotImplemented", "This bucket does not support Object Locks.")
+	case "versioning", "notification", "replication":
+		if put {
+			name := map[string]string{"versioning": "VersioningConfiguration", "notification": "NotificationConfiguration", "replication": "ReplicationConfiguration"}[sub]
+			return argErr(name, "", "%s is not valid, expected CreateBucketConfiguration", name)
+		}
+		if sub != "replication" {
+			return core.Errorf(405, "MethodNotAllowed", "The specified method is not allowed against this resource.")
+		}
+	case "website", "logging":
+		if put {
+			return core.Errorf(501, "NotImplemented", "The information you provided implies functionality that is not implemented.")
+		}
+		return core.Errorf(405, "MethodNotAllowed", "The specified method is not allowed against this resource.")
+	}
+	return nil
+}
+
 func (s *Service) getConfig(sub string) handler {
 	return func(w http.ResponseWriter, r *http.Request, c *core.Ctx, bucket, _ string) error {
 		if sub == "acl" {
 			return s.getACL(w, r, c, bucket, "")
+		}
+		if err := directoryConfig(bucket, sub, false); err != nil {
+			return err
 		}
 		spec, ok := configs[sub]
 		if !ok {
@@ -332,6 +364,9 @@ func (s *Service) getConfig(sub string) handler {
 				w.Header().Set(minSizeHeader, minSizeOf(b))
 			}
 			if doc == "" && spec.missing != "" {
+				if sub == "lifecycle" && isDirectoryName(bucket) {
+					return core.Errorf(404, spec.missing, "The bucket lifecycle configuration does not exist")
+				}
 				return core.Errorf(404, spec.missing, "%s", missingMsg[sub])
 			}
 			if doc == "" {
@@ -360,15 +395,24 @@ func (s *Service) putConfig(sub string) handler {
 		if err != nil {
 			return err
 		}
+		if err := directoryConfig(bucket, sub, true); err != nil {
+			return err
+		}
 		switch sub {
 		case "acl":
-			err := s.withBucket(bucket, false, func(b *Bucket) error {
+			grants, explicit, err := aclRequest(r.Header, string(body))
+			if err != nil {
+				return err
+			}
+			err = s.withBucket(bucket, true, func(b *Bucket) error {
+				if isDirectoryName(bucket) {
+					return core.Errorf(501, "NotImplemented", "The information you provided implies functionality that is not implemented.")
+				}
 				if err := checkACLRequest(c, b, r.Header, string(body), "PutBucketAcl", "arn:aws:s3:::"+bucket, true); err != nil {
 					return err
 				}
-				if len(strings.TrimSpace(string(body))) > 0 {
-					return checkGrantees(string(body), errMalformedACL())
-				}
+				b.Grants, b.ACL = grants, explicit
+				s.journalBucket(b)
 				return nil
 			})
 			if err != nil {
@@ -424,6 +468,9 @@ func (s *Service) putConfig(sub string) handler {
 			if err := validateLogging(body); err != nil {
 				return err
 			}
+			if err := s.checkLoggingTarget(body); err != nil {
+				return err
+			}
 		case "object-lock":
 			if err := validateObjectLock(body); err != nil {
 				return err
@@ -453,8 +500,13 @@ func (s *Service) putConfig(sub string) handler {
 				return err
 			}
 		case "lifecycle":
+			if isDirectoryName(bucket) {
+				if err := directoryLifecycle(r.Header, body); err != nil {
+					return err
+				}
+			}
 			if v := r.Header.Get(minSizeHeader); v != "" && v != "varies_by_storage_class" && v != "all_storage_classes_128K" {
-				return core.Errorf(400, "InvalidRequest", "Invalid value for %s: %s", minSizeHeader, v)
+				return core.Errorf(400, "InvalidRequest", "Invalid TransitionDefaultMinimumObjectSize found: %s", v)
 			}
 			if err := validateLifecycle(body); err != nil {
 				return err
@@ -483,12 +535,18 @@ func (s *Service) putConfig(sub string) handler {
 		if sub == "notification" {
 			body = normalizeFilterNames(body)
 		}
+		if sub == "lifecycle" {
+			body = addRuleIDs(body)
+		}
 		if sub == "publicAccessBlock" {
 			body = []byte(canonicalPublicAccessBlock(body))
 		}
 		err = s.withBucket(bucket, true, func(b *Bucket) error {
 			if sub == "tagging" && strings.Contains(b.Config["abac"], "<Status>Enabled</Status>") {
 				return core.Errorf(400, "BadRequest", "This S3 general purpose bucket has attribute-based access control (ABAC) enabled. To add tags to this bucket, initiate a TagResource request. To delete tags from this bucket, initiate an UntagResource request.")
+			}
+			if sub == "ownershipControls" && strings.Contains(string(body), "BucketOwnerEnforced") && hasLogDelivery(b.Grants, b.ACL) {
+				return core.Errorf(400, "InvalidBucketAclWithObjectOwnership", "Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting")
 			}
 			b.Config[sub] = string(body)
 			if sub == "lifecycle" {
@@ -505,6 +563,25 @@ func (s *Service) putConfig(sub string) handler {
 		}
 		w.WriteHeader(map[bool]int{true: http.StatusNoContent, false: http.StatusOK}[sub == "policy" || sub == "tagging"])
 		return nil
+	}
+}
+
+// addRuleIDs gives every lifecycle rule that has no ID a generated one, as S3 does.
+func addRuleIDs(doc []byte) []byte {
+	var out strings.Builder
+	rest := string(doc)
+	for {
+		i := strings.Index(rest, "<Rule>")
+		if i < 0 {
+			out.WriteString(rest)
+			return []byte(out.String())
+		}
+		end := strings.Index(rest[i:], "</Rule>")
+		out.WriteString(rest[:i+len("<Rule>")])
+		if end >= 0 && !strings.Contains(rest[i:i+end], "<ID>") {
+			out.WriteString("<ID>" + core.RandString(24, core.AlphaNum) + "</ID>")
+		}
+		rest = rest[i+len("<Rule>"):]
 	}
 }
 

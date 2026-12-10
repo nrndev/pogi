@@ -116,7 +116,10 @@ func init() {
 			}
 			rows = append(rows, bkVaultRow(c, r, false))
 		}
-		page, next := costPageOf(rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		page, next, err := costPageOf(c, rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"BackupVaultList": page, "NextToken": next}, nil
 	})
 	Override("backup", "PutBackupVaultLockConfiguration", func(c *Call) (map[string]any, error) {
@@ -274,7 +277,10 @@ func init() {
 				rows = append(rows, map[string]any{"RestoreAccessBackupVaultArn": v.ARN, "CreationDate": v.Created.UTC().Format(time24), "VaultState": v.Data["VaultState"], "ApprovalDate": v.Data["ApprovalDate"]})
 			}
 		}
-		page, next := costPageOf(rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		page, next, err := costPageOf(c, rows, c.In["NextToken"], c.In["MaxResults"], 1000)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"RestoreAccessBackupVaults": page, "NextToken": next}, nil
 	})
 	Override("backup", "CreateRestoreAccessBackupVault", func(c *Call) (map[string]any, error) {

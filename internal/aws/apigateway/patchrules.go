@@ -70,6 +70,9 @@ var (
 func checkPatchPaths(call string, ops []patchOp) error {
 	if call == "UpdateStage" {
 		for _, op := range ops {
+			if op.Op == "add" {
+				return badRequest("Invalid add operation with path: %s", op.Path)
+			}
 			if !slices.Contains([]string{"replace", "remove", "copy"}, op.Op) {
 				return badRequest("Invalid patch operation specified. Must be one of: 'replace', 'remove', 'copy'")
 			}
@@ -78,6 +81,9 @@ func checkPatchPaths(call string, ops []patchOp) error {
 	}
 	if rule, ok := listedRules[call]; ok {
 		for _, op := range ops {
+			if !slices.Contains([]string{"add", "replace", "remove"}, op.Op) {
+				return badRequest("Invalid patch operation specified. Must be 'add'|'remove'|'replace'")
+			}
 			var allowed []string
 			switch op.Op {
 			case "add":

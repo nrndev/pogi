@@ -800,7 +800,7 @@ func TestObjectDetails(t *testing.T) {
 		t.Errorf("copy onto itself without a version: %v", err)
 	}
 
-	// floci #1767: x-amz-grant-* on PutObject and CopyObject show up in GetObjectAcl.
+	// floci #1767: x-amz-grant-* on PutObject and CopyObject show up in GetObjectAcl (as the only grants, as S3 stores them).
 	// (a bucket that takes ACLs and lets public ones through; a new bucket does neither)
 	ab := aws.String("aclbkt")
 	must(c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: ab, ObjectOwnership: types.ObjectOwnershipObjectWriter}))
@@ -810,7 +810,7 @@ func TestObjectDetails(t *testing.T) {
 	must(c.CopyObject(ctx, &s3.CopyObjectInput{Bucket: ab, Key: aws.String("g2"), CopySource: aws.String("aclbkt/g"), GrantRead: all}))
 	for _, k := range []string{"g", "g2"} {
 		acl := must(c.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: ab, Key: aws.String(k)}))
-		if len(acl.Grants) != 2 || acl.Grants[1].Permission != types.PermissionRead || !strings.HasSuffix(aws.ToString(acl.Grants[1].Grantee.URI), "AllUsers") {
+		if len(acl.Grants) != 1 || acl.Grants[0].Permission != types.PermissionRead || !strings.HasSuffix(aws.ToString(acl.Grants[0].Grantee.URI), "AllUsers") {
 			t.Errorf("%s grants = %+v", k, acl.Grants)
 		}
 	}
@@ -948,8 +948,9 @@ func TestLowSeverityFlociFixes(t *testing.T) {
 	// floci #5636 and #5635: CompleteMultipartUpload needs a part, and an expected size must match.
 	up := must(c.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: b, Key: aws.String("m")}))
 	p := must(c.UploadPart(ctx, &s3.UploadPartInput{Bucket: b, Key: aws.String("m"), UploadId: up.UploadId, PartNumber: aws.Int32(1), Body: strings.NewReader("data")}))
-	for _, body := range []string{"", "<CompleteMultipartUpload/>"} {
-		if st, _, resp := hdr("POST", "/bkt/m?uploadId="+*up.UploadId, body); st != 400 || !strings.Contains(resp, "<Code>InvalidRequest</Code>") {
+	// no body at all is InvalidRequest; a document with no Part is MalformedXML (as S3 answers it)
+	for body, code := range map[string]string{"": "InvalidRequest", "<CompleteMultipartUpload/>": "MalformedXML"} {
+		if st, _, resp := hdr("POST", "/bkt/m?uploadId="+*up.UploadId, body); st != 400 || !strings.Contains(resp, "<Code>"+code+"</Code>") {
 			t.Errorf("complete with body %q: %d %s", body, st, resp)
 		}
 	}

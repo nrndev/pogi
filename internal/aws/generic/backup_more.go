@@ -90,7 +90,10 @@ func init() {
 			}
 			rows = append(rows, bkTierOut(r, false))
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"TieringConfigurations": page, "NextToken": next}, nil
 	})
 	Override("backup", "UpdateTieringConfiguration", func(c *Call) (map[string]any, error) {
@@ -234,7 +237,10 @@ func init() {
 		for _, r := range c.List(bkRTPlan) {
 			rows = append(rows, bkRTPlanOut(r, false))
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"RestoreTestingPlans": page, "NextToken": next}, nil
 	})
 	Override("backup", "UpdateRestoreTestingPlan", func(c *Call) (map[string]any, error) {
@@ -297,7 +303,10 @@ func init() {
 				rows = append(rows, bkRTSelOut(r, false))
 			}
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"RestoreTestingSelections": page, "NextToken": next}, nil
 	})
 	Override("backup", "UpdateRestoreTestingSelection", func(c *Call) (map[string]any, error) {
@@ -370,7 +379,10 @@ func init() {
 		for _, r := range c.List(bkAccessPt) {
 			rows = append(rows, r.Data["row"])
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"BackupAccessPoints": page, "NextToken": next}, nil
 	})
 	Override("backup", "CreateBackupAccessPoint", func(c *Call) (map[string]any, error) {
@@ -493,7 +505,10 @@ func init() {
 			}
 			rows = append(rows, maps0(r.Data))
 		}
-		page, next := bkPage(c, rows)
+		page, next, err := bkPage(c, rows)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{"ScanJobs": page, "NextToken": next}, nil
 	})
 }

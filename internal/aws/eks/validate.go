@@ -52,9 +52,10 @@ func page[T any](r *http.Request, items []T, badToken string, maxDefault int) ([
 		if err != nil {
 			return nil, "", invalid("%s", badToken)
 		}
-		if start, err = strconv.Atoi(string(b)); err != nil || start < 0 || start > len(items) {
+		if start, err = strconv.Atoi(string(b)); err != nil || start < 0 {
 			return nil, "", invalid("%s", badToken)
 		}
+		start = min(start, len(items)) // past the end: the list shrank since pogi issued the token
 	}
 	end := min(start+n, len(items))
 	next := ""

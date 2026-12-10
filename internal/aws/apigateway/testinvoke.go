@@ -62,7 +62,9 @@ func (rc *requestCheck) run(x *call) error {
 		}
 	}
 	if rc.body {
-		if schema, ok := rc.models[mediaType(x.r.Header.Get("Content-Type"))]; ok && !bodyMatches(schema, core.Body(x.r)) {
+		ct := mediaType(x.r.Header.Get("Content-Type"))
+		if schema, ok := rc.models[ct]; ok && bodyIssue(schema, core.Body(x.r)) != nil {
+			x.issue = fmt.Sprintf("Request body does not match model schema for content type %s: %v", ct, bodyIssue(schema, core.Body(x.r)))
 			return core.Errorf(400, "BadRequestException", "Invalid request body")
 		}
 	}
@@ -93,7 +95,8 @@ func (s *Service) testCall(r *http.Request, c *core.Ctx, a *restAPI, in testRequ
 	for k, v := range in.Headers {
 		hdr.Set(k, v)
 	}
-	req := core.WithBody(httptest.NewRequest(method, "http://"+r.Host+u.RequestURI(), bytes.NewReader([]byte(in.Body))), []byte(in.Body))
+	// the test request joins this call's context, so core.Body can be read more than once
+	req := core.WithBody(httptest.NewRequest(method, "http://"+r.Host+u.RequestURI(), bytes.NewReader([]byte(in.Body))).WithContext(r.Context()), []byte(in.Body))
 	req.Header = hdr
 	params := map[string]string{}
 	if p, _, ok := match(res.Path, u.Path); ok {
@@ -145,6 +148,9 @@ func (s *Service) testInvokeRoutes() {
 		line("Method request headers: %s", braces(flatten(x.r.Header)))
 		line("Method request body before transformations: %s", core.Body(x.r))
 		err = x.check.run(x)
+		if x.issue != "" {
+			line("%s", x.issue)
+		}
 		if err == nil {
 			if in := x.method.MethodIntegration; in.Type == "MOCK" || in.Type == "AWS" || in.Type == "HTTP" {
 				if b, rerr := x.request(in); rerr == nil {
@@ -160,6 +166,9 @@ func (s *Service) testInvokeRoutes() {
 		if err != nil { // the test answer spells the error body like the recording does
 			out = fmt.Sprintf(`{"message": %q}`, core.AsError(err).Msg)
 		}
+		if err != nil && x.loopsCut {
+			line("Execution failed due to configuration error: Unable to transform response")
+		}
 		line("Method response body after transformations: %s", out)
 		line("Method response headers: %s", braces(flatten(rec.Header())))
 		line("Successfully completed execution")
@@ -168,6 +177,10 @@ func (s *Service) testInvokeRoutes() {
 		mh := map[string][]string{}
 		for k, vs := range rec.Header() {
 			h[k], mh[k] = vs[0], vs
+		}
+		if err != nil { // a refused test call shows only the error type, spelled as AWS does
+			code := core.AsError(err).Code
+			h, mh = map[string]string{"x-amzn-ErrorType": code}, map[string][]string{"x-amzn-ErrorType": {code}}
 		}
 		return 200, map[string]any{"status": rec.Code, "body": out, "headers": h, "multiValueHeaders": mh,
 			"latency": time.Since(start).Milliseconds(), "log": log.String()}, nil

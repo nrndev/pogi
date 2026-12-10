@@ -288,9 +288,10 @@ func checkID(kind, id string) error {
 }
 
 // page returns the slice bounds of one page of n items.
-func page(n int, size int32, token string) (lo, hi int, next string) {
-	lo, _ = strconv.Atoi(token)
-	lo = min(max(lo, 0), n)
+func page(n int, size int32, token string) (lo, hi int, next string, err error) {
+	if lo, err = gapi.PageOffset(token, n); err != nil {
+		return 0, 0, "", err
+	}
 	if size <= 0 {
 		size = 100
 	}

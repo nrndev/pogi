@@ -303,7 +303,7 @@ func TestHTTPProxy(t *testing.T) {
 		t.Fatalf("proxied = %d %q %v", res.StatusCode, b, res.Header)
 	}
 	// Without a $default stage the stage segment is required.
-	if status, body, _ := call(t, "GET", e.url+"/_aws/execute-api/"+*api.ApiId+"/svc/a", "", nil); status != 404 || body != "{\"message\":\"Not Found\"}\n" {
+	if status, body, _ := call(t, "GET", e.url+"/_aws/execute-api/"+*api.ApiId+"/svc/a", "", nil); status != 404 || body != "{\"message\":\"Not Found\"}" {
 		t.Fatalf("no stage = %d %q", status, body)
 	}
 
@@ -712,7 +712,7 @@ func TestCustomDomains(t *testing.T) {
 	}
 
 	// A *.localhost name works the same way (the S3 front door must not take it).
-	must(e.gw.CreateDomainName(ctx, &apigateway.CreateDomainNameInput{DomainName: aws.String("myapi.localhost")}))
+	must(e.gw.CreateDomainName(ctx, &apigateway.CreateDomainNameInput{DomainName: aws.String("myapi.localhost"), CertificateArn: aws.String("arn:aws:acm:us-east-1:000000000000:certificate/c")}))
 	must(e.gw.CreateBasePathMapping(ctx, &apigateway.CreateBasePathMappingInput{DomainName: aws.String("myapi.localhost"), RestApiId: root, Stage: aws.String("dev")}))
 	if status, body, _ := call(t, "GET", e.url+"/", "myapi.localhost:"+e.port, nil); status != 200 || body != `{"root":true}` {
 		t.Fatalf("*.localhost domain = %d %s", status, body)
@@ -790,7 +790,13 @@ func (e *env) restToSQS(t *testing.T, path, uri string, params map[string]string
 	t.Helper()
 	api := must(e.gw.CreateRestApi(ctx, &apigateway.CreateRestApiInput{Name: aws.String(path)}))
 	res := must(e.gw.CreateResource(ctx, &apigateway.CreateResourceInput{RestApiId: api.Id, ParentId: api.RootResourceId, PathPart: aws.String(path)})).Id
-	must(e.gw.PutMethod(ctx, &apigateway.PutMethodInput{RestApiId: api.Id, ResourceId: res, HttpMethod: aws.String("POST"), AuthorizationType: aws.String("NONE")}))
+	declared := map[string]bool{} // AWS refuses a mapping from a method parameter the method does not declare
+	for _, v := range params {
+		if strings.HasPrefix(v, "method.request.") {
+			declared[v] = false
+		}
+	}
+	must(e.gw.PutMethod(ctx, &apigateway.PutMethodInput{RestApiId: api.Id, ResourceId: res, HttpMethod: aws.String("POST"), AuthorizationType: aws.String("NONE"), RequestParameters: declared}))
 	for _, c := range []string{"200", "400"} {
 		must(e.gw.PutMethodResponse(ctx, &apigateway.PutMethodResponseInput{RestApiId: api.Id, ResourceId: res, HttpMethod: aws.String("POST"), StatusCode: aws.String(c)}))
 	}

@@ -22,6 +22,7 @@ type bucket struct {
 type usage struct {
 	period string
 	n      int
+	bonus  int // calls UpdateUsage added to (or took from) the quota
 }
 
 // number reads a JSON number that may also be written as a string.
@@ -95,15 +96,7 @@ func (s *Service) admit(a *restAPI, x *call, st *Stage, planID string) error {
 		if !ok {
 			return nil
 		}
-		now := time.Now().UTC()
-		period := now.Format("2006-01-02")
-		switch q["period"] {
-		case "WEEK":
-			y, w := now.ISOWeek()
-			period = fmt.Sprintf("%d-W%d", y, w)
-		case "MONTH":
-			period = now.Format("2006-01")
-		}
+		period := quotaPeriod(q)
 		if s.usage == nil {
 			s.usage = map[string]*usage{}
 		}
@@ -112,10 +105,23 @@ func (s *Service) admit(a *restAPI, x *call, st *Stage, planID string) error {
 			u = &usage{period: period}
 			s.usage[planID+"|"+x.keyID] = u
 		}
-		if float64(u.n) >= limit {
+		if float64(u.n-u.bonus) >= limit {
 			return errQuota
 		}
 		u.n++
 	}
 	return nil
+}
+
+// quotaPeriod names the day, week or month a quota is being counted in now.
+func quotaPeriod(q map[string]any) string {
+	now := time.Now().UTC()
+	switch q["period"] {
+	case "WEEK":
+		y, w := now.ISOWeek()
+		return fmt.Sprintf("%d-W%d", y, w)
+	case "MONTH":
+		return now.Format("2006-01")
+	}
+	return now.Format("2006-01-02")
 }

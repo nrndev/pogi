@@ -3,6 +3,7 @@ package apigateway
 import (
 	"bytes"
 	"cmp"
+	"compress/gzip"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -31,9 +32,10 @@ var (
 	errMissingToken = core.Errorf(403, "MissingAuthenticationTokenException", "Missing Authentication Token")
 	errForbidden    = core.Errorf(403, "ForbiddenException", "Forbidden")
 	errDenied       = core.Errorf(403, "AccessDeniedException", "User is not authorized to access this resource")
+	errAuthzDenied  = core.Errorf(403, "AccessDeniedException", "User is not authorized to access this resource with an explicit deny in an identity-based policy")
 	errNotFound     = core.Errorf(404, "NotFoundException", "Not Found")
 	errUnauthorized = core.Errorf(401, "UnauthorizedException", "Unauthorized")
-	errMediaType    = core.Errorf(415, "UnsupportedMediaTypeException", "Unsupported Media Type")
+	errMediaType    = core.Errorf(415, "BadRequestException", "Unsupported Media Type") // AWS names it so
 	errInternal     = core.Errorf(500, "InternalServerErrorException", "Internal server error")
 	errAuthorizer   = core.Errorf(500, "AuthorizerConfigurationException", "Internal server error")
 	errBadGateway   = core.Errorf(502, "BadGatewayException", "Internal server error")
@@ -43,24 +45,31 @@ var (
 // call is one execute-api request. Everything it holds was copied out of the
 // state, so integrations and authorizers run without the lock.
 type call struct {
-	r        *http.Request
-	c        *core.Ctx
-	id       string // request id
-	apiID    string
-	account  string
-	region   string
-	stage    string
-	vars     map[string]string // stage variables
-	full     string            // path as the API's own host sees it, stage included: /dev/items/42
-	path     string            // path after the stage: /items/42
-	resource string            // matched resource or route path: /items/{id}
-	resID    string            // v1 resource id
-	routeKey string            // v2 route key
-	params   map[string]string // path parameters
-	auth     map[string]any    // requestContext.authorizer
-	keyID    string            // v1 API key that passed the usage plan check
-	ext      string            // $context.extendedRequestId: minted for each request
-	binary   []string          // v1 binary media types
+	r          *http.Request
+	c          *core.Ctx
+	id         string // request id
+	unzip      bool   // v1: the API has request decompression on (a minimum compression size)
+	ro         *vmap  // $context.responseOverride: what the templates set
+	iam        bool   // v1: the request was signed (its Authorization header goes no further)
+	badPayload bool   // a template read a body that is not JSON
+	loopsCut   bool   // a template ran a #foreach past 1000 passes
+	gwerr      *vmap  // $context.error while a gateway response renders
+	issue      string // why the request validator refused the body, for the test log
+	apiID      string
+	account    string
+	region     string
+	stage      string
+	vars       map[string]string // stage variables
+	full       string            // path as the API's own host sees it, stage included: /dev/items/42
+	path       string            // path after the stage: /items/42
+	resource   string            // matched resource or route path: /items/{id}
+	resID      string            // v1 resource id
+	routeKey   string            // v2 route key
+	params     map[string]string // path parameters
+	auth       map[string]any    // requestContext.authorizer
+	keyID      string            // v1 API key that passed the usage plan check
+	ext        string            // $context.extendedRequestId: minted for each request
+	binary     []string          // v1 binary media types
 
 	check    *requestCheck // v1: the method's request validator, when it has one
 	cacheTTL time.Duration // v1: how long the stage cache keeps this call's answer (0: not cached)
@@ -93,6 +102,7 @@ func (s *Service) invoke(w http.ResponseWriter, r *http.Request) {
 	rest, api := s.st.Rest[x.apiID], s.st.HTTP[x.apiID]
 	ws := api != nil && api.ProtocolType == "WEBSOCKET"
 	var err error
+	viaDomain := x.apiID == "" || s.domainNameFor(hostName(r.Host)) != ""
 	if x.apiID == "" || s.domainNameFor(hostName(r.Host)) != "" { // a custom domain name, or its regional name
 		if err = s.viaDomain(x); err == nil {
 			rest, api = s.st.Rest[x.apiID], s.st.HTTP[x.apiID]
@@ -101,6 +111,10 @@ func (s *Service) invoke(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case err != nil:
+	case rest != nil && rest.live().Disabled && !viaDomain: // only a custom domain name reaches the API
+		err = errForbidden
+	case api != nil && api.DisableExecuteApiEndpoint && !viaDomain:
+		err = errForbidden
 	case rest != nil:
 		err = s.resolveRest(rest, x)
 	case ws:
@@ -114,6 +128,20 @@ func (s *Service) invoke(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		err = c.Intercept()
 	}
+	var al *AccessLog
+	var lw *logWriter
+	start := time.Now()
+	if rest != nil && x.stage != "" {
+		s.mu.Lock()
+		if st := rest.Stages[x.stage]; st != nil && st.AccessLogSettings != nil && st.AccessLogSettings.DestinationArn != "" {
+			al = clone(st.AccessLogSettings)
+		}
+		s.mu.Unlock()
+		if al != nil {
+			lw = &logWriter{ResponseWriter: w}
+			w = lw
+		}
+	}
 	switch {
 	case err != nil:
 	case rest != nil:
@@ -123,8 +151,11 @@ func (s *Service) invoke(w http.ResponseWriter, r *http.Request) {
 	default:
 		err = s.runHTTP(w, x)
 	}
-	if err != nil {
+	if err != nil && (rest == nil || !s.customGateway(w, x, rest, err)) {
 		fail(w, c, err)
+	}
+	if al != nil {
+		s.logAccess(x, al, lw, start, err)
 	}
 }
 
@@ -154,7 +185,16 @@ func fail(w http.ResponseWriter, c *core.Ctx, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("x-amzn-ErrorType", e.Code)
 	w.WriteHeader(e.Status)
-	json.NewEncoder(w).Encode(map[string]string{"message": e.Msg})
+	key := "message"
+	if e.Code == "AccessDeniedException" {
+		key = "Message" // AWS spells the key of a denial with a capital
+	}
+	b, _ := json.Marshal(map[string]string{key: e.Msg}) // AWS ends the body with no newline
+	if e.Code == "BadRequestException" {
+		q, _ := json.Marshal(e.Msg)
+		b = []byte(`{"message": ` + string(q) + `}`) // the validators and the media type refusal have a space after the colon
+	}
+	w.Write(b)
 }
 
 // match reports whether a resource or route path such as /items/{id} or
@@ -213,6 +253,8 @@ func (s *Service) resolveRest(a *restAPI, x *call) error {
 		return errMissingToken
 	}
 	x.method = clone(x.method)
+	x.iam = signed(x.r)
+	x.unzip = a.live().MinCompression != nil
 	x.check = a.requestCheck(x.method)
 	x.cacheTTL, x.cacheKey = st.cacheFor(x)
 	if a.Policy != "" && x.policyDenies(a.Policy) {
@@ -329,6 +371,19 @@ func (x *call) preflight() bool {
 }
 
 func (s *Service) runRest(w http.ResponseWriter, x *call) error {
+	if enc := strings.ToLower(strings.TrimSpace(x.r.Header.Get("Content-Encoding"))); x.unzip && enc != "" && enc != "identity" {
+		zr, err := gzip.NewReader(bytes.NewReader(core.Body(x.r)))
+		var plain []byte
+		if err == nil && enc == "gzip" {
+			plain, err = io.ReadAll(io.LimitReader(zr, 10<<20))
+		}
+		if err != nil || enc != "gzip" { // AWS answers 415 with no body
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return nil
+		}
+		x.r = core.WithBody(x.r, plain)
+		x.r.Header.Del("Content-Encoding")
+	}
 	if x.authz != nil {
 		if err := s.authorizeRest(x); err != nil {
 			return err
@@ -730,14 +785,39 @@ func (s *Service) transform(w http.ResponseWriter, x *call, in *Integration) err
 			h.Set(name, strings.Trim(v, "'"))
 		case strings.HasPrefix(v, "integration.response.header."):
 			h.Set(name, backendHeader.Get(strings.TrimPrefix(v, "integration.response.header.")))
+		case strings.HasPrefix(v, "context."):
+			h.Set(name, x.context(strings.TrimPrefix(v, "context.")))
+		case strings.HasPrefix(v, "stageVariables."):
+			h.Set(name, x.vars[strings.TrimPrefix(v, "stageVariables.")])
 		}
 	}
 	if ct, tmpl, ok := template(ir.ResponseTemplates, x.r.Header.Get("Accept")); ok {
+		x.loopsCut = false
 		out = []byte(x.render(tmpl, out))
+		if x.loopsCut {
+			return errInternal
+		}
 		h.Set("Content-Type", cmp.Or(h.Get("Content-Type"), ct))
 	}
 	h.Set("Content-Type", cmp.Or(h.Get("Content-Type"), "application/json"))
 	status, _ := strconv.Atoi(ir.StatusCode)
+	if x.ro != nil { // the template set $context.responseOverride
+		if v, ok := x.ro.get("status"); ok {
+			switch n := v.(type) { // only a number sets it: the string "201" does not
+			case int64:
+				status = int(n)
+			case float64:
+				status = int(n)
+			}
+		}
+		if hv, ok := x.ro.get("header"); ok {
+			if hm, ok := hv.(*vmap); ok {
+				for _, k := range hm.keys {
+					h.Set(k, vstr(hm.m[k]))
+				}
+			}
+		}
+	}
 	w.WriteHeader(cmp.Or(status, http.StatusOK))
 	w.Write(out)
 	return nil
@@ -748,7 +828,11 @@ func (s *Service) transform(w http.ResponseWriter, x *call, in *Integration) err
 func (x *call) request(in *Integration) ([]byte, error) {
 	body := core.Body(x.r)
 	if t, ok := in.RequestTemplates[mediaType(x.r.Header.Get("Content-Type"))]; ok {
-		return []byte(x.render(t, body)), nil
+		out := []byte(x.render(t, body))
+		if x.badPayload {
+			return nil, core.Errorf(400, "BadRequestException", "Could not process payload")
+		}
+		return out, nil
 	}
 	if in.PassthroughBehavior == "NEVER" || in.PassthroughBehavior == "WHEN_NO_TEMPLATES" && len(in.RequestTemplates) > 0 {
 		return nil, errMediaType
@@ -797,6 +881,10 @@ func (x *call) render(tmpl string, body []byte) string {
 		vars["context"] = x.vcontext()
 	}
 	out, err := vtlRender(tmpl, vars)
+	if errors.Is(err, errLoopsCut) {
+		x.loopsCut = true // a request template goes on with the 1000 passes, a response template fails the call
+		return out
+	}
 	if err != nil {
 		x.c.Hub.Log.Warn("api gateway: invalid mapping template", "err", err)
 		return tmpl
@@ -847,6 +935,24 @@ func (x *call) context(k string) string {
 		}
 		b, _ := json.Marshal(v)
 		return string(b)
+	}
+	if strings.HasPrefix(k, "identity.") && x.method != nil && x.method.AuthorizationType == "AWS_IAM" && x.iam { // the caller that signed the request
+		caller := x.c.AccessKey
+		if id, ok := x.c.Hub.Identity(caller); ok && id.UserID != "" {
+			caller = id.UserID
+		} else if strings.HasSuffix(x.c.Principal, ":root") {
+			caller = x.c.Account
+		}
+		switch k {
+		case "identity.accountId":
+			return x.c.Account
+		case "identity.userArn":
+			return x.c.Principal
+		case "identity.caller", "identity.user":
+			return caller
+		case "identity.accessKey":
+			return x.c.AccessKey
+		}
 	}
 	ip, _, _ := net.SplitHostPort(x.r.RemoteAddr)
 	conn := ""
@@ -907,8 +1013,10 @@ func (s *Service) authorizeRest(x *call) error {
 		return nil
 	}
 	event := map[string]any{"type": a.Type, "methodArn": x.arn()}
+	var ids []string // the identity values the result is cached under
 	if a.Type == "TOKEN" {
 		token := x.identity(a.IdentitySource)
+		ids = []string{token}
 		if token == "" {
 			return errUnauthorized
 		}
@@ -923,17 +1031,18 @@ func (s *Service) authorizeRest(x *call) error {
 			if strings.TrimSpace(src) != "" && x.identity(src) == "" {
 				return errUnauthorized
 			}
+			ids = append(ids, x.identity(src))
 		}
 		json.Unmarshal(restEvent(x, ""), &event) // adds the request to type and methodArn
 		delete(event, "body")
 		delete(event, "isBase64Encoded")
 	}
-	res, err := s.authorizer(x, a.AuthorizerURI, event)
+	res, err := s.authorize(x, ids, func() (map[string]any, error) { return s.authorizer(x, a.AuthorizerURI, event) })
 	if err != nil {
 		return err
 	}
 	if !allows(res["policyDocument"], x.arn()) {
-		return errDenied
+		return errAuthzDenied
 	}
 	ctx := map[string]any{}
 	if m, ok := res["context"].(map[string]any); ok {
@@ -1086,4 +1195,12 @@ func audience(claims map[string]any, want []string) bool {
 		s, _ := v.(string)
 		return s != "" && slices.Contains(want, s)
 	})
+}
+
+// live is the API-level settings the stages serve now (the API's own until it is first deployed).
+func (a *restAPI) live() liveSettings {
+	if a.Live.Set {
+		return a.Live
+	}
+	return liveSettings{Disabled: a.DisableExecuteApiEndpoint, MinCompression: a.MinimumCompressionSize}
 }

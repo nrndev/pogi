@@ -4,10 +4,12 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nrndev/pogi/internal/core"
 )
@@ -33,20 +35,35 @@ func validateLifecycle(body []byte) error {
 	if err != nil || n.name != "LifecycleConfiguration" {
 		return errMalformed()
 	}
-	class := rule{enum: lifecycleClasses}
+	for _, r := range n.all("Rule") {
+		if f := r.kid("Filter"); f != nil && f.kid("And") != nil && len(f.kid("And").all("Prefix")) > 1 {
+			return invalidReq("An And operator may only contain one 'Prefix'.")
+		}
+	}
 	err = conform(n, kids{"Rule": {req: true, many: true, group: true, kids: kids{
 		"ID": {}, "Status": {req: true, enum: []string{"Enabled", "Disabled"}}, "Filter": lifecycleFilter(), "Prefix": prefixRule,
 		"Expiration":                     {group: true, kids: kids{"Days": {}, "Date": {}, "ExpiredObjectDeleteMarker": {enum: []string{"true", "false"}}}},
-		"Transition":                     {many: true, group: true, kids: kids{"Days": {}, "Date": {}, "StorageClass": class}},
+		"Transition":                     {many: true, group: true, kids: kids{"Days": {}, "Date": {}, "StorageClass": {enum: append([]string{"STANDARD"}, lifecycleClasses...)}}},
 		"NoncurrentVersionExpiration":    {group: true, kids: kids{"NoncurrentDays": {}, "NewerNoncurrentVersions": {}}},
-		"NoncurrentVersionTransition":    {many: true, group: true, kids: kids{"NoncurrentDays": {}, "NewerNoncurrentVersions": {}, "StorageClass": class}},
+		"NoncurrentVersionTransition":    {many: true, group: true, kids: kids{"NoncurrentDays": {}, "NewerNoncurrentVersions": {}, "StorageClass": {enum: append([]string{"STANDARD"}, lifecycleClasses...)}}},
 		"AbortIncompleteMultipartUpload": {group: true, kids: kids{"DaysAfterInitiation": {}}},
 	}}})
 	if err != nil {
 		return err
 	}
 	ids := map[string]bool{}
-	for _, r := range n.all("Rule") {
+	rules := n.all("Rule")
+	if len(rules) > 1000 {
+		return errMalformed()
+	}
+	legacy, v2 := false, false
+	for _, r := range rules {
+		legacy, v2 = legacy || r.kid("Prefix") != nil && r.kid("Filter") == nil, v2 || r.kid("Filter") != nil
+	}
+	if legacy && v2 {
+		return invalidReq("Filter element can only be used in Lifecycle V2.")
+	}
+	for _, r := range rules {
 		if r.kid("Filter") == nil && r.kid("Prefix") == nil { // a rule needs a Filter or the older Prefix
 			return errMalformed()
 		}
@@ -57,6 +74,9 @@ func validateLifecycle(body []byte) error {
 			if err := lifecycleFilterCheck(f); err != nil {
 				return err
 			}
+		}
+		if err := lifecycleRuleChecks(r); err != nil {
+			return err
 		}
 		for _, t := range r.all("Transition") {
 			if (t.kid("Days") != nil) == (t.kid("Date") != nil) { // exactly one of them
@@ -87,6 +107,9 @@ func validateLifecycle(body []byte) error {
 			}
 		}
 		if id := r.val("ID"); id != "" {
+			if len([]rune(id)) > 255 {
+				return argErr("ID", id, "ID length should not exceed allowed limit of 255")
+			}
 			if ids[id] {
 				return argErr("ID", id, "Rule ID must be unique. Found same ID for more than one rule")
 			}
@@ -95,6 +118,219 @@ func validateLifecycle(body []byte) error {
 		if r.kid("Expiration") == nil && r.kid("Transition") == nil && r.kid("NoncurrentVersionExpiration") == nil &&
 			r.kid("NoncurrentVersionTransition") == nil && r.kid("AbortIncompleteMultipartUpload") == nil {
 			return invalidReq("At least one action needs to be specified in a rule")
+		}
+	}
+	return nil
+}
+
+// lifecycleDescribe words a rule's filter the way S3's messages do: (prefix=x) or ().
+func lifecycleDescribe(r *node) string {
+	p := r.val("Prefix")
+	if f := r.kid("Filter"); f != nil {
+		p = f.val("Prefix")
+		if a := f.kid("And"); a != nil {
+			p = a.val("Prefix")
+		}
+	}
+	if p == "" {
+		return "()"
+	}
+	return "(prefix=" + p + ")"
+}
+
+// lifecycleRuleChecks holds the rules S3 applies to one rule: tag filters, ordering of days and midnight dates.
+func lifecycleRuleChecks(r *node) error {
+	if f := r.kid("Filter"); f != nil {
+		if a := f.kid("And"); a != nil {
+			// And combines two or more predicates; an empty Prefix counts as one
+			n := len(a.all("Tag")) + len(a.all("ObjectSizeGreaterThan")) + len(a.all("ObjectSizeLessThan"))
+			if a.kid("Prefix") != nil {
+				n++
+			}
+			if n < 2 {
+				return errMalformed()
+			}
+		}
+		direct := len(f.all("Tag")) + len(f.all("ObjectSizeGreaterThan")) + len(f.all("ObjectSizeLessThan"))
+		if f.kid("Prefix") != nil {
+			direct++
+		}
+		if direct > 1 {
+			return errMalformed() // two predicates side by side need an And
+		}
+		if a := f.kid("And"); a != nil && a.kid("ObjectSizeGreaterThan") != nil && a.kid("ObjectSizeLessThan") != nil {
+			lo, e1 := strconv.ParseInt(a.val("ObjectSizeGreaterThan"), 10, 64)
+			hi, e2 := strconv.ParseInt(a.val("ObjectSizeLessThan"), 10, 64)
+			if e1 == nil && e2 == nil && hi <= lo {
+				return invalidReq("'ObjectSizeLessThan' has to be a value greater than 'ObjectSizeGreaterThan'.")
+			}
+		}
+		tagged := len(f.all("Tag")) > 0 || f.kid("And") != nil && len(f.kid("And").all("Tag")) > 0
+		if tagged && r.kid("AbortIncompleteMultipartUpload") != nil {
+			return invalidReq("AbortIncompleteMultipartUpload cannot be specified with Tags.")
+		}
+		if e := r.kid("Expiration"); tagged && e != nil && e.kid("ExpiredObjectDeleteMarker") != nil {
+			return invalidReq("ExpiredObjectDeleteMarker cannot be specified with Tags.")
+		}
+	}
+	if p := lifecycleDescribe(r); len(p) > 1024+len("(prefix=)") {
+		return invalidReq("The maximum size of a prefix is 1024")
+	}
+	sized := false
+	if f := r.kid("Filter"); f != nil {
+		sized = f.kid("ObjectSizeGreaterThan") != nil || f.kid("ObjectSizeLessThan") != nil
+		if a := f.kid("And"); a != nil {
+			sized = sized || a.kid("ObjectSizeGreaterThan") != nil || a.kid("ObjectSizeLessThan") != nil
+		}
+	}
+	if sized && r.kid("AbortIncompleteMultipartUpload") != nil {
+		return invalidReq("AbortIncompleteMultipartUpload cannot be specified with Object Size.")
+	}
+	if e := r.kid("Expiration"); sized && e != nil && e.kid("ExpiredObjectDeleteMarker") != nil {
+		return invalidReq("ExpiredObjectDeleteMarker cannot be specified with Object Size.")
+	}
+	if e := r.kid("Expiration"); e != nil {
+		// one timing element only: Date, Days or ExpiredObjectDeleteMarker
+		n := 0
+		for _, k := range []string{"Date", "Days", "ExpiredObjectDeleteMarker"} {
+			if e.kid(k) != nil {
+				n++
+			}
+		}
+		if n != 1 {
+			return errMalformed()
+		}
+		if d := e.val("Date"); d != "" {
+			if _, err := time.Parse(time.RFC3339, d); err != nil {
+				return errMalformed()
+			}
+		}
+	}
+	if a := r.kid("AbortIncompleteMultipartUpload"); a != nil {
+		if d, err := strconv.Atoi(a.val("DaysAfterInitiation")); err != nil || d <= 0 {
+			return argErr("DaysAfterInitiation", a.val("DaysAfterInitiation"), "'DaysAfterInitiation' for AbortIncompleteMultipartUpload action must be a positive integer")
+		}
+	}
+	for _, name := range []string{"NoncurrentVersionExpiration", "NoncurrentVersionTransition"} {
+		for _, el := range r.all(name) {
+			if el.kid("NewerNoncurrentVersions") == nil {
+				continue
+			}
+			if r.kid("Filter") == nil {
+				return invalidReq("NewerNoncurrentVersions element can only be used in Lifecycle V2.")
+			}
+			if v, err := strconv.Atoi(el.val("NewerNoncurrentVersions")); err != nil || v < 1 || v > 100 {
+				return argErr("NewerNoncurrentVersions", el.val("NewerNoncurrentVersions"), "'NewerNoncurrentVersions' for %s action must be a positive integer and not exceed 100", name)
+			}
+		}
+	}
+	midnight := func(el *node) error {
+		if d := el.val("Date"); d != "" {
+			if t, err := time.Parse(time.RFC3339, d); err == nil && (t.UTC().Hour() != 0 || t.UTC().Minute() != 0 || t.UTC().Second() != 0) {
+				return argErr("Date", d, "'Date' must be at midnight GMT")
+			}
+		}
+		return nil
+	}
+	if e := r.kid("Expiration"); e != nil {
+		if err := midnight(e); err != nil {
+			return err
+		}
+	}
+	filter := lifecycleDescribe(r)
+	days := map[string]int{}
+	for _, t := range r.all("Transition") {
+		if err := midnight(t); err != nil {
+			return err
+		}
+		if t.val("StorageClass") == "STANDARD" {
+			return argErr("StorageClass", "STANDARD", "Invalid target Storage class for Transition action")
+		}
+		if d, err := strconv.Atoi(t.val("Days")); err == nil {
+			days[t.val("StorageClass")] = d
+		}
+	}
+	if e := r.kid("Expiration"); e != nil {
+		if ed, err := strconv.Atoi(e.val("Days")); err == nil {
+			for _, d := range days {
+				if ed <= d {
+					return argErr("Days", e.val("Days"), "'Days' in the Expiration action for filter '%s' must be greater than 'Days' in the Transition action", filter)
+				}
+			}
+		}
+	}
+	if err := waterfall(days, "Days", "Transition", filter); err != nil {
+		return err
+	}
+	nc := map[string]int{}
+	for _, t := range r.all("NoncurrentVersionTransition") {
+		if t.val("StorageClass") == "STANDARD" {
+			return argErr("StorageClass", "STANDARD", "Invalid target Storage class for NoncurrentVersionTransition action")
+		}
+		if d, err := strconv.Atoi(t.val("NoncurrentDays")); err == nil {
+			nc[t.val("StorageClass")] = d
+		}
+	}
+	return waterfall(nc, "NoncurrentDays", "NoncurrentVersionTransition", filter)
+}
+
+// directoryLifecycle refuses what S3 Express lifecycle rules do not offer: transitions, tag filters, dates, and
+// noncurrent version and delete marker expiry. Only expiration by Days and abort of incomplete uploads remain.
+func directoryLifecycle(h http.Header, body []byte) error {
+	notImpl := func(format string) error { return core.Errorf(501, "NotImplemented", "%s", format) }
+	if h.Get(minSizeHeader) != "" {
+		return notImpl("A header you provided implies functionality that is not implemented")
+	}
+	n, err := parseNode(body)
+	if err != nil {
+		return nil // the common checks answer a bad document
+	}
+	for _, r := range n.all("Rule") {
+		if len(r.all("Transition")) > 0 || len(r.all("NoncurrentVersionTransition")) > 0 {
+			return notImpl("Transition rules are not supported in S3 Express lifecycle configurations.")
+		}
+		if f := r.kid("Filter"); f != nil && (len(f.all("Tag")) > 0 || f.kid("And") != nil && len(f.kid("And").all("Tag")) > 0) {
+			return notImpl("Tag filters are not supported in S3 Express lifecycle configurations.")
+		}
+		if e := r.kid("Expiration"); e != nil && e.kid("Date") != nil {
+			return notImpl("Expiration based on Date is not supported in S3 Express lifecycle configurations.")
+		}
+		if r.kid("NoncurrentVersionExpiration") != nil || r.kid("Expiration") != nil && r.kid("Expiration").kid("ExpiredObjectDeleteMarker") != nil {
+			return notImpl("Noncurrent version and delete marker expiration rules are not supported in S3 Express lifecycle configurations.")
+		}
+	}
+	return nil
+}
+
+// storageWaterfall is the order objects move down through storage classes; a later class must be scheduled later.
+var storageWaterfall = []string{"STANDARD_IA", "INTELLIGENT_TIERING", "ONEZONE_IA", "GLACIER_IR", "GLACIER", "DEEP_ARCHIVE"}
+
+// waterfall checks that each class comes later than the classes above it, with the minimum gaps S3 asks for
+// (30 days from STANDARD_IA to GLACIER, 90 from GLACIER to DEEP_ARCHIVE).
+func waterfall(days map[string]int, field, action, filter string) error {
+	for i, cold := range storageWaterfall {
+		cd, ok := days[cold]
+		if !ok {
+			continue
+		}
+		for _, warm := range storageWaterfall[:i] {
+			wd, ok := days[warm]
+			if !ok {
+				continue
+			}
+			gap := 0
+			switch {
+			case warm == "STANDARD_IA" && cold == "GLACIER":
+				gap = 30
+			case warm == "GLACIER" && cold == "DEEP_ARCHIVE":
+				gap = 90
+			}
+			if gap > 0 && cd < wd+gap {
+				return argErr(field, strconv.Itoa(cd), "'%s' in the '%s' action for StorageClass '%s' for filter '%s' must be %d days more than 'filter '%s'' in the '%s' action for StorageClass '%s'", field, action, cold, filter, gap, filter, action, warm)
+			}
+			if gap == 0 && cd <= wd {
+				return argErr(field, strconv.Itoa(cd), "'%s' in the '%s' action for StorageClass '%s' for filter '%s' must be greater than '%s' in the '%s' action for StorageClass '%s' for filter '%s'", field, action, cold, filter, field, action, warm, filter)
+			}
 		}
 	}
 	return nil
@@ -403,9 +639,19 @@ func validateReplication(body []byte) error {
 	if err != nil {
 		return err
 	}
+	priorities := map[string]bool{}
 	for _, r := range n.all("Rule") {
 		if f := r.kid("Filter"); f != nil && r.kid("Priority") == nil {
 			return invalidReq("Priority must be specified for this version of Cross Region Replication configuration schema. Please refer to S3 Developer Guide for more information.")
+		}
+		if r.kid("Filter") != nil && r.kid("DeleteMarkerReplication") == nil {
+			return invalidReq("DeleteMarkerReplication must be specified for this version of Cross Region Replication configuration schema. Please refer to S3 Developer Guide for more information.")
+		}
+		if p := r.val("Priority"); p != "" {
+			if priorities[p] {
+				return invalidReq("Found duplicate priority %s.", p)
+			}
+			priorities[p] = true
 		}
 		if f := r.kid("Filter"); f != nil {
 			if and := f.kid("And"); and != nil {
@@ -420,7 +666,11 @@ func validateReplication(body []byte) error {
 		}
 		d := r.kid("Destination")
 		if rt := d.kid("ReplicationTime"); rt != nil && rt.val("Status") == "Enabled" {
-			if m := d.kid("Metrics"); m == nil || m.kid("EventThreshold") == nil {
+			m := d.kid("Metrics")
+			if m == nil {
+				return invalidReq("Replication destination must contain both ReplicationTime and Metrics or neither.")
+			}
+			if m.kid("EventThreshold") == nil {
 				return withExtra(core.Errorf(400, "InvalidArgument", "ReplicationMetrics must contain an event threshold"), "ArgumentName", "ReplicationMetrics")
 			}
 		}
@@ -448,8 +698,11 @@ func checkTags(tags [][2]string) error {
 		if len([]rune(v)) > 256 || !tagChars.MatchString(v) {
 			return withExtra(core.Errorf(400, "InvalidTag", "The TagValue you have provided is invalid"), "TagKey", k, "TagValue", v)
 		}
-		if strings.HasPrefix(strings.ToLower(k), "aws:") {
+		if strings.HasPrefix(k, "aws:") {
 			return withExtra(core.Errorf(400, "InvalidTag", "System tags cannot be added/updated by requester"), "TagKey", k)
+		}
+		if strings.HasPrefix(strings.ToLower(k), "aws:") { // another letter case
+			return withExtra(core.Errorf(400, "InvalidTag", `Invalid Tag. Tags cannot start with "aws:"(case insensitive) unless they are System Tags that start with "aws:"(case sensitive)`), "TagKey", k)
 		}
 		if seen[k] {
 			return withExtra(core.Errorf(400, "InvalidTag", "Cannot provide multiple Tags with the same key"), "TagKey", k)

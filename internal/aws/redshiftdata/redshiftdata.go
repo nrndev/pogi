@@ -820,9 +820,10 @@ func page[T any](items []T, token string, max int) ([]T, string, error) {
 	from := 0
 	if token != "" {
 		n, err := strconv.Atoi(token)
-		if err != nil || n < 0 || n > len(items) {
+		if err != nil || n < 0 {
 			return nil, "", invalid("Invalid NextToken.")
 		}
+		n = min(n, len(items)) // past the end: the list shrank since pogi issued the token
 		from = n
 	}
 	to, next := min(from+max, len(items)), ""
