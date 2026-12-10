@@ -648,6 +648,23 @@ type pending struct {
 
 // events builds the notifications an object change triggers (call with the lock held).
 func (s *Service) events(b *Bucket, event string, o *Object) []pending {
+	return s.eventsFor("", b, event, o)
+}
+
+// ebTypes are the EventBridge detail-types of the events that are not object creations or removals.
+var ebTypes = map[string]string{"ObjectTagging:Put": "Object Tags Added", "ObjectTagging:Delete": "Object Tags Deleted",
+	"ObjectAcl:Put": "Object ACL Updated"}
+
+// ebReasons is detail.reason of an EventBridge event, by the S3 event that caused it.
+var ebReasons = map[string]string{"ObjectCreated:Put": "PutObject", "ObjectCreated:Copy": "CopyObject", "ObjectCreated:Post": "POST Object",
+	"ObjectCreated:CompleteMultipartUpload": "CompleteMultipartUpload", "ObjectRemoved:Delete": "DeleteObject",
+	"ObjectRemoved:DeleteMarkerCreated": "DeleteObject"}
+
+// eventsFor is events for a request whose id (when not empty) the records carry, as S3 does.
+func (s *Service) eventsFor(requestID string, b *Bucket, event string, o *Object) []pending {
+	if requestID == "" {
+		requestID = core.NewID()
+	}
 	raw := b.Config["notification"]
 	if raw == "" || o == nil {
 		return nil
@@ -674,7 +691,7 @@ func (s *Service) events(b *Bucket, event string, o *Object) []pending {
 			"eventVersion": "2.1", "eventSource": "aws:s3", "awsRegion": b.Region, "eventTime": time.Now().UTC().Format(core.ISO),
 			"eventName": event, "userIdentity": map[string]string{"principalId": "AWS:" + b.Account},
 			"requestParameters": map[string]string{"sourceIPAddress": "127.0.0.1"},
-			"responseElements":  map[string]string{"x-amz-request-id": core.NewID(), "x-amz-id-2": core.NewID()},
+			"responseElements":  map[string]string{"x-amz-request-id": requestID, "x-amz-id-2": core.NewID()},
 			"s3": map[string]any{"s3SchemaVersion": "1.0", "configurationId": t.ID, "object": obj,
 				"bucket": map[string]any{"name": b.Name, "ownerIdentity": map[string]string{"principalId": b.Account}, "arn": core.GlobalARN("s3", b.Region, "", b.Name)}},
 		}
@@ -683,9 +700,15 @@ func (s *Service) events(b *Bucket, event string, o *Object) []pending {
 	}
 	if n.EventBridge != nil {
 		kind := map[bool]string{true: "Object Deleted", false: "Object Created"}[removal]
+		if k, ok := ebTypes[event]; ok {
+			kind = k
+		}
 		detail := map[string]any{"version": "0", "bucket": map[string]string{"name": b.Name},
 			"object":     map[string]any{"key": o.Key, "size": len(o.Data), "etag": trimETag(o.ETag), "version-id": o.VersionID, "sequencer": seq},
-			"request-id": core.NewID(), "requester": b.Account, "source-ip-address": "127.0.0.1", "reason": strings.TrimPrefix(event, "ObjectCreated:")}
+			"request-id": requestID, "requester": b.Account, "source-ip-address": "127.0.0.1", "reason": cmp.Or(ebReasons[event], strings.TrimPrefix(event, "ObjectCreated:"))}
+		if removal {
+			detail["deletion-type"] = map[bool]string{true: "Delete Marker Created", false: "Permanently Deleted"}[event == "ObjectRemoved:DeleteMarkerCreated"]
+		}
 		body, _ := json.Marshal(detail)
 		out = append(out, pending{core.ARN("events", b.Region, b.Account, "event-bus/default"),
 			&core.Message{Body: string(body), Source: "aws.s3", DetailType: kind, From: core.GlobalARN("s3", b.Region, "", b.Name), Resources: []string{core.GlobalARN("s3", b.Region, "", b.Name)}}})

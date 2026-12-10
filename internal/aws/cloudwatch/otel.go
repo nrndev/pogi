@@ -1,6 +1,7 @@
 package cloudwatch
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 	"time"
@@ -94,6 +95,74 @@ var kmsKeyARN = regexp.MustCompile(`^arn:[a-zA-Z0-9-]+:kms:[a-zA-Z0-9-]+:\d{12}:
 // keyChecker is what the KMS service offers other services.
 type keyChecker interface {
 	KeyEnabled(arn string) (exists, enabled bool)
+	ResourcePolicy(arn string) (doc string, exists bool)
+}
+
+// keyPolicyAllows reports whether the key policy lets the principal (a service name or an ARN) use the
+// action: an Allow statement names it and no Deny does. Conditions are not evaluated.
+func keyPolicyAllows(doc, action string, isCaller func(p string) bool) (allowed, denied bool) {
+	var pol struct {
+		Statement json.RawMessage
+	}
+	if json.Unmarshal([]byte(doc), &pol) != nil {
+		return false, false
+	}
+	var stmts []struct {
+		Effect    string
+		Principal json.RawMessage
+		Action    json.RawMessage
+	}
+	if json.Unmarshal(pol.Statement, &stmts) != nil {
+		var one struct {
+			Effect    string
+			Principal json.RawMessage
+			Action    json.RawMessage
+		}
+		if json.Unmarshal(pol.Statement, &one) != nil {
+			return false, false
+		}
+		stmts = append(stmts, one)
+	}
+	strs := func(raw json.RawMessage) []string {
+		var l []string
+		if json.Unmarshal(raw, &l) == nil {
+			return l
+		}
+		var one string
+		if json.Unmarshal(raw, &one) == nil {
+			return []string{one}
+		}
+		return nil
+	}
+	for _, st := range stmts {
+		match := false
+		for _, a := range strs(st.Action) {
+			if a == "*" || strings.EqualFold(a, action) || strings.HasSuffix(a, "*") && strings.HasPrefix(strings.ToLower(action), strings.ToLower(strings.TrimSuffix(a, "*"))) {
+				match = true
+			}
+		}
+		who := false
+		var byKind map[string]json.RawMessage
+		if json.Unmarshal(st.Principal, &byKind) == nil {
+			for _, kind := range byKind {
+				for _, p := range strs(kind) {
+					who = who || isCaller(p)
+				}
+			}
+		} else {
+			for _, p := range strs(st.Principal) {
+				who = who || isCaller(p)
+			}
+		}
+		if match && who {
+			if st.Effect == "Deny" {
+				denied = true
+			} else {
+				allowed = true
+			}
+		}
+	}
+	return allowed && !denied, denied
 }
 
 func datasetKey(c *core.Ctx, id string) (string, error) {
@@ -115,7 +184,10 @@ func (s *Service) getDataset(c *core.Ctx, in *struct{ DatasetIdentifier string }
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return struct{ DatasetId, Arn, KmsKeyArn string }{"default", c.ARN("cloudwatch", "dataset/default"), s.st.DatasetKeys[k]}, nil
+	return struct {
+		DatasetId, Arn string
+		KmsKeyArn      string `json:",omitempty"`
+	}{"default", c.ARN("cloudwatch", "dataset/default"), s.st.DatasetKeys[k]}, nil
 }
 
 func (s *Service) associateDatasetKmsKey(c *core.Ctx, in *struct{ DatasetIdentifier, KmsKeyArn string }) (any, error) {
@@ -123,6 +195,9 @@ func (s *Service) associateDatasetKmsKey(c *core.Ctx, in *struct{ DatasetIdentif
 	if err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	seen := s.dsVer[k] // the version this call read; another call that commits first makes it a conflict
+	s.mu.Unlock()
 	if !kmsKeyARN.MatchString(in.KmsKeyArn) {
 		return nil, validation("1 validation error detected: Value '%s' at 'kmsKeyArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:[a-zA-Z0-9-]+:kms:[a-zA-Z0-9-]+:\\d{12}:key/[a-f0-9-]+", in.KmsKeyArn)
 	}
@@ -137,12 +212,27 @@ func (s *Service) associateDatasetKmsKey(c *core.Ctx, in *struct{ DatasetIdentif
 		case !enabled:
 			return nil, core.Errorf(403, "AccessDenied", "KMS key %s is disabled.", in.KmsKeyArn)
 		}
+		if doc, _ := kms.ResourcePolicy(in.KmsKeyArn); doc != "" {
+			viaService := func(p string) bool { return p == "*" || p == "cloudwatch.amazonaws.com" }
+			if ok, _ := keyPolicyAllows(doc, "kms:DescribeKey", viaService); !ok {
+				return nil, core.Errorf(403, "AccessDenied", "Unable to validate KMS key %s. Verify the key exists and the key policy grants kms:DescribeKey to the CloudWatch service principal.", in.KmsKeyArn)
+			}
+			root := "arn:aws:iam::" + c.Account + ":root"
+			viaCaller := func(p string) bool { return p == "*" || p == root || c.Principal != "" && p == c.Principal }
+			if _, denied := keyPolicyAllows(doc, "kms:Decrypt", viaCaller); denied {
+				return nil, core.Errorf(403, "AccessDenied", "Caller lacks kms:Decrypt permission on KMS key %s. Update your IAM policy to include kms:Decrypt on this key. KMS request id: %s.", in.KmsKeyArn, core.RandHex(16))
+			}
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.st.DatasetKeys[k] != "" {
+	if s.dsVer[k] != seen {
 		return nil, core.Errorf(400, "ConflictException", "The conditional request failed (Service: DynamoDb, Status Code: 400, Request ID: %s) (SDK Attempt Count: 1)", strings.ToUpper(core.RandHex(13)))
 	}
+	if s.dsVer == nil {
+		s.dsVer = map[string]int{}
+	}
+	s.dsVer[k]++
 	s.st.DatasetKeys[k] = in.KmsKeyArn
 	return struct{}{}, nil
 }

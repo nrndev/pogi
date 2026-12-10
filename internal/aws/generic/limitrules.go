@@ -139,6 +139,10 @@ var limitRules = map[string]rules{
 		omitOps:  map[string]bool{"GetMetricData": true},
 		nullSkip: set("GetMetricStatistics", "ListManagedInsightRules", "ListMetrics", "PutMetricData"),
 		patterns: set("DatasetIdentifier", "KmsKeyArn"),
+		enums: map[string][]string{
+			"ScanBy":       {"TimestampAscending", "TimestampDescending"},
+			"StandardUnit": {"Gigabits/Second", "Gigabits", "Percent", "Terabits", "Bits", "Kilobits", "Megabytes/Second", "Kilobytes", "Megabits/Second", "Terabytes", "Bytes", "Count", "Gigabytes", "Milliseconds", "Count/Second", "Gigabytes/Second", "None", "Terabytes/Second", "Bytes/Second", "Megabits", "Kilobytes/Second", "Megabytes", "Microseconds", "Kilobits/Second", "Terabits/Second", "Bits/Second", "Seconds"},
+		},
 	},
 	"codeartifact": {null: false, omit: false},
 	"codebuild": {null: false, omit: false,
@@ -274,7 +278,7 @@ var limitRules = map[string]rules{
 		patFirstAll: true,
 		lenFirst:    set("DescribeRule", "CreatePartnerEventSource"),
 		zeroMin:     set("HeaderKey", "QueryStringKey", "QueryStringValue"),
-		unchecked:   set("HeaderValue"),
+		unchecked:   set("HeaderValue", "PutEventsRequestEntryList"),
 		order: map[string][]string{
 			"CapacityProviderStrategyItem": {"capacityProvider", "weight", "base"},
 			"PlacementConstraint":          {"type", "expression"},
@@ -286,6 +290,7 @@ var limitRules = map[string]rules{
 			"LaunchType":              {"FARGATE", "EXTERNAL", "EC2"},
 			"RuleState":               {"ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS", "ENABLED", "DISABLED"},
 			"Level":                   {"TRACE", "ERROR", "INFO", "OFF"},
+			"IncludeDetail":           {"FULL", "NONE"},
 			"ArchiveState":            {"CREATE_FAILED", "ENABLED", "UPDATING", "UPDATE_FAILED", "CREATING", "DISABLED"},
 			"ReplayState":             {"STARTING", "COMPLETED", "CANCELLING", "CANCELLED", "FAILED", "RUNNING"},
 		},
